@@ -62,6 +62,73 @@ const EMPTY_DRAFT: SourceDraft = {
   useSample: false,
 };
 
+interface WorkspaceWriteState {
+  readonly pending: Set<Promise<void>>;
+  version: number;
+}
+
+// Tracks in-flight saves across Sources remounts/workspace switches for the
+// same client so a returning workspace list cannot apply a pre-commit snapshot.
+const workspaceWritesByClient = new WeakMap<StudioClient, Map<string, WorkspaceWriteState>>();
+
+function workspaceWriteState(client: StudioClient, workspaceId: string): WorkspaceWriteState {
+  let byWorkspace = workspaceWritesByClient.get(client);
+  if (byWorkspace === undefined) {
+    byWorkspace = new Map();
+    workspaceWritesByClient.set(client, byWorkspace);
+  }
+  let state = byWorkspace.get(workspaceId);
+  if (state === undefined) {
+    state = { pending: new Set(), version: 0 };
+    byWorkspace.set(workspaceId, state);
+  }
+  return state;
+}
+
+function trackWorkspaceWrite(
+  client: StudioClient,
+  workspaceId: string,
+  operation: Promise<unknown>,
+): void {
+  const state = workspaceWriteState(client, workspaceId);
+  state.version += 1;
+  let settled: Promise<void>;
+  const settle = (): void => {
+    state.pending.delete(settled);
+    state.version += 1;
+  };
+  settled = operation.then(settle, settle);
+  state.pending.add(settled);
+}
+
+function workspaceWriteSnapshot(
+  client: StudioClient,
+  workspaceId: string,
+): { readonly pending: Set<Promise<void>>; readonly version: number } {
+  const state = workspaceWritesByClient.get(client)?.get(workspaceId);
+  if (state === undefined) return { pending: new Set(), version: 0 };
+  return { pending: new Set(state.pending), version: state.version };
+}
+
+async function listSourcesReconciled(
+  client: StudioClient,
+  workspaceId: string,
+  isCancelled: () => boolean,
+): Promise<Source[] | null> {
+  for (;;) {
+    const before = workspaceWriteSnapshot(client, workspaceId);
+    const list = await client.listSources(workspaceId);
+    if (isCancelled()) return null;
+    const after = workspaceWriteSnapshot(client, workspaceId);
+    const pending = new Set<Promise<void>>([...before.pending, ...after.pending]);
+    if (before.version === after.version && pending.size === 0) return list;
+    if (pending.size > 0) {
+      await Promise.allSettled([...pending]);
+      if (isCancelled()) return null;
+    }
+  }
+}
+
 function problemFromError(error: unknown): SourceProblem {
   if (!(error instanceof StudioClientError)) {
     return {
@@ -178,9 +245,13 @@ export function createSourcesFlow(client: StudioClient, workspaceId: string): So
     loadGeneration += 1;
     const generation = loadGeneration;
     setState({ ...state, loading: true, loadProblem: null });
-    return client.listSources(workspaceId).then(
+    return listSourcesReconciled(
+      client,
+      workspaceId,
+      () => disposed || generation !== loadGeneration,
+    ).then(
       (list) => {
-        if (disposed || generation !== loadGeneration) return false;
+        if (list === null || disposed || generation !== loadGeneration) return false;
         setState({
           ...state,
           sources: sortSources(list),
@@ -254,7 +325,9 @@ export function createSourcesFlow(client: StudioClient, workspaceId: string): So
       notice: null,
       conflictReloadProblem: null,
     });
-    return client.saveSource(workspaceId, input, options).then(
+    const savePromise = client.saveSource(workspaceId, input, options);
+    trackWorkspaceWrite(client, workspaceId, savePromise);
+    return savePromise.then(
       (saved) => {
         if (disposed) return false;
         const merged = mergeSaved(state.sources, saved, wasEditing);
@@ -297,9 +370,13 @@ export function createSourcesFlow(client: StudioClient, workspaceId: string): So
       conflictReloadProblem: null,
       notice: null,
     });
-    return client.listSources(workspaceId).then(
+    return listSourcesReconciled(
+      client,
+      workspaceId,
+      () => disposed || generation !== loadGeneration,
+    ).then(
       (list) => {
-        if (disposed || generation !== loadGeneration) return false;
+        if (list === null || disposed || generation !== loadGeneration) return false;
         editorToken += 1;
         setState({
           ...resetForm(state, "최신 목록을 불러왔습니다. 다시 편집해 주세요."),

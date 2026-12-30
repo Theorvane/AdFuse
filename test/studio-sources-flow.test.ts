@@ -80,6 +80,12 @@ async function loadedFlow(sources: Source[]): Promise<{
   return { controlled, flow };
 }
 
+async function flushMicrotasks(rounds = 8): Promise<void> {
+  for (let index = 0; index < rounds; index += 1) {
+    await Promise.resolve();
+  }
+}
+
 describe("sources flow async coordination", () => {
   it("serializes edits with loading and keeps a successful create through stale response ordering", async () => {
     const controlled = createControlledClient();
@@ -262,5 +268,136 @@ describe("sources flow async coordination", () => {
     assert.equal(await pendingSave, false);
     assert.deepEqual(saveFlow.getSnapshot(), beforeDispose);
     assert.deepEqual(launch.getSnapshot().sources, [launchSource]);
+  });
+
+  it("reconciles Growth to Launch to Growth when GET resolves before pending POST commits", async () => {
+    const controlled = createControlledClient();
+    const four = [
+      source({ id: "src_1", title: "Source 1", updatedAt: "2027-01-01T00:04:00.000Z" }),
+      source({ id: "src_2", title: "Source 2", updatedAt: "2027-01-01T00:03:00.000Z" }),
+      source({ id: "src_3", title: "Source 3", updatedAt: "2027-01-01T00:02:00.000Z" }),
+      source({ id: "src_4", title: "Source 4", updatedAt: "2027-01-01T00:01:00.000Z" }),
+    ];
+    const growthBefore = createSourcesFlow(controlled.client, "growth");
+    const initialLoad = growthBefore.load();
+    controlled.listRequests[0]?.deferred.resolve(four);
+    assert.equal(await initialLoad, true);
+    assert.equal(growthBefore.startCreate(), true);
+    assert.equal(growthBefore.updateDraft("title", "Cross Remount Source"), true);
+    assert.equal(growthBefore.updateDraft("content", "Pending facts"), true);
+    const pendingSave = growthBefore.submit();
+    assert.equal(controlled.saveRequests.length, 1);
+    growthBefore.dispose();
+
+    const launch = createSourcesFlow(controlled.client, "launch");
+    const launchLoad = launch.load();
+    controlled.listRequests[1]?.deferred.resolve([]);
+    assert.equal(await launchLoad, true);
+    launch.dispose();
+
+    const growthAfter = createSourcesFlow(controlled.client, "growth");
+    const returningLoad = growthAfter.load();
+    assert.equal(controlled.listRequests.length, 3);
+    assert.equal(growthAfter.getSnapshot().loading, true);
+    controlled.listRequests[2]?.deferred.resolve(four);
+    await flushMicrotasks();
+    assert.equal(controlled.listRequests.length, 3);
+    assert.equal(growthAfter.getSnapshot().loading, true);
+    assert.deepEqual(growthAfter.getSnapshot().sources, []);
+    assert.equal(growthAfter.startCreate(), false);
+    assert.equal(growthAfter.startEdit(four[0] as Source), false);
+
+    const fifth = source({
+      id: "src_5",
+      title: "Cross Remount Source",
+      content: "Pending facts",
+      updatedAt: "2027-01-01T00:05:00.000Z",
+    });
+    controlled.saveRequests[0]?.deferred.resolve(fifth);
+    assert.equal(await pendingSave, false);
+    await flushMicrotasks();
+    assert.equal(controlled.listRequests.length, 4);
+    assert.equal(growthAfter.getSnapshot().loading, true);
+    const five = [fifth, ...four];
+    controlled.listRequests[3]?.deferred.resolve(five);
+    assert.equal(await returningLoad, true);
+    const settled = growthAfter.getSnapshot();
+    assert.equal(settled.loading, false);
+    assert.equal(settled.submitting, false);
+    assert.deepEqual(settled.sources.map((item) => item.id).sort(), [
+      "src_1",
+      "src_2",
+      "src_3",
+      "src_4",
+      "src_5",
+    ]);
+    assert.equal(settled.draft.title, "");
+    assert.equal(growthAfter.startCreate(), true);
+    assert.equal(growthAfter.cancelEdit(), true);
+  });
+
+  it("reconciles Growth to Launch to Growth when POST commits before stale GET response resolves", async () => {
+    const controlled = createControlledClient();
+    const four = [
+      source({ id: "src_1", title: "Source 1", updatedAt: "2027-01-01T00:04:00.000Z" }),
+      source({ id: "src_2", title: "Source 2", updatedAt: "2027-01-01T00:03:00.000Z" }),
+      source({ id: "src_3", title: "Source 3", updatedAt: "2027-01-01T00:02:00.000Z" }),
+      source({ id: "src_4", title: "Source 4", updatedAt: "2027-01-01T00:01:00.000Z" }),
+    ];
+    const growthBefore = createSourcesFlow(controlled.client, "growth");
+    const initialLoad = growthBefore.load();
+    controlled.listRequests[0]?.deferred.resolve(four);
+    assert.equal(await initialLoad, true);
+    assert.equal(growthBefore.startCreate(), true);
+    assert.equal(growthBefore.updateDraft("title", "Cross Remount Source"), true);
+    assert.equal(growthBefore.updateDraft("content", "Pending facts"), true);
+    const pendingSave = growthBefore.submit();
+    assert.equal(controlled.saveRequests.length, 1);
+    growthBefore.dispose();
+
+    const launch = createSourcesFlow(controlled.client, "launch");
+    const launchLoad = launch.load();
+    controlled.listRequests[1]?.deferred.resolve([]);
+    assert.equal(await launchLoad, true);
+    launch.dispose();
+
+    const growthAfter = createSourcesFlow(controlled.client, "growth");
+    const returningLoad = growthAfter.load();
+    assert.equal(controlled.listRequests.length, 3);
+    const staleReturningGet = controlled.listRequests[2];
+    const fifth = source({
+      id: "src_5",
+      title: "Cross Remount Source",
+      content: "Pending facts",
+      updatedAt: "2027-01-01T00:05:00.000Z",
+    });
+    controlled.saveRequests[0]?.deferred.resolve(fifth);
+    assert.equal(await pendingSave, false);
+    await flushMicrotasks();
+    assert.equal(controlled.listRequests.length, 3);
+    assert.equal(growthAfter.getSnapshot().loading, true);
+    assert.equal(growthAfter.startCreate(), false);
+
+    staleReturningGet?.deferred.resolve(four);
+    await flushMicrotasks();
+    assert.equal(controlled.listRequests.length, 4);
+    assert.equal(growthAfter.getSnapshot().loading, true);
+    assert.equal(growthAfter.getSnapshot().submitting, false);
+    const five = [fifth, ...four];
+    controlled.listRequests[3]?.deferred.resolve(five);
+    assert.equal(await returningLoad, true);
+    const settled = growthAfter.getSnapshot();
+    assert.equal(settled.loading, false);
+    assert.equal(settled.submitting, false);
+    assert.deepEqual(settled.sources.map((item) => item.id).sort(), [
+      "src_1",
+      "src_2",
+      "src_3",
+      "src_4",
+      "src_5",
+    ]);
+    assert.equal(settled.draft.title, "");
+    assert.equal(growthAfter.startCreate(), true);
+    assert.equal(growthAfter.cancelEdit(), true);
   });
 });
