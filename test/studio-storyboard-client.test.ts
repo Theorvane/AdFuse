@@ -474,10 +474,22 @@ describe("StudioClient storyboard and composer contract", () => {
       );
     }
 
+    const validSelection = {
+      revision: 2,
+      activeDraftId: "drf_test",
+      previewFormat: "4:5" as const,
+      previewChannel: "tiktok" as const,
+      selectedSceneRole: "cta" as const,
+    };
     const invalidSaves = [
       composerState({ revision: 1 }),
       composerState({ revision: 3 }),
       composerState({ workspaceId: "launch", revision: 2 }),
+      composerState({ ...validSelection, activeDraftId: "drf_other" }),
+      composerState({ ...validSelection, activeDraftId: null }),
+      composerState({ ...validSelection, previewFormat: "16:9" }),
+      composerState({ ...validSelection, previewChannel: "youtube" }),
+      composerState({ ...validSelection, selectedSceneRole: "hook" }),
     ];
     for (const responseState of invalidSaves) {
       const stub = createFetchStub([jsonResponse(200, { composerState: responseState })]);

@@ -35,6 +35,7 @@ import {
   type StoryboardScene,
   type StoryboardSceneRole,
   type StoryboardValueProposition,
+  truncateTextUnits,
   type WorkspaceSettings,
   type WorkspaceSettingsInput,
 } from "../src/studio.ts";
@@ -604,9 +605,7 @@ function cleanTemplateText(value: string, maxLength: number): string {
     })
     .join("");
   const cleaned = withoutControls.replace(/\s+/g, " ").trim();
-  const characters = Array.from(cleaned);
-  if (characters.length <= maxLength) return cleaned;
-  return characters.slice(0, maxLength).join("").trim();
+  return truncateTextUnits(cleaned, maxLength);
 }
 
 function buildBrandSnapshot(brandKit: BrandKit): BrandSnapshot {
@@ -1068,6 +1067,48 @@ export function createStudioService(db: DatabaseSync): StudioService {
       }
       const brandKit = getStudioBrandKit(db, workspaceId);
       const template = buildStoryboardTemplate(source, brandKit, requestedName);
+      const generatedIssues: string[] = [];
+      const generatedInputResult = validateStoryboardDraftInput({
+        name: template.name,
+        tone: template.tone,
+        scenes: template.scenes,
+        channelCopies: template.channelCopies,
+        captionsEnabled: template.captionsEnabled,
+      });
+      if (!generatedInputResult.ok) generatedIssues.push(...generatedInputResult.issues);
+      if (template.valuePropositions.length !== 3) {
+        generatedIssues.push("valuePropositions must contain exactly 3 items");
+      }
+      for (const [index, proposition] of template.valuePropositions.entries()) {
+        readRequiredText(
+          proposition.title,
+          `valuePropositions[${index}].title`,
+          60,
+          generatedIssues,
+        );
+        readRequiredText(
+          proposition.body,
+          `valuePropositions[${index}].body`,
+          180,
+          generatedIssues,
+        );
+      }
+      readRequiredText(template.sourceTitle, "sourceTitle", 200, generatedIssues);
+      const snapshotResult = validateBrandKitInput({
+        name: template.brandSnapshot.name,
+        accent: template.brandSnapshot.accent,
+        ink: template.brandSnapshot.ink,
+        paper: template.brandSnapshot.paper,
+        tone: template.brandSnapshot.tone,
+        mediaAssets: template.brandSnapshot.mediaAssets,
+      });
+      if (!snapshotResult.ok) {
+        generatedIssues.push(...snapshotResult.issues.map((issue) => `brandSnapshot: ${issue}`));
+      }
+      if (generatedIssues.length > 0 || !generatedInputResult.ok) {
+        return invalid("Generated storyboard draft failed validation.", generatedIssues);
+      }
+      const generated = generatedInputResult.value;
       const timestamp = new Date().toISOString();
       const draft: StoryboardDraft = {
         id: `drf_${randomUUID()}`,
@@ -1075,12 +1116,12 @@ export function createStudioService(db: DatabaseSync): StudioService {
         sourceId: source.id,
         sourceKind: source.kind,
         sourceTitle: template.sourceTitle,
-        name: template.name,
-        tone: template.tone,
+        name: generated.name,
+        tone: generated.tone,
         valuePropositions: template.valuePropositions,
-        scenes: template.scenes,
-        channelCopies: template.channelCopies,
-        captionsEnabled: template.captionsEnabled,
+        scenes: generated.scenes,
+        channelCopies: generated.channelCopies,
+        captionsEnabled: generated.captionsEnabled,
         brandSnapshot: template.brandSnapshot,
         brandSnapshotStale: false,
         revision: 1,

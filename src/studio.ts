@@ -334,6 +334,15 @@ export function storyboardTotalDuration(scenes: readonly StoryboardScene[]): num
   return scenes.reduce((total, scene) => total + scene.durationSeconds, 0);
 }
 
+export function truncateTextUnits(value: string, maxLength: number): string {
+  if (maxLength <= 0) return "";
+  if (value.length <= maxLength) return value;
+  let end = maxLength;
+  const lastCode = value.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+  return value.slice(0, end).trim();
+}
+
 export function isBrandTone(value: unknown): value is BrandTone {
   return typeof value === "string" && (BRAND_TONES as readonly string[]).includes(value);
 }

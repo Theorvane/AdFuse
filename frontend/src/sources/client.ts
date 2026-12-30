@@ -899,7 +899,11 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         composerState === null ||
         composerState.workspaceId !== workspaceId ||
         !isIncrementableRevision(saveOptions.expectedRevision) ||
-        composerState.revision !== saveOptions.expectedRevision + 1
+        composerState.revision !== saveOptions.expectedRevision + 1 ||
+        composerState.activeDraftId !== input.activeDraftId ||
+        composerState.previewFormat !== input.previewFormat ||
+        composerState.previewChannel !== input.previewChannel ||
+        composerState.selectedSceneRole !== input.selectedSceneRole
       ) {
         throw unexpectedResponse();
       }

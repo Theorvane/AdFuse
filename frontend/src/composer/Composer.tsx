@@ -47,7 +47,6 @@ import {
 } from "../../../src/studio.ts";
 import type { StudioClient } from "../sources/client.ts";
 import { createComposerFlow } from "./composer-flow.ts";
-import { restoreComposerFocusIfUnclaimed } from "./composer-focus.ts";
 
 interface ComposerProps {
   readonly client: StudioClient;
@@ -168,12 +167,13 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
   useEffect(() => {
     if (!reapplyFocusPendingRef.current || snapshot.reapplyingBrand) return;
     reapplyFocusPendingRef.current = false;
-    restoreComposerFocusIfUnclaimed(
-      document.activeElement,
-      document.body,
-      document.documentElement,
-      reapplyTriggerRef.current,
-    );
+    const trigger = reapplyTriggerRef.current;
+    if (trigger === null || trigger.disabled) return;
+    const active = document.activeElement;
+    if (active === null || active === document.body || active === document.documentElement) {
+      trigger.focus({ preventScroll: false });
+      trigger.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   });
 
   const busy =

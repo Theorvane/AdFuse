@@ -101,7 +101,7 @@ function trackWorkspaceWrite(
   state.pending.add(settled);
 }
 
-function workspaceWriteSnapshot(
+export function sourceWriteSnapshot(
   client: StudioClient,
   workspaceId: string,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
@@ -116,10 +116,10 @@ async function listSourcesReconciled(
   isCancelled: () => boolean,
 ): Promise<Source[] | null> {
   for (;;) {
-    const before = workspaceWriteSnapshot(client, workspaceId);
+    const before = sourceWriteSnapshot(client, workspaceId);
     const list = await client.listSources(workspaceId);
     if (isCancelled()) return null;
-    const after = workspaceWriteSnapshot(client, workspaceId);
+    const after = sourceWriteSnapshot(client, workspaceId);
     const pending = new Set<Promise<void>>([...before.pending, ...after.pending]);
     if (before.version === after.version && pending.size === 0) return list;
     if (pending.size > 0) {

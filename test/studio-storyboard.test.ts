@@ -202,6 +202,118 @@ describe("Phase 4 storyboard drafts and composer state", () => {
     }
   });
 
+  it("aligns Unicode text lengths for emoji sources, validates before insert, and heals legacy out-of-range drafts", (t) => {
+    const dir = createTempDir(t);
+    const dbPath = join(dir, "unicode.sqlite");
+    const db = openStudioDatabase(dbPath);
+    const service = createStudioService(db);
+    const source = service.saveSource("growth", {
+      input: { kind: "app", title: "Kettle", content: "😀".repeat(90) },
+    });
+    assert.equal(source.ok, true);
+    if (!source.ok) return;
+    const created = service.saveDraft("growth", { sourceId: source.source.id });
+    assert.equal(created.ok, true);
+    if (!created.ok) return;
+    const draft = created.draft;
+    assert.equal(draft.name, "Kettle");
+    assert.ok(draft.sourceTitle.length <= 200);
+    assert.ok(draft.valuePropositions.every((prop) => prop.title.length <= 60));
+    assert.ok(draft.valuePropositions.every((prop) => prop.body.length <= 180));
+    assert.ok(draft.scenes.every((scene) => scene.title.length <= 60));
+    assert.ok(draft.scenes.every((scene) => scene.script.length <= 240));
+    assert.ok(draft.scenes.every((scene) => scene.caption.length <= 120));
+    assert.ok(Object.values(draft.channelCopies).every((copy) => copy.title.length <= 60));
+    assert.ok(Object.values(draft.channelCopies).every((copy) => copy.caption.length <= 300));
+    const endsWithHighSurrogate = (value: string): boolean => {
+      const code = value.charCodeAt(value.length - 1);
+      return code >= 0xd800 && code <= 0xdbff;
+    };
+    assert.ok(draft.scenes.every((scene) => !endsWithHighSurrogate(scene.caption)));
+    assert.ok(draft.scenes.every((scene) => !endsWithHighSurrogate(scene.script)));
+    assert.ok(
+      Object.values(draft.channelCopies).every((copy) => !endsWithHighSurrogate(copy.caption)),
+    );
+    db.close();
+
+    const reopened = openStudioDatabase(dbPath);
+    t.after(() => reopened.close());
+    const reopenedService = createStudioService(reopened);
+    const listedAfterRestart = reopenedService.listDrafts("growth");
+    assert.equal(listedAfterRestart.ok, true);
+    if (!listedAfterRestart.ok) return;
+    assert.equal(listedAfterRestart.drafts.length, 1);
+    assert.equal(listedAfterRestart.drafts[0]?.id, draft.id);
+
+    const savedAfterRestart = reopenedService.saveDraft("growth", {
+      draftId: draft.id,
+      expectedRevision: 1,
+      input: draftInputFrom(draft, { name: "Emoji Story Saved" }),
+    });
+    assert.equal(savedAfterRestart.ok, true);
+    if (!savedAfterRestart.ok) return;
+    assert.equal(savedAfterRestart.draft.revision, 2);
+
+    const legacyOverlong = "W".repeat(180);
+    const legacyEmoji = `A${"😀".repeat(130)}`;
+    reopened
+      .prepare(
+        "UPDATE storyboard_scenes SET title = ?, script = ?, caption = ? WHERE draft_id = ? AND role = 'problem'",
+      )
+      .run("T".repeat(70), legacyEmoji, legacyOverlong, draft.id);
+    reopened
+      .prepare(
+        "UPDATE storyboard_drafts SET name = ?, source_title = ?, value_propositions_json = ?, channel_copies_json = ? WHERE id = ?",
+      )
+      .run(
+        "N".repeat(70),
+        "S".repeat(210),
+        JSON.stringify([
+          { title: "P".repeat(70), body: "B".repeat(200) },
+          { title: "Second", body: "Second body" },
+          { title: "Third", body: "Third body" },
+        ]),
+        JSON.stringify({
+          youtube: { title: "Y".repeat(70), caption: "C".repeat(320) },
+          instagram: { title: "I".repeat(70), caption: "J".repeat(320) },
+          tiktok: { title: "K".repeat(70), caption: "L".repeat(320) },
+        }),
+        draft.id,
+      );
+
+    const healedList = reopenedService.listDrafts("growth");
+    assert.equal(healedList.ok, true);
+    if (!healedList.ok) return;
+    const healed = healedList.drafts.find((item) => item.id === draft.id);
+    assert.ok(healed);
+    if (healed === undefined) return;
+    assert.equal(healed.name.length, 60);
+    assert.equal(healed.sourceTitle.length, 200);
+    const problemScene = healed.scenes.find((scene) => scene.role === "problem");
+    assert.ok(problemScene);
+    if (problemScene === undefined) return;
+    assert.equal(problemScene.title.length, 60);
+    assert.ok(problemScene.script.length <= 240);
+    assert.equal(problemScene.script.length, 239);
+    assert.equal(problemScene.caption.length, 120);
+    assert.ok(!endsWithHighSurrogate(problemScene.script));
+    assert.ok(healed.valuePropositions.every((prop) => prop.title.length <= 60));
+    assert.ok(healed.valuePropositions.every((prop) => prop.body.length <= 180));
+    assert.ok(Object.values(healed.channelCopies).every((copy) => copy.title.length <= 60));
+    assert.ok(Object.values(healed.channelCopies).every((copy) => copy.caption.length <= 300));
+
+    const healedSave = reopenedService.saveDraft("growth", {
+      draftId: healed.id,
+      expectedRevision: 2,
+      input: draftInputFrom(healed, { name: "Healed Draft Saved" }),
+    });
+    assert.equal(healedSave.ok, true);
+    if (healedSave.ok) {
+      assert.equal(healedSave.draft.revision, 3);
+      assert.equal(healedSave.draft.name, "Healed Draft Saved");
+    }
+  });
+
   it("isolates drafts and composer state per workspace and rejects cross-workspace source/draft access", (t) => {
     const dir = createTempDir(t);
     const db = openStudioDatabase(join(dir, "isolation.sqlite"));

@@ -478,6 +478,7 @@ describe("composer flow async coordination", () => {
 
     const reload = flow.reloadStateAfterConflict();
     assert.equal(flow.getSnapshot().stateReloading, true);
+    controlled.draftLists[1]?.deferred.reject(new StudioClientError("unavailable", "Offline"));
     controlled.stateGets[1]?.deferred.reject(new StudioClientError("unavailable", "Offline"));
     assert.equal(await reload, false);
     assert.equal(
@@ -487,6 +488,7 @@ describe("composer flow async coordination", () => {
     assert.equal(flow.getSnapshot().stateProblem?.code, "conflict");
 
     const retry = flow.reloadStateAfterConflict();
+    controlled.draftLists[2]?.deferred.resolve([active]);
     controlled.stateGets[2]?.deferred.resolve(
       composerState({
         activeDraftId: active.id,
@@ -504,6 +506,67 @@ describe("composer flow async coordination", () => {
     assert.equal(recovered.composerState?.previewChannel, "instagram");
     assert.equal(recovered.composerState?.selectedSceneRole, "demo");
     assert.equal(recovered.stateNotice, "최신 컴포저 상태를 불러왔습니다. 다시 선택해 주세요.");
+  });
+
+  it("refreshes drafts and selection together on conflict reload and retains local edits when recovery fails", async () => {
+    const active = draft({ name: "Existing Draft", revision: 2 });
+    const createdElsewhere = draft({
+      id: "drf_new",
+      name: "Created In Another Session",
+      revision: 1,
+    });
+    const { controlled, flow } = await loadedFlow({
+      drafts: [active],
+      state: composerState({ activeDraftId: active.id, revision: 2 }),
+    });
+    assert.equal(flow.updateDraftName("Local Unsaved Draft"), true);
+    const selecting = flow.selectPreviewFormat("4:5");
+    controlled.stateSaves[0]?.deferred.reject(
+      new StudioClientError("conflict", "Composer state changed elsewhere"),
+    );
+    assert.equal(await selecting, false);
+    assert.equal(flow.getSnapshot().stateProblem?.code, "conflict");
+
+    const failedReload = flow.reloadStateAfterConflict();
+    controlled.draftLists[1]?.deferred.reject(new StudioClientError("unavailable", "Offline"));
+    controlled.stateGets[1]?.deferred.reject(new StudioClientError("unavailable", "Offline"));
+    assert.equal(await failedReload, false);
+    const failed = flow.getSnapshot();
+    assert.equal(failed.activeDraft?.id, active.id);
+    assert.equal(failed.draftForm?.name, "Local Unsaved Draft");
+    assert.deepEqual(
+      failed.drafts.map((item) => item.id),
+      [active.id],
+    );
+    assert.equal(failed.stateProblem?.code, "conflict");
+    assert.equal(failed.stateReloadProblem?.title, "최신 컴포저 상태를 불러오지 못했습니다.");
+
+    const retryReload = flow.reloadStateAfterConflict();
+    controlled.draftLists[2]?.deferred.resolve([active, createdElsewhere]);
+    controlled.stateGets[2]?.deferred.resolve(
+      composerState({
+        activeDraftId: createdElsewhere.id,
+        previewFormat: "1:1",
+        previewChannel: "tiktok",
+        selectedSceneRole: "cta",
+        revision: 4,
+      }),
+    );
+    assert.equal(await retryReload, true);
+    const recovered = flow.getSnapshot();
+    assert.equal(recovered.stateProblem, null);
+    assert.equal(recovered.stateReloadProblem, null);
+    assert.deepEqual(
+      recovered.drafts.map((item) => item.id).sort(),
+      [active.id, createdElsewhere.id].sort(),
+    );
+    assert.equal(recovered.composerState?.activeDraftId, createdElsewhere.id);
+    assert.equal(recovered.activeDraft?.id, createdElsewhere.id);
+    assert.equal(recovered.activeDraft?.name, "Created In Another Session");
+    assert.equal(recovered.draftForm?.name, "Created In Another Session");
+    assert.equal(recovered.composerState?.previewFormat, "1:1");
+    assert.equal(recovered.composerState?.previewChannel, "tiktok");
+    assert.equal(recovered.composerState?.selectedSceneRole, "cta");
   });
 
   it("loads empty Launch state and reports create/load failures for retry", async () => {

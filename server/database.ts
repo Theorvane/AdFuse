@@ -29,6 +29,7 @@ import {
   type StoryboardScene,
   type StoryboardValueProposition,
   type StoryChannelCopy,
+  truncateTextUnits,
   type WorkspaceId,
   type WorkspaceSettings,
   type WorkspaceSettingsInput,
@@ -817,6 +818,10 @@ const COMPOSER_STATE_COLUMNS = `
   revision, created_at, updated_at
 `;
 
+function boundedStoredText(value: string, maxLength: number): string {
+  return truncateTextUnits(value.trim(), maxLength);
+}
+
 function parseStoredValuePropositions(raw: string, draftId: string): StoryboardValueProposition[] {
   const parsed = JSON.parse(raw) as unknown;
   if (!Array.isArray(parsed)) {
@@ -831,7 +836,10 @@ function parseStoredValuePropositions(raw: string, draftId: string): StoryboardV
     if (typeof record.title !== "string" || typeof record.body !== "string") {
       throw new Error(`Stored storyboard draft ${draftId} has invalid value propositions`);
     }
-    values.push({ title: record.title, body: record.body });
+    values.push({
+      title: boundedStoredText(record.title, 60),
+      body: boundedStoredText(record.body, 180),
+    });
   }
   return values;
 }
@@ -848,7 +856,10 @@ function parseStoredChannelCopy(
   if (typeof record.title !== "string" || typeof record.caption !== "string") {
     throw new Error(`Stored storyboard draft ${draftId} has invalid ${channel} copy`);
   }
-  return { title: record.title, caption: record.caption };
+  return {
+    title: boundedStoredText(record.title, 60),
+    caption: boundedStoredText(record.caption, 300),
+  };
 }
 
 function parseStoredChannelCopies(raw: string, draftId: string): StoryboardChannelCopies {
@@ -902,7 +913,7 @@ function parseStoredBrandSnapshot(raw: string, draftId: string): BrandSnapshot {
   return {
     brandRevision: record.brandRevision,
     preset: record.preset,
-    name: record.name,
+    name: boundedStoredText(record.name, 24),
     accent: record.accent,
     ink: record.ink,
     paper: record.paper,
@@ -931,9 +942,9 @@ function rowToStoryboardDraft(
     }
     return {
       role: scene.role,
-      title: scene.title,
-      script: scene.script,
-      caption: scene.caption,
+      title: boundedStoredText(scene.title, 60),
+      script: boundedStoredText(scene.script, 240),
+      caption: boundedStoredText(scene.caption, 120),
       durationSeconds: Number(scene.duration_seconds),
     };
   });
@@ -943,8 +954,8 @@ function rowToStoryboardDraft(
     workspaceId: row.workspace_id,
     sourceId: row.source_id,
     sourceKind: row.source_kind as SourceKind,
-    sourceTitle: row.source_title,
-    name: row.name,
+    sourceTitle: boundedStoredText(row.source_title, 200),
+    name: boundedStoredText(row.name, 60),
     tone: row.tone,
     valuePropositions: parseStoredValuePropositions(row.value_propositions_json, row.id),
     scenes,

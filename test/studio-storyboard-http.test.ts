@@ -29,6 +29,7 @@ function createTempDir(t: TestContext): string {
 
 interface RunningServer {
   readonly origin: string;
+  readonly db: ReturnType<typeof openStudioDatabase>;
   stop(): Promise<void>;
 }
 
@@ -48,7 +49,7 @@ async function startServer(t: TestContext, dbPath: string): Promise<RunningServe
     }
   };
   t.after(stop);
-  return { origin, stop };
+  return { origin, db, stop };
 }
 
 describe("storyboard and composer HTTP transport", () => {
@@ -391,5 +392,69 @@ describe("storyboard and composer HTTP transport", () => {
     assert.equal(reapplied.brandSnapshot.brandRevision, 2);
     assert.equal(reapplied.name, "Client Story");
     assert.deepEqual(await client.listDrafts("launch"), []);
+  });
+
+  it("accepts emoji-generated drafts and heals legacy out-of-range rows through the real client", async (t) => {
+    const dir = createTempDir(t);
+    const server = await startServer(t, join(dir, "studio.sqlite"));
+    const browserLikeFetch: typeof fetch = (input, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (method !== "GET" && method !== "HEAD") headers.set("Origin", server.origin);
+      return fetch(input, { ...init, headers });
+    };
+    const client = createStudioClient({
+      fetch: browserLikeFetch,
+      apiBase: "./api/",
+      documentBase: `${server.origin}/`,
+    });
+
+    const source = await client.saveSource("growth", {
+      kind: "app",
+      title: "Kettle",
+      content: "😀".repeat(90),
+    });
+    const created = await client.createDraft("growth", { sourceId: source.id });
+    assert.equal(created.draft.name, "Kettle");
+    assert.ok(created.draft.scenes.every((scene) => scene.caption.length <= 120));
+    assert.ok(created.draft.scenes.every((scene) => scene.script.length <= 240));
+    assert.ok(
+      Object.values(created.draft.channelCopies).every((copy) => copy.caption.length <= 300),
+    );
+
+    const initialList = await client.listDrafts("growth");
+    assert.deepEqual(
+      initialList.map((draft) => draft.id),
+      [created.draft.id],
+    );
+    server.db
+      .prepare("UPDATE storyboard_scenes SET caption = ? WHERE draft_id = ? AND role = 'problem'")
+      .run("😀".repeat(90), created.draft.id);
+
+    const healedList = await client.listDrafts("growth");
+    assert.equal(healedList.length, 1);
+    const healed = healedList[0];
+    assert.ok(healed);
+    if (healed === undefined) return;
+    const problemScene = healed.scenes.find((scene) => scene.role === "problem");
+    assert.ok(problemScene);
+    if (problemScene === undefined) return;
+    assert.ok(problemScene.caption.length <= 120);
+    const lastCode = problemScene.caption.charCodeAt(problemScene.caption.length - 1);
+    assert.equal(lastCode >= 0xd800 && lastCode <= 0xdbff, false);
+
+    const saved = await client.saveDraft(
+      "growth",
+      {
+        name: "Healed Emoji Draft",
+        tone: healed.tone,
+        scenes: healed.scenes,
+        channelCopies: healed.channelCopies,
+        captionsEnabled: healed.captionsEnabled,
+      },
+      { draftId: healed.id, expectedRevision: healed.revision },
+    );
+    assert.equal(saved.revision, healed.revision + 1);
+    assert.equal(saved.name, "Healed Emoji Draft");
   });
 });

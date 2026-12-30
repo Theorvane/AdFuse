@@ -11,7 +11,9 @@ import type {
   StoryChannelCopy,
   StudioErrorCode,
 } from "../../../src/studio.ts";
+import { configWriteSnapshot } from "../settings/workspace-config-flow.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
+import { sourceWriteSnapshot } from "../sources/sources-flow.ts";
 
 export interface ComposerProblem {
   readonly code: StudioErrorCode;
@@ -70,8 +72,9 @@ interface ComposerWriteState {
   version: number;
 }
 
-// In-flight draft and composer-state writes are shared per client/workspace
-// across route remounts so returning GETs cannot apply a pre-commit snapshot.
+// In-flight draft and composer-state writes, plus Sources and Brand Kit writes
+// tracked by their route flows, are shared per client/workspace so Composer
+// reads reconcile after cross-navigation with pre-commit snapshots.
 const composerWritesByClient = new WeakMap<StudioClient, Map<string, ComposerWriteState>>();
 
 function composerWriteState(client: StudioClient, workspaceId: string): ComposerWriteState {
@@ -108,9 +111,36 @@ function composerWriteSnapshot(
   client: StudioClient,
   workspaceId: string,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
-  const state = composerWritesByClient.get(client)?.get(workspaceId);
-  if (state === undefined) return { pending: new Set(), version: 0 };
-  return { pending: new Set(state.pending), version: state.version };
+  const own = composerWritesByClient.get(client)?.get(workspaceId);
+  const ownPending = own?.pending ?? new Set<Promise<void>>();
+  const ownVersion = own?.version ?? 0;
+  const sourceWrites = sourceWriteSnapshot(client, workspaceId);
+  const configWrites = configWriteSnapshot(client, workspaceId);
+  return {
+    pending: new Set<Promise<void>>([
+      ...ownPending,
+      ...sourceWrites.pending,
+      ...configWrites.pending,
+    ]),
+    version: ownVersion + sourceWrites.version + configWrites.version,
+  };
+}
+
+function pendingComposerWriteDrain(
+  client: StudioClient,
+  workspaceId: string,
+): Promise<void> | null {
+  const initial = composerWriteSnapshot(client, workspaceId);
+  if (initial.pending.size === 0) return null;
+  return (async () => {
+    let pending = [...initial.pending];
+    for (;;) {
+      await Promise.allSettled(pending);
+      const next = composerWriteSnapshot(client, workspaceId);
+      if (next.pending.size === 0) return;
+      pending = [...next.pending];
+    }
+  })();
 }
 
 async function fetchComposerReconciled<T>(
@@ -363,11 +393,16 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
       draftNotice: null,
       draftReloadProblem: null,
     });
-    const operation = client.createDraft(workspaceId, {
-      sourceId,
-      ...(inputName.length === 0 ? {} : { name: inputName }),
-    });
-    trackComposerWrite(client, workspaceId, operation);
+    const startRequest = () => {
+      const request = client.createDraft(workspaceId, {
+        sourceId,
+        ...(inputName.length === 0 ? {} : { name: inputName }),
+      });
+      trackComposerWrite(client, workspaceId, request);
+      return request;
+    };
+    const pendingWait = pendingComposerWriteDrain(client, workspaceId);
+    const operation = pendingWait === null ? startRequest() : pendingWait.then(startRequest);
     return operation.then(
       ({ draft, composerState }) => {
         if (disposed) return false;
@@ -558,8 +593,13 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
       draftNotice: null,
       draftReloadProblem: null,
     });
-    const operation = client.reapplyDraftBrand(workspaceId, { draftId, expectedRevision });
-    trackComposerWrite(client, workspaceId, operation);
+    const startRequest = () => {
+      const request = client.reapplyDraftBrand(workspaceId, { draftId, expectedRevision });
+      trackComposerWrite(client, workspaceId, request);
+      return request;
+    };
+    const pendingWait = pendingComposerWriteDrain(client, workspaceId);
+    const operation = pendingWait === null ? startRequest() : pendingWait.then(startRequest);
     return operation.then(
       (draft) => {
         if (disposed) return false;
@@ -766,21 +806,31 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
       stateReloadProblem: null,
       stateNotice: null,
     });
-    return fetchComposerReconciled(
-      client,
-      workspaceId,
-      () => client.getComposerState(workspaceId),
-      isCancelled,
-    ).then(
-      (composerState) => {
-        if (composerState === null || isCancelled()) return false;
+    return Promise.all([
+      fetchComposerReconciled(
+        client,
+        workspaceId,
+        () => client.listDrafts(workspaceId),
+        isCancelled,
+      ),
+      fetchComposerReconciled(
+        client,
+        workspaceId,
+        () => client.getComposerState(workspaceId),
+        isCancelled,
+      ),
+    ]).then(
+      ([drafts, composerState]) => {
+        if (drafts === null || composerState === null || isCancelled()) return false;
+        const sortedDrafts = sortDrafts(drafts);
         const activeDraft =
           composerState.activeDraftId === null
             ? null
-            : (state.drafts.find((draft) => draft.id === composerState.activeDraftId) ?? null);
+            : (sortedDrafts.find((draft) => draft.id === composerState.activeDraftId) ?? null);
         const activeChanged = composerState.activeDraftId !== state.activeDraft?.id;
         setState({
           ...state,
+          drafts: sortedDrafts,
           composerState,
           activeDraft,
           draftForm: activeChanged
