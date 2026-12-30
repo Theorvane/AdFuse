@@ -2,14 +2,17 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { extname, resolve, sep } from "node:path";
 import {
+  type BrandKitResponse,
   isLoopbackHostname,
   type ListSourcesResponse,
+  type ResetWorkspaceConfigResponse,
   type SaveSourceResponse,
   type StudioApiError,
   type StudioErrorCode,
   type StudioErrorResponse,
+  type WorkspaceSettingsResponse,
 } from "../src/studio.ts";
-import type { StudioService } from "./studio-service.ts";
+import type { ServiceFailure, StudioService } from "./studio-service.ts";
 
 export const MAX_STUDIO_BODY_BYTES = 1024 * 1024;
 
@@ -192,6 +195,16 @@ function toApiPath(pathname: string): string | null {
   return null;
 }
 
+function sendServiceFailure(res: ServerResponse, failure: ServiceFailure): void {
+  sendError(
+    res,
+    failure.code === "conflict" ? 409 : 400,
+    failure.code,
+    failure.message,
+    failure.issues,
+  );
+}
+
 async function handleApiRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -199,7 +212,7 @@ async function handleApiRequest(
   apiPath: string,
   service: StudioService,
 ): Promise<void> {
-  const match = /^\/api\/workspaces\/([^/]+)\/sources\/?$/.exec(apiPath);
+  const match = /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset)\/?$/.exec(apiPath);
   if (match === null) {
     sendError(res, 404, "invalid", "API route not found.");
     return;
@@ -212,15 +225,98 @@ async function handleApiRequest(
     sendError(res, 400, "invalid", "Workspace identifier is not valid URL encoding.");
     return;
   }
+  const resource = match[2];
 
-  if (method === "GET") {
-    const result = service.listSources(workspaceId);
-    if (!result.ok) {
-      sendError(res, 400, result.code, result.message);
+  if (resource === "sources") {
+    if (method === "GET") {
+      const result = service.listSources(workspaceId);
+      if (!result.ok) {
+        sendError(res, 400, result.code, result.message);
+        return;
+      }
+      const payload: ListSourcesResponse = { sources: result.sources };
+      sendJson(res, 200, payload);
       return;
     }
-    const payload: ListSourcesResponse = { sources: result.sources };
-    sendJson(res, 200, payload);
+    if (method === "POST") {
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) {
+        sendError(res, bodyResult.status, "invalid", bodyResult.message);
+        return;
+      }
+      const result = service.saveSource(workspaceId, bodyResult.body);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: SaveSourceResponse = { source: result.source };
+      sendJson(res, result.created ? 201 : 200, payload);
+      return;
+    }
+    res.setHeader("Allow", "GET, POST");
+    sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+    return;
+  }
+
+  if (resource === "brand") {
+    if (method === "GET") {
+      const result = service.getBrandKit(workspaceId);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: BrandKitResponse = { brandKit: result.brandKit };
+      sendJson(res, 200, payload);
+      return;
+    }
+    if (method === "POST") {
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) {
+        sendError(res, bodyResult.status, "invalid", bodyResult.message);
+        return;
+      }
+      const result = service.saveBrandKit(workspaceId, bodyResult.body);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: BrandKitResponse = { brandKit: result.brandKit };
+      sendJson(res, 200, payload);
+      return;
+    }
+    res.setHeader("Allow", "GET, POST");
+    sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+    return;
+  }
+
+  if (resource === "settings") {
+    if (method === "GET") {
+      const result = service.getSettings(workspaceId);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: WorkspaceSettingsResponse = { settings: result.settings };
+      sendJson(res, 200, payload);
+      return;
+    }
+    if (method === "POST") {
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) {
+        sendError(res, bodyResult.status, "invalid", bodyResult.message);
+        return;
+      }
+      const result = service.saveSettings(workspaceId, bodyResult.body);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: WorkspaceSettingsResponse = { settings: result.settings };
+      sendJson(res, 200, payload);
+      return;
+    }
+    res.setHeader("Allow", "GET, POST");
+    sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
     return;
   }
 
@@ -230,23 +326,19 @@ async function handleApiRequest(
       sendError(res, bodyResult.status, "invalid", bodyResult.message);
       return;
     }
-    const result = service.saveSource(workspaceId, bodyResult.body);
+    const result = service.resetWorkspaceConfig(workspaceId, bodyResult.body);
     if (!result.ok) {
-      sendError(
-        res,
-        result.code === "conflict" ? 409 : 400,
-        result.code,
-        result.message,
-        result.issues,
-      );
+      sendServiceFailure(res, result);
       return;
     }
-    const payload: SaveSourceResponse = { source: result.source };
-    sendJson(res, result.created ? 201 : 200, payload);
+    const payload: ResetWorkspaceConfigResponse = {
+      brandKit: result.brandKit,
+      settings: result.settings,
+    };
+    sendJson(res, 200, payload);
     return;
   }
-
-  res.setHeader("Allow", "GET, POST");
+  res.setHeader("Allow", "POST");
   sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
 }
 

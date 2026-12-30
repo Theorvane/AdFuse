@@ -16,6 +16,14 @@ export function isSourceProvenance(value: unknown): value is SourceProvenance {
   return typeof value === "string" && (SOURCE_PROVENANCES as readonly string[]).includes(value);
 }
 
+export function isPositiveSafeRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+export function isIncrementableRevision(value: unknown): value is number {
+  return isPositiveSafeRevision(value) && value < Number.MAX_SAFE_INTEGER;
+}
+
 /** Loopback hostnames allowed for the local Studio service and its dev proxy. */
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase();
@@ -56,6 +64,206 @@ export interface SaveSourceRequest extends SaveSourceOptions {
 
 export interface SaveSourceResponse {
   readonly source: Source;
+}
+
+export const BRAND_TONES = [
+  "단정하고 단호한 에디토리얼",
+  "친근하고 명확한 설명형",
+  "과감하고 리듬감 있는 캠페인",
+] as const;
+export type BrandTone = (typeof BRAND_TONES)[number];
+
+export const BRAND_PRESETS = {
+  theorvane: {
+    id: "theorvane",
+    name: "Theorvane",
+    label: "Theorvane — Signal Pink",
+    accent: "#EA1C6F",
+    ink: "#17131A",
+    paper: "#F7F3EC",
+    tone: "단정하고 단호한 에디토리얼",
+  },
+  mono: {
+    id: "mono",
+    name: "Theorvane Mono",
+    label: "Theorvane Mono — Editorial",
+    accent: "#262229",
+    ink: "#17131A",
+    paper: "#F2EEE6",
+    tone: "과감하고 리듬감 있는 캠페인",
+  },
+} as const;
+export type BrandPresetKey = keyof typeof BRAND_PRESETS;
+
+export const BRAND_PRESET_IDS = ["theorvane", "mono", "custom"] as const;
+export type BrandPresetId = (typeof BRAND_PRESET_IDS)[number];
+
+export const MEDIA_ASSET_KINDS = ["logo", "image", "document"] as const;
+export type MediaAssetKind = (typeof MEDIA_ASSET_KINDS)[number];
+
+export interface MediaAsset {
+  readonly kind: MediaAssetKind;
+  readonly label: string;
+  readonly filename: string;
+}
+
+export const DELIVERY_FORMATS = ["9:16", "16:9", "1:1", "4:5"] as const;
+export type DeliveryFormat = (typeof DELIVERY_FORMATS)[number];
+
+export const SCHEDULE_TIMEZONE = "Asia/Seoul" as const;
+export type ScheduleTimezone = typeof SCHEDULE_TIMEZONE;
+
+export const SCHEDULE_SLOT_MINUTES = [15, 30, 60] as const;
+export type ScheduleSlotMinutes = (typeof SCHEDULE_SLOT_MINUTES)[number];
+
+export const CONNECTION_SERVICES = ["youtube", "instagram", "tiktok"] as const;
+export type ConnectionServiceId = (typeof CONNECTION_SERVICES)[number];
+
+export interface ChannelConnections {
+  readonly youtube: boolean;
+  readonly instagram: boolean;
+  readonly tiktok: boolean;
+}
+
+export interface BrandKit {
+  readonly workspaceId: WorkspaceId;
+  readonly preset: BrandPresetId;
+  readonly name: string;
+  readonly accent: string;
+  readonly ink: string;
+  readonly paper: string;
+  readonly tone: BrandTone;
+  readonly mediaAssets: readonly MediaAsset[];
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface BrandKitInput {
+  readonly name: string;
+  readonly accent: string;
+  readonly ink: string;
+  readonly paper: string;
+  readonly tone: BrandTone;
+  readonly mediaAssets: readonly MediaAsset[];
+}
+
+export interface SaveBrandKitRequest {
+  readonly expectedRevision: number;
+  readonly input: BrandKitInput;
+}
+
+export interface BrandKitResponse {
+  readonly brandKit: BrandKit;
+}
+
+export interface WorkspaceSettings {
+  readonly workspaceId: WorkspaceId;
+  readonly defaultFormats: readonly DeliveryFormat[];
+  readonly scheduleTimezone: ScheduleTimezone;
+  readonly scheduleSlotMinutes: ScheduleSlotMinutes;
+  readonly connections: ChannelConnections;
+  readonly monthlyBudgetKrw: number;
+  readonly externalHosting: false;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface WorkspaceSettingsInput {
+  readonly defaultFormats: readonly DeliveryFormat[];
+  readonly scheduleTimezone: ScheduleTimezone;
+  readonly scheduleSlotMinutes: ScheduleSlotMinutes;
+  readonly connections: ChannelConnections;
+  readonly monthlyBudgetKrw: number;
+  readonly externalHosting: false;
+}
+
+export interface SaveWorkspaceSettingsRequest {
+  readonly expectedRevision: number;
+  readonly input: WorkspaceSettingsInput;
+}
+
+export interface WorkspaceSettingsResponse {
+  readonly settings: WorkspaceSettings;
+}
+
+export interface ResetWorkspaceConfigRequest {
+  readonly expectedBrandRevision: number;
+  readonly expectedSettingsRevision: number;
+}
+
+export interface ResetWorkspaceConfigResponse {
+  readonly brandKit: BrandKit;
+  readonly settings: WorkspaceSettings;
+}
+
+export function isBrandTone(value: unknown): value is BrandTone {
+  return typeof value === "string" && (BRAND_TONES as readonly string[]).includes(value);
+}
+
+export function isBrandPresetId(value: unknown): value is BrandPresetId {
+  return typeof value === "string" && (BRAND_PRESET_IDS as readonly string[]).includes(value);
+}
+
+export function isMediaAssetKind(value: unknown): value is MediaAssetKind {
+  return typeof value === "string" && (MEDIA_ASSET_KINDS as readonly string[]).includes(value);
+}
+
+export function isDeliveryFormat(value: unknown): value is DeliveryFormat {
+  return typeof value === "string" && (DELIVERY_FORMATS as readonly string[]).includes(value);
+}
+
+export function isScheduleSlotMinutes(value: unknown): value is ScheduleSlotMinutes {
+  return typeof value === "number" && (SCHEDULE_SLOT_MINUTES as readonly number[]).includes(value);
+}
+
+export function isHexColor(value: unknown): value is string {
+  return typeof value === "string" && /^#[0-9A-Fa-f]{6}$/.test(value);
+}
+
+export function brandPresetFor(
+  accent: string,
+  ink: string,
+  paper: string,
+  tone: string,
+): BrandPresetId {
+  for (const preset of Object.values(BRAND_PRESETS)) {
+    if (
+      accent.toUpperCase() === preset.accent &&
+      ink.toUpperCase() === preset.ink &&
+      paper.toUpperCase() === preset.paper &&
+      tone === preset.tone
+    ) {
+      return preset.id;
+    }
+  }
+  return "custom";
+}
+
+function relativeLuminance(hex: string): number | null {
+  if (!isHexColor(hex)) return null;
+  const channels = [1, 3, 5].map(
+    (offset) => Number.parseInt(hex.slice(offset, offset + 2), 16) / 255,
+  );
+  const linear = channels.map((channel) =>
+    channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4,
+  );
+  const [red = 0, green = 0, blue = 0] = linear;
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+export function contrastRatio(foregroundHex: string, backgroundHex: string): number | null {
+  const foreground = relativeLuminance(foregroundHex);
+  const background = relativeLuminance(backgroundHex);
+  if (foreground === null || background === null) return null;
+  return (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05);
+}
+
+export function contrastFeedbackLabel(ratio: number): string {
+  if (ratio >= 4.5) return "AA";
+  if (ratio >= 3) return "큰 텍스트 AA";
+  return "대비 낮음";
 }
 
 export const STUDIO_ERROR_CODES = ["invalid", "conflict", "unavailable"] as const;

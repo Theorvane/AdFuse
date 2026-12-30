@@ -38,6 +38,8 @@ import {
   weeklyScheduledCount,
 } from "./calendar/calendar.ts";
 import { createWorkspaceFixtures, WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
+import { BrandKit } from "./settings/BrandKit.tsx";
+import { Settings } from "./settings/Settings.tsx";
 import type { StudioClient } from "./sources/client.ts";
 import { Sources } from "./sources/Sources.tsx";
 
@@ -70,7 +72,7 @@ interface OfflineCopy {
   readonly emptyDescription: string;
 }
 
-type OfflineRouteId = Exclude<Route, "calendar" | "sources">;
+type OfflineRouteId = Exclude<Route, "calendar" | "sources" | "brand" | "settings">;
 
 const OFFLINE_COPY: Record<OfflineRouteId, OfflineCopy> = {
   composer: {
@@ -82,15 +84,6 @@ const OFFLINE_COPY: Record<OfflineRouteId, OfflineCopy> = {
     emptyDescription:
       "소스 수집, 브랜드 설정, 장면 편집과 초안 저장이 준비되면 이 화면에서 스토리보드를 만들 수 있습니다. 지금은 런치 캘린더의 샘플 일정만 둘러볼 수 있습니다.",
   },
-  brand: {
-    eyebrow: "04",
-    en: "Media / Brand Kit",
-    title: "미디어 · 브랜드 키트",
-    lead: "브랜드명·팔레트·톤과 로컬 미디어 자산을 관리하는 화면입니다. 브랜드 설정과 업로드는 이후 단계에서 구현됩니다.",
-    emptyTitle: "브랜드 키트는 아직 오프라인 준비 단계입니다",
-    emptyDescription:
-      "워크스페이스별 브랜드 프리셋, 대비 확인, 기본 형식과 로컬 미디어 자산이 준비되면 이 화면에서 편집할 수 있습니다. 현재는 어떤 파일도 업로드하거나 저장하지 않습니다.",
-  },
   analytics: {
     eyebrow: "05",
     en: "Analytics",
@@ -99,15 +92,6 @@ const OFFLINE_COPY: Record<OfflineRouteId, OfflineCopy> = {
     emptyTitle: "애널리틱스는 아직 오프라인 준비 단계입니다",
     emptyDescription:
       "승인된 게시와 로컬 영수증이 쌓이면 이 화면에서 채널별 결과를 확인할 수 있습니다. 지금은 어떤 채널 지표도 수집하거나 시뮬레이션하지 않습니다.",
-  },
-  settings: {
-    eyebrow: "06",
-    en: "Settings",
-    title: "설정",
-    lead: "채널 연결, 외부 호스팅, 워크스페이스 기본값과 로컬 데이터를 관리하는 화면입니다. 외부 호스팅은 기본값 OFF로 유지됩니다.",
-    emptyTitle: "설정은 아직 오프라인 준비 단계입니다",
-    emptyDescription:
-      "워크스페이스 기본값과 채널 연결 상태, 로컬 데이터 초기화는 이후 단계에서 연결됩니다. 현재 셸은 외부 요청이나 호스팅을 사용하지 않습니다.",
   },
 };
 
@@ -549,7 +533,7 @@ export function App({ client }: { readonly client: StudioClient }) {
         </div>
         <p className="side-kicker">LOCAL / OFFLINE</p>
         <p>
-          생성·예약·게시·연결은 아직 구현되지 않았습니다. 소스 라이브러리는 로컬 SQLite에 저장되며,
+          생성·예약·게시·연결은 아직 구현되지 않았습니다. 소스·브랜드·설정은 로컬 SQLite에 저장되며,
           캘린더 샘플 픽스처는 새로고침하면 초기화됩니다.
         </p>
         <p className="side-ver">
@@ -713,6 +697,20 @@ export function App({ client }: { readonly client: StudioClient }) {
                 />
               ) : route === "sources" ? (
                 <Sources
+                  client={client}
+                  key={workspaceId}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
+                />
+              ) : route === "brand" ? (
+                <BrandKit
+                  client={client}
+                  key={workspaceId}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
+                />
+              ) : route === "settings" ? (
+                <Settings
                   client={client}
                   key={workspaceId}
                   workspaceId={workspaceId}

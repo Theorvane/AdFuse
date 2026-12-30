@@ -168,6 +168,10 @@ describe("StudioClient contract", () => {
       { sources: [source({ workspaceId: "launch" })] },
       { sources: [source({ content: "" })] },
       { sources: [source({ revision: 0 })] },
+      { sources: [source({ revision: -1 })] },
+      { sources: [source({ revision: 1.5 })] },
+      { sources: [source({ revision: 2 ** 53 })] },
+      { sources: [source({ revision: Number.MAX_VALUE })] },
       { sources: [source({ provenance: "fetched" as Source["provenance"] })] },
       { sources: [source({ url: 42 as unknown as string })] },
     ];
@@ -250,6 +254,18 @@ describe("StudioClient contract", () => {
         {
           payload: { source: source({ id: "src_edited", workspaceId: "launch", revision: 2 }) },
           options: { sourceId: "src_edited", expectedRevision: 1 },
+        },
+        {
+          payload: { source: source({ id: "src_edited", revision: 2 ** 53 }) },
+          options: { sourceId: "src_edited", expectedRevision: 2 ** 53 },
+        },
+        {
+          payload: { source: source({ id: "src_edited", revision: 1.5 }) },
+          options: { sourceId: "src_edited", expectedRevision: 1.5 },
+        },
+        {
+          payload: { source: source({ id: "src_edited", revision: Number.MAX_SAFE_INTEGER }) },
+          options: { sourceId: "src_edited", expectedRevision: Number.MAX_SAFE_INTEGER },
         },
       ];
 
