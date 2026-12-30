@@ -61,14 +61,14 @@ The Studio UI lives in `frontend/` as a React 19 + Vite 8 + TypeScript renderer 
 
 ## Minimal Electron-ready contract
 
-Phase 1 keeps the renderer free of Node, Electron, `process`, `require`, and filesystem globals. Vite emits relative assets by default (`VITE_ASSET_BASE` can override the base; `npm run build -- --base=/studio/` is supported), and navigation uses hash routes so a static build works from a local file or loopback host as well as a future desktop shell. `VITE_API_BASE` defaults to `./api/` for the first typed client in stage 2; the Vite dev/preview proxy is only attached for a relative API prefix when an actual local `VITE_API_PROXY_TARGET` service exists. No speculative transport exists in stage 1.
+Phase 1 keeps the renderer free of Node, Electron, `process`, `require`, and filesystem globals. Vite emits relative assets by default (`VITE_ASSET_BASE` can override the base; `npm run build -- --base=/studio/` is supported), and navigation uses hash routes so the same static build works from a loopback path (including subpaths such as `/studio/`) and can be embedded by a future desktop host that supplies a supported local asset protocol. Loopback preview is the supported Phase 1 browser path; direct `file://` loading in Chrome/Chromium is not supported because file CORS blocks the module and stylesheet. `VITE_API_BASE` keeps its documented `./api/` default for the first typed client in stage 2; because Phase 1 has no backend, Vite installs no dev/preview API proxy and no speculative transport exists in stage 1. Stage 2 adds the loopback-only service and client; any dev/preview proxy added with that service must reject non-loopback targets.
 
 When desktop work begins, the narrow preload contract exposes only named operations through `contextBridge`:
 
 - `listSources(workspaceId): Promise<Source[]>` over allowlisted `studio:listSources`
 - `saveSource(workspaceId, input: SourceInput): Promise<Source>` over allowlisted `studio:saveSource`
 
-No arbitrary `invoke`, URLs, SQL, paths, or secrets are exposed. The host keeps `sandbox` and `contextIsolation` enabled and `nodeIntegration` disabled, and the main process validates sender, payload, and workspace before calling the same local use cases used by the loopback service. Packaging, updater, distribution, and speculative platform adapters are out of scope for the Phase 1 shell.
+No arbitrary `invoke`, URLs, SQL, paths, or secrets are exposed. The host keeps `sandbox` and `contextIsolation` enabled and `nodeIntegration` disabled, and the main process validates sender, payload, and workspace before calling the same local use cases used by the loopback service. A desktop host must load the built assets through a supported local protocol rather than relying on Chromium `file://`. Packaging, updater, distribution, and speculative platform adapters are out of scope for the Phase 1 shell.
 
 ## Non-goals for the Phase 1 shell
 

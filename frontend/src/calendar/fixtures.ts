@@ -51,6 +51,7 @@ function createGrowthFixture(now: number): WorkspaceFixture {
   const slotA = tomorrow + (10 * 60 + 30) * 60_000;
   const slotB = tomorrow + (14 * 60 + 15) * 60_000;
   const publishedAt = yesterday + 18 * 60 * 60_000;
+  const publishedCreatedAt = publishedAt - 3 * 60 * 60_000;
   const campaign = "Theorvane 2026 리서치 캠페인";
 
   const jobs: StudioJob[] = [
@@ -105,7 +106,7 @@ function createGrowthFixture(now: number): WorkspaceFixture {
       status: "published",
       scheduledAt: null,
       publishedAt,
-      createdAt: now - 26 * 60 * 60_000,
+      createdAt: publishedCreatedAt,
       sourceType: "seed",
       error: null,
       retryKey: null,
@@ -163,6 +164,7 @@ function createLaunchFixture(now: number): WorkspaceFixture {
   const yesterday = addDays(todayStart, -1);
   const scheduledAt = launchDay + 11 * 60 * 60_000;
   const publishedAt = yesterday + 9.5 * 60 * 60_000;
+  const publishedCreatedAt = publishedAt - 2 * 60 * 60_000;
   const campaign = "Theorvane Launch 2027 티저 캠페인";
 
   const jobs: StudioJob[] = [
@@ -217,7 +219,7 @@ function createLaunchFixture(now: number): WorkspaceFixture {
       status: "published",
       scheduledAt: null,
       publishedAt,
-      createdAt: now - 20 * 60 * 60_000,
+      createdAt: publishedCreatedAt,
       sourceType: "seed",
       error: null,
       retryKey: null,

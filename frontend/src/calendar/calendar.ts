@@ -199,6 +199,19 @@ export function todayAnchor(now: number): number {
   return kstDayStart(now);
 }
 
+/** Milliseconds from `now` until the next Asia/Seoul midnight. */
+export function msUntilNextKstMidnight(now: number): number {
+  return addDays(kstDayStart(now), 1) - now;
+}
+
+/**
+ * Refresh a stored clock reading when the KST calendar day changes at midnight
+ * or on resume. Same-day observations keep the previous reading stable.
+ */
+export function refreshKstNow(previousNow: number, observedNow: number): number {
+  return kstDayKey(observedNow) === kstDayKey(previousNow) ? previousNow : observedNow;
+}
+
 export function kstDayKey(ms: number): string {
   const parts = kstParts(ms);
   return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
@@ -324,6 +337,18 @@ export function unscheduledJobs(jobs: readonly StudioJob[]): StudioJob[] {
   return jobs.filter((job) => job.status === "draft" || job.status === "failed");
 }
 
+export function weeklyScheduledCount(jobs: readonly StudioJob[], now: number): number {
+  const weekStart = startOfWeek(kstDayStart(now));
+  const weekEnd = addDays(weekStart, 7);
+  return jobs.filter(
+    (job) =>
+      job.status === "scheduled" &&
+      job.scheduledAt !== null &&
+      job.scheduledAt >= weekStart &&
+      job.scheduledAt < weekEnd,
+  ).length;
+}
+
 export function jobMatchesPlatforms(job: StudioJob, filters: PlatformFilters): boolean {
   return job.channels.some((channelId) => filters[CHANNEL_MAP[channelId].platform]);
 }
@@ -368,8 +393,4 @@ export function platformCounts(jobs: readonly StudioJob[], platform: Platform): 
 
 export function filtersAllOff(filters: PlatformFilters): boolean {
   return !PLATFORM_FILTERS.some((platform) => filters[platform.id]);
-}
-
-export function channelLabel(channelId: ChannelId): string {
-  return CHANNEL_MAP[channelId].label;
 }

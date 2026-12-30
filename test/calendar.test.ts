@@ -9,18 +9,22 @@ import {
   filterJobs,
   filtersAllOff,
   formatDateLong,
+  formatKstDateTime,
   groupJobsByDay,
   kstDayKey,
   kstDayStart,
   kstParts,
+  msUntilNextKstMidnight,
   type PlatformFilters,
   platformCounts,
   platformVisibleJobs,
+  refreshKstNow,
   shiftCalendarAnchor,
   startOfMonth,
   startOfWeek,
   todayAnchor,
   weekdayMondayIndex,
+  weeklyScheduledCount,
 } from "../frontend/src/calendar/calendar.ts";
 import { createWorkspaceFixtures, WORKSPACES } from "../frontend/src/calendar/fixtures.ts";
 
@@ -103,6 +107,80 @@ describe("KST date helpers", () => {
     assert.equal(resetWeek[4]?.key, "2027-01-01");
     assert.equal(resetWeek[4]?.isToday, true);
   });
+
+  it("computes milliseconds to the next KST midnight", () => {
+    const sundayLate = Date.UTC(2027, 0, 3, 14, 59, 55); // 2027-01-03 23:59:55 KST (Sun)
+    const mondayMidnight = Date.UTC(2027, 0, 3, 15, 0, 0); // 2027-01-04 00:00:00 KST (Mon)
+
+    assert.equal(msUntilNextKstMidnight(sundayLate), 5_000);
+    assert.equal(msUntilNextKstMidnight(mondayMidnight), 86_400_000);
+    assert.equal(kstDayKey(mondayMidnight), "2027-01-04");
+    assert.equal(
+      formatKstDateTime(Date.UTC(2026, 11, 31, 1, 30, 0)),
+      "2026. 12. 31. (목) 10:30 KST",
+    );
+  });
+
+  it("refreshes header, Today, highlight, and weekly meter across Sunday to Monday", () => {
+    const sundayLate = Date.UTC(2027, 0, 3, 14, 59, 55); // Sunday 2027-01-03 23:59:55 KST
+    const mondayMorning = Date.UTC(2027, 0, 3, 15, 1, 0); // Monday 2027-01-04 00:01 KST
+    const fixtures = createWorkspaceFixtures(sundayLate);
+    const { growth, launch } = fixtures;
+
+    assert.equal(formatDateLong(sundayLate), "2027. 01. 03. (일)");
+    assert.equal(formatDateLong(mondayMorning), "2027. 01. 04. (월)");
+    assert.equal(weeklyScheduledCount(growth.jobs, sundayLate), 0);
+    assert.equal(weeklyScheduledCount(growth.jobs, mondayMorning), 2);
+    assert.equal(weeklyScheduledCount(launch.jobs, sundayLate), 0);
+    assert.equal(weeklyScheduledCount(launch.jobs, mondayMorning), 1);
+
+    const sundayAnchor = todayAnchor(sundayLate);
+    const sundayWeek = buildWeekDays(sundayAnchor, sundayLate);
+    assert.equal(sundayWeek[6]?.key, "2027-01-03");
+    assert.equal(sundayWeek[6]?.isToday, true);
+
+    const refreshedNow = refreshKstNow(sundayLate, mondayMorning);
+    assert.equal(refreshedNow, mondayMorning);
+    assert.equal(formatDateLong(refreshedNow), "2027. 01. 04. (월)");
+
+    const staleWeek = buildWeekDays(sundayAnchor, refreshedNow);
+    assert.equal(staleWeek.filter((day) => day.isToday).length, 0);
+
+    const resetAnchor = todayAnchor(mondayMorning);
+    assert.equal(kstDayKey(resetAnchor), "2027-01-04");
+    const resetWeek = buildWeekDays(resetAnchor, refreshedNow);
+    assert.equal(resetWeek[0]?.key, "2027-01-04");
+    assert.equal(resetWeek[0]?.isToday, true);
+    assert.equal(resetWeek.filter((day) => day.isToday).length, 1);
+
+    assert.equal(growth.jobs.length, 5);
+    assert.equal(launch.jobs.length, 4);
+    const launchScheduledAt = launch.jobs.find((job) => job.id === "JOB-2042")?.scheduledAt ?? 0;
+    assert.equal(kstDayKey(launchScheduledAt), "2027-01-05");
+  });
+
+  it("refreshes a resumed clock after a multi-day gap and keeps same-day reads stable", () => {
+    const mondayEarly = Date.UTC(2027, 0, 3, 15, 1, 0); // Monday 2027-01-04 00:01 KST
+    const sameDayLater = Date.UTC(2027, 0, 4, 2, 0, 0); // Monday 2027-01-04 11:00 KST
+    assert.equal(refreshKstNow(mondayEarly, sameDayLater), mondayEarly);
+
+    const resumed = Date.UTC(2027, 0, 7, 3, 0, 0); // Thursday 2027-01-07 12:00 KST
+    const refreshed = refreshKstNow(mondayEarly, resumed);
+    assert.equal(refreshed, resumed);
+    assert.equal(formatDateLong(refreshed), "2027. 01. 07. (목)");
+    assert.equal(kstDayKey(todayAnchor(refreshed)), "2027-01-07");
+
+    const week = buildWeekDays(todayAnchor(refreshed), refreshed);
+    assert.equal(week[3]?.key, "2027-01-07");
+    assert.equal(week[3]?.isToday, true);
+    assert.equal(week.filter((day) => day.isToday).length, 1);
+
+    const month = buildMonthCells(todayAnchor(refreshed), refreshed);
+    assert.deepEqual(
+      month.filter((cell) => cell.isToday).map((cell) => cell.key),
+      ["2027-01-07"],
+    );
+  });
 });
 
 describe("workspace fixtures and queue filtering", () => {
@@ -116,6 +194,22 @@ describe("workspace fixtures and queue filtering", () => {
         ["tiktok-inbox", "tiktok", "9:16"],
       ],
     );
+  });
+
+  it("derives published fixture creation before publication for late-day seeds", () => {
+    const seeds = [NOW, Date.UTC(2027, 0, 3, 14, 59, 55)]; // midday and 23:59:55 KST
+
+    for (const seed of seeds) {
+      const fixtures = createWorkspaceFixtures(seed);
+      for (const job of [...fixtures.growth.jobs, ...fixtures.launch.jobs]) {
+        if (job.publishedAt !== null) {
+          assert.ok(
+            job.createdAt < job.publishedAt,
+            `${job.id} at seed ${seed} must be created before publication`,
+          );
+        }
+      }
+    }
   });
 
   it("keeps workspace fixture sets isolated", () => {

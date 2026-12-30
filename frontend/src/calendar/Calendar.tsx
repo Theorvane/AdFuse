@@ -19,10 +19,10 @@ import {
   type CalendarView,
   CHANNEL_MAP,
   calendarRangeLabel,
-  channelLabel,
   countJobsByStatus,
   filterJobs,
   filtersAllOff,
+  formatDateLong,
   formatHourMinute,
   formatKstDateTime,
   formatKstShort,
@@ -35,7 +35,6 @@ import {
   type StatusFilter,
   type StudioJob,
   shiftCalendarAnchor,
-  todayAnchor,
   unscheduledJobs,
   type WorkspaceFixture,
 } from "./calendar.ts";
@@ -48,11 +47,11 @@ interface CalendarProps {
   readonly anchor: number;
   readonly onViewChange: (view: CalendarView) => void;
   readonly onAnchorChange: (anchor: number) => void;
+  readonly onToday: () => void;
 }
 
 interface FocusRequest {
   readonly jobId: string;
-  readonly token: number;
 }
 
 function statusVariant(status: StudioJob["status"]): "neutral" | "brand" | "success" | "danger" {
@@ -89,13 +88,13 @@ export function Calendar({
   anchor,
   onViewChange,
   onAnchorChange,
+  onToday,
 }: CalendarProps) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const dialogTriggerRef = useRef<HTMLElement | null>(null);
   const jumpToQueueRef = useRef(false);
-  const focusCounterRef = useRef(0);
   const rowRefs = useRef(new Map<string, HTMLElement>());
   const queueHeadingRef = useRef<HTMLHeadingElement>(null);
   const filterAllRef = useRef<HTMLButtonElement>(null);
@@ -133,7 +132,7 @@ export function Calendar({
   }
 
   function resetToday(): void {
-    onAnchorChange(todayAnchor(now));
+    onToday();
   }
 
   function changeStatusFilter(next: StatusFilter): void {
@@ -151,8 +150,7 @@ export function Calendar({
     dialogTriggerRef.current = null;
     setSelectedJobId(null);
     setStatusFilter("all");
-    focusCounterRef.current += 1;
-    setFocusRequest({ jobId, token: focusCounterRef.current });
+    setFocusRequest({ jobId });
   }
 
   function renderJobAction(job: StudioJob) {
@@ -226,6 +224,9 @@ export function Calendar({
                   {events.length > 0 ? (
                     events.map((entry) => (
                       <button
+                        aria-label={`${formatKstDateTime(entry.ms)} · ${
+                          STATUS_LABELS[entry.job.status]
+                        } · ${entry.job.title}`}
                         className={`cal-event is-${entry.job.status}`}
                         key={`${entry.job.id}-${entry.ms}`}
                         onClick={(event) => openJob(entry.job.id, event.currentTarget)}
@@ -256,7 +257,7 @@ export function Calendar({
     return (
       <div className="calendar-scroll">
         <div className="month-wrap">
-          <div className="cal-month-dow" aria-hidden="true">
+          <div className="cal-month-dow">
             {MONTH_WEEKDAYS_KO.map((day) => (
               <span key={day}>{day}</span>
             ))}
@@ -265,17 +266,23 @@ export function Calendar({
             {monthCells.map((cell) => {
               const events = byDay.get(cell.key) ?? [];
               return (
-                <div
+                <fieldset
+                  aria-label={`${formatDateLong(cell.dayStart)}${cell.inMonth ? "" : " · 다른 달"}`}
                   className={`cal-month-cell${cell.inMonth ? "" : " is-outside"}${
                     cell.isToday ? " is-today" : ""
                   }`}
                   key={cell.key}
                 >
-                  <span className="cal-month-day">{cell.dayLabel}</span>
+                  <span aria-hidden="true" className="cal-month-day">
+                    {cell.dayLabel}
+                  </span>
                   {events.length > 0 ? (
                     <div className="cal-month-events">
                       {events.slice(0, 3).map((entry) => (
                         <button
+                          aria-label={`${formatKstDateTime(entry.ms)} · ${
+                            STATUS_LABELS[entry.job.status]
+                          } · ${entry.job.title}`}
                           className={`cal-month-chip is-${entry.job.status}`}
                           key={`${entry.job.id}-${entry.ms}`}
                           onClick={(event) => openJob(entry.job.id, event.currentTarget)}
@@ -290,7 +297,7 @@ export function Calendar({
                       ) : null}
                     </div>
                   ) : null}
-                </div>
+                </fieldset>
               );
             })}
           </div>
@@ -530,7 +537,7 @@ export function Calendar({
                   <div className="job-tags">
                     {job.channels.map((channelId) => (
                       <span className="job-tag" key={channelId}>
-                        {channelLabel(channelId)}
+                        {CHANNEL_MAP[channelId].label}
                       </span>
                     ))}
                   </div>

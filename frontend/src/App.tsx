@@ -24,18 +24,18 @@ import { applyTheme, type ThemeMode } from "@theorvane/design-system/themes";
 import { useEffect, useRef, useState } from "react";
 import { Calendar } from "./calendar/Calendar.tsx";
 import {
-  addDays,
   type CalendarView,
   countJobsByStatus,
   formatDateLong,
-  kstDayStart,
+  msUntilNextKstMidnight,
   PLATFORM_FILTERS,
   type Platform,
   type PlatformFilters,
   platformCounts,
-  startOfWeek,
+  refreshKstNow,
   todayAnchor,
   type WorkspaceId,
+  weeklyScheduledCount,
 } from "./calendar/calendar.ts";
 import { createWorkspaceFixtures, WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
 
@@ -327,8 +327,9 @@ function OfflineRoute({ route }: { readonly route: OfflineRouteId }) {
 }
 
 export function App() {
-  const [now] = useState(() => Date.now());
-  const [fixtures] = useState(() => createWorkspaceFixtures(now));
+  const [seedNow] = useState(() => Date.now());
+  const [now, setNow] = useState(seedNow);
+  const [fixtures] = useState(() => createWorkspaceFixtures(seedNow));
   const [route, setRoute] = useState<Route>(() => routeFromHash(window.location.hash));
   const [workspaceId, setWorkspaceId] = useState<WorkspaceId>("growth");
   const [filters, setFilters] = useState<PlatformFilters>(() => ({ ...ALL_PLATFORMS_ON }));
@@ -361,6 +362,36 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    let timeoutId = 0;
+    const syncClock = () => {
+      const observed = Date.now();
+      setNow((previous) => refreshKstNow(previous, observed));
+      return observed;
+    };
+    const scheduleNextMidnight = () => {
+      const observed = syncClock();
+      window.clearTimeout(timeoutId);
+      timeoutId = window.setTimeout(scheduleNextMidnight, msUntilNextKstMidnight(observed) + 50);
+    };
+    scheduleNextMidnight();
+    const refreshOnResume = () => {
+      scheduleNextMidnight();
+    };
+    const refreshOnVisibility = () => {
+      if (document.visibilityState === "visible") scheduleNextMidnight();
+    };
+    window.addEventListener("focus", refreshOnResume);
+    window.addEventListener("pageshow", refreshOnResume);
+    document.addEventListener("visibilitychange", refreshOnVisibility);
+    return () => {
+      window.clearTimeout(timeoutId);
+      window.removeEventListener("focus", refreshOnResume);
+      window.removeEventListener("pageshow", refreshOnResume);
+      document.removeEventListener("visibilitychange", refreshOnVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
     if (lastRouteRef.current === route) return;
     lastRouteRef.current = route;
     const title = document.getElementById(`${route}-title`);
@@ -370,15 +401,7 @@ export function App() {
   const workspace = WORKSPACE_MAP[workspaceId];
   const fixture = fixtures[workspaceId];
   const counts = countJobsByStatus(fixture.jobs);
-  const weekStart = startOfWeek(kstDayStart(now));
-  const weekEnd = addDays(weekStart, 7);
-  const weekScheduled = fixture.jobs.filter(
-    (job) =>
-      job.status === "scheduled" &&
-      job.scheduledAt !== null &&
-      job.scheduledAt >= weekStart &&
-      job.scheduledAt < weekEnd,
-  ).length;
+  const weekScheduled = weeklyScheduledCount(fixture.jobs, now);
   const queueSummary = `큐 ${fixture.jobs.length} · 예약 ${counts.scheduled} · 초안 ${counts.draft}${
     counts.failed > 0 ? ` · 실패 ${counts.failed}` : ""
   }`;
@@ -397,6 +420,12 @@ export function App() {
 
   function togglePlatform(platform: Platform): void {
     setFilters((current) => ({ ...current, [platform]: !current[platform] }));
+  }
+
+  function resetToToday(): void {
+    const observed = Date.now();
+    setNow((previous) => refreshKstNow(previous, observed));
+    setCalendarAnchor(todayAnchor(observed));
   }
 
   function renderBrand() {
@@ -688,6 +717,7 @@ export function App() {
                   key={workspaceId}
                   now={now}
                   onAnchorChange={setCalendarAnchor}
+                  onToday={resetToToday}
                   onViewChange={setCalendarView}
                   view={calendarView}
                 />

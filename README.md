@@ -28,7 +28,7 @@ Input (webpage / app / manual)
 - Meaningful offline empty states for Composer, Sources, Media / Brand Kit, Analytics, and Settings; no pretend submit actions and no future feature implementations.
 - localStorage persistence only for the theme override. Fixtures are fixed KST day offsets from today and reset on reload; there is no backend, credentials, paid generation, external publishing, or runtime network request.
 
-The shell uses `html[data-theme="theorvane"]` with `data-theme-mode="light|dark"`, relative asset output by default, and hash navigation (`#/calendar`, `#/composer`, ...). `VITE_ASSET_BASE` overrides the Vite asset base (default `./`). `VITE_API_BASE` defaults to `./api/` for the first typed client in PR 2; Vite only attaches a relative proxy prefix when an actual local `VITE_API_PROXY_TARGET` service is configured. No renderer transport or speculative client exists in PR 1.
+The shell uses `html[data-theme="theorvane"]` with `data-theme-mode="light|dark"`, relative asset output by default, and hash navigation (`#/calendar`, `#/composer`, ...). `VITE_ASSET_BASE` overrides the Vite asset base (default `./`). `VITE_API_BASE` keeps its documented `./api/` default for the first typed client in PR 2. Phase 1 has no backend, so Vite installs no API proxy and no renderer transport exists; stage 2 adds the loopback-only service/client, and any dev/preview proxy added then must reject non-loopback targets. No speculative client exists in PR 1.
 
 ## Branches
 
@@ -86,9 +86,9 @@ The cohesive nine-stage sequence is documented in [`docs/architecture.md`](docs/
 
 ## Minimal Electron-ready contract (not implemented in PR 1)
 
-The renderer stays browser-only and never reads Node, Electron, `process`, `require`, or filesystem globals. The Vite base is relative/configurable and all navigation is hash-based so the same build works from a local file/loopback host or a future desktop shell.
+The renderer stays browser-only and never reads Node, Electron, `process`, `require`, or filesystem globals. The Vite base is relative/configurable (`./` by default) and all navigation is hash-based, so the build can be served from a loopback path (including subpaths such as `/studio/`) and loaded by a future desktop host through its own supported local asset protocol. Loopback preview (`npm run preview -- --host 127.0.0.1`) is the supported Phase 1 browser path; opening `frontend/dist/index.html` directly via `file://` in Chrome/Chromium is not supported because it blocks the module and stylesheet under file CORS and leaves a blank page.
 
-When desktop work begins, the preload exposes only named operations through `contextBridge` using allowlisted `studio:listSources` and `studio:saveSource` IPC channels; no arbitrary `invoke`, URLs, SQL, paths, or secrets are exposed. The host keeps `sandbox` and `contextIsolation` on and `nodeIntegration` off, and the main process validates sender, payload, and workspace before calling the same local use cases as the loopback service. Renderer builds remain independent of Electron; packaging, updater, distribution, and speculative platform adapters are out of scope for Phase 1.
+When desktop work begins, the preload exposes only named operations through `contextBridge` using allowlisted `studio:listSources` and `studio:saveSource` IPC channels; no arbitrary `invoke`, URLs, SQL, paths, or secrets is exposed. The host keeps `sandbox` and `contextIsolation` on and `nodeIntegration` off, and the main process validates sender, payload, and workspace before calling the same local use cases as the loopback service. A desktop host must supply a supported local asset loading policy rather than relying on Chromium `file://`. Renderer builds remain independent of Electron; packaging, updater, distribution, and speculative platform adapters are out of scope for Phase 1.
 
 ## Security and approval model
 
