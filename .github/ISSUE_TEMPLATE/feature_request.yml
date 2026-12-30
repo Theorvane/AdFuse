@@ -1,0 +1,40 @@
+name: Feature request
+description: Propose a new capability or improvement for AdFuse.
+title: "feat: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement. Describe the problem first, then the proposed change.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What user problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior you want, including which pipeline stage it touches (Ingest/Parse, Creative/Script+Render, Review/Approval Gate, or Publish/Ledger).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you considered.
+    validations:
+      required: false
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Project constraints
+      options:
+        - label: This proposal does not require committing secrets or enabling external public hosting by default.
+          required: true
+        - label: Any paid generation calls will require explicit per-call approval.
+          required: true
