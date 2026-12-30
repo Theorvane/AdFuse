@@ -867,7 +867,10 @@ describe("video studio cross-navigation pending write reconciliation", () => {
       round: 0,
     });
     assert.equal(await firstLoad, true);
-    const pendingArtifact = first.saveArtifact({
+    const originatingJob = first.getSnapshot().activeJob;
+    assert.ok(originatingJob);
+    if (originatingJob === null) return;
+    const pendingArtifact = first.saveArtifact(originatingJob, {
       kind: "video-export",
       filename: "export-clip.webm",
       mimeType: "video/webm",

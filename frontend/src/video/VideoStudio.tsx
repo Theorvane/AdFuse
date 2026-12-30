@@ -126,6 +126,7 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [capturingFrame, setCapturingFrame] = useState(false);
   const [exportStage, setExportStage] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -164,6 +165,7 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
     snapshot.pendingSelection !== null ||
     snapshot.creatingJob ||
     snapshot.savingArtifact ||
+    capturingFrame ||
     snapshot.reloading ||
     snapshot.loadProblem !== null;
   const currentInput =
@@ -310,14 +312,18 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
   }
 
   async function handleSavePreviewFrame(): Promise<void> {
-    if (snapshot.activeJob === null || canvasRef.current === null || exporting) return;
+    const originatingJob = snapshot.activeJob;
+    const canvas = canvasRef.current;
+    if (originatingJob === null || canvas === null || exporting || capturingFrame) return;
+    setPlaying(false);
     setExportError(null);
+    setCapturingFrame(true);
     try {
-      const blob = await canvasToPngBlob(canvasRef.current);
+      const blob = await canvasToPngBlob(canvas);
       const base64 = await blobToBase64(blob);
       const offsetMs = Math.round(safePlayhead * 1000);
-      const filename = `preview-${snapshot.activeJob.id.slice(4, 12)}-${offsetMs}.png`;
-      await flow.saveArtifact({
+      const filename = `preview-${originatingJob.id.slice(4, 12)}-${offsetMs}.png`;
+      await flow.saveArtifact(originatingJob, {
         kind: "preview-frame",
         filename,
         mimeType: "image/png",
@@ -327,24 +333,27 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
       setExportError(
         error instanceof Error ? error.message : "프리뷰 프레임을 저장하지 못했습니다.",
       );
+    } finally {
+      setCapturingFrame(false);
     }
   }
 
   async function handleExportFallback(): Promise<void> {
-    if (snapshot.activeJob === null || exporting) return;
+    const originatingJob = snapshot.activeJob;
+    if (originatingJob === null || exporting) return;
     setPlaying(false);
     setExportError(null);
     setExporting(true);
     setExportStage("대체 PNG 생성 중…");
     try {
       const blob = await renderFallbackContactSheet(
-        snapshot.activeJob.snapshot,
-        snapshot.activeJob.format,
-        snapshot.activeJob.channel,
+        originatingJob.snapshot,
+        originatingJob.format,
+        originatingJob.channel,
       );
       const base64 = await blobToBase64(blob);
-      const filename = `fallback-${snapshot.activeJob.id.slice(4, 12)}.png`;
-      await flow.saveArtifact({
+      const filename = `fallback-${originatingJob.id.slice(4, 12)}.png`;
+      await flow.saveArtifact(originatingJob, {
         kind: "fallback-image",
         filename,
         mimeType: "image/png",
@@ -359,7 +368,8 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
   }
 
   async function handleExportVideo(): Promise<void> {
-    if (snapshot.activeJob === null || exporting) return;
+    const originatingJob = snapshot.activeJob;
+    if (originatingJob === null || exporting) return;
     setExportError(null);
     if (!recorderSupport.supported) {
       await handleExportFallback();
@@ -370,14 +380,14 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
     setExportStage("로컬 캔버스 녹화 중…");
     try {
       const recorded = await recordTimelineVideo(
-        snapshot.activeJob.snapshot,
-        snapshot.activeJob.format,
-        snapshot.activeJob.channel,
+        originatingJob.snapshot,
+        originatingJob.format,
+        originatingJob.channel,
       );
       setExportStage("아티팩트 저장 중…");
       const base64 = await blobToBase64(recorded.blob);
-      const filename = `export-${snapshot.activeJob.id.slice(4, 12)}.${recorded.extension}`;
-      await flow.saveArtifact({
+      const filename = `export-${originatingJob.id.slice(4, 12)}.${recorded.extension}`;
+      await flow.saveArtifact(originatingJob, {
         kind: "video-export",
         filename,
         mimeType: recorded.mimeType,

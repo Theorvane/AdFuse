@@ -1171,7 +1171,8 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
           job === undefined ||
           artifact.draftId !== job.draftId ||
           artifact.draftRevision !== job.draftRevision ||
-          artifact.brandRevision !== job.brandRevision
+          artifact.brandRevision !== job.brandRevision ||
+          JSON.stringify(artifact.brandSnapshot) !== JSON.stringify(job.snapshot.brandSnapshot)
         ) {
           throw unexpectedResponse();
         }
@@ -1300,6 +1301,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         artifact.draftId !== job.draftId ||
         artifact.draftRevision !== job.draftRevision ||
         artifact.brandRevision !== job.brandRevision ||
+        JSON.stringify(artifact.brandSnapshot) !== JSON.stringify(job.snapshot.brandSnapshot) ||
         artifact.kind !== input.kind ||
         artifact.filename !== input.filename ||
         artifact.mimeType !== input.mimeType ||

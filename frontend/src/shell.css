@@ -3289,7 +3289,7 @@ textarea {
   overflow-wrap: anywhere;
 }
 
-.video-binding-row span {
+.video-binding-row > span:last-child {
   color: var(--tv-fg-muted);
   font-size: 12px;
   line-height: 1.5;

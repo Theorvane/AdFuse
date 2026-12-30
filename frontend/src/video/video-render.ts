@@ -7,9 +7,11 @@ import type {
 } from "../../../src/studio.ts";
 import {
   formatVideoTime,
+  layoutVideoCaption,
   sceneAtTime,
   videoContactSheetDimensions,
   videoFormatDimensions,
+  wrapVideoText,
 } from "./video-timeline.ts";
 
 export interface VideoRenderSnapshot {
@@ -41,37 +43,6 @@ const SCENE_ROLE_EN = {
   demo: "DEMO",
   cta: "CTA",
 } as const;
-
-function wrapCanvasText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number,
-  maxLines: number,
-): string[] {
-  const characters = Array.from(text.trim());
-  if (characters.length === 0) return [];
-  const lines: string[] = [];
-  let current = "";
-  for (const character of characters) {
-    const candidate = `${current}${character}`;
-    if (ctx.measureText(candidate).width <= maxWidth || current.length === 0) {
-      current = candidate;
-      continue;
-    }
-    lines.push(current);
-    current = character.trimStart();
-    if (lines.length === maxLines) break;
-  }
-  if (current.length > 0 && lines.length < maxLines) lines.push(current);
-  if (lines.length === maxLines && characters.join("").length > lines.join("").length) {
-    let last = lines[maxLines - 1] ?? "";
-    while (last.length > 1 && ctx.measureText(`${last}…`).width > maxWidth) {
-      last = last.slice(0, -1);
-    }
-    lines[maxLines - 1] = `${last}…`;
-  }
-  return lines;
-}
 
 export function drawTimelineFrame(
   ctx: CanvasRenderingContext2D,
@@ -132,9 +103,24 @@ export function drawTimelineFrame(
   ctx.textAlign = "left";
 
   const topBar = Math.max(72, Math.round(height * 0.16));
-  const captionReserve = snapshot.captionsEnabled ? Math.round(height * 0.16) : 0;
   const footerReserve = Math.max(26, Math.round(height * 0.075));
-  const bodyBottom = height - pad - captionReserve - footerReserve;
+  const captionLayout = snapshot.captionsEnabled
+    ? layoutVideoCaption(
+        width,
+        height,
+        pad,
+        innerWidth,
+        footerReserve,
+        scene.caption,
+        (text, fontSize) => {
+          ctx.font = `700 ${fontSize}px Inter, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif`;
+          return ctx.measureText(text).width;
+        },
+      )
+    : null;
+  const captionGap = Math.max(8, Math.round(height * 0.025));
+  const bodyBottom =
+    captionLayout === null ? height - pad - footerReserve : captionLayout.boxTop - captionGap;
 
   const kickerY = topBar;
   ctx.fillStyle = brand.accent;
@@ -158,7 +144,12 @@ export function drawTimelineFrame(
   ctx.font = `800 ${titleSize}px Inter, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif`;
   ctx.fillStyle = brand.ink;
   const titleLineHeight = Math.round(titleSize * 1.12);
-  const titleLines = wrapCanvasText(ctx, scene.title, innerWidth, titleSize >= 30 ? 3 : 2);
+  const titleLines = wrapVideoText(
+    scene.title,
+    innerWidth,
+    titleSize >= 30 ? 3 : 2,
+    (text) => ctx.measureText(text).width,
+  );
   let cursorY = titleStart;
   for (const line of titleLines) {
     ctx.fillText(line, pad, cursorY);
@@ -174,38 +165,41 @@ export function drawTimelineFrame(
     2,
     Math.min(5, Math.floor(availableScriptHeight / (scriptSize * 1.38))),
   );
-  const scriptLines = wrapCanvasText(ctx, scene.script, innerWidth, scriptMaxLines);
+  const scriptLines = wrapVideoText(
+    scene.script,
+    innerWidth,
+    scriptMaxLines,
+    (text) => ctx.measureText(text).width,
+  );
   for (const line of scriptLines) {
     if (cursorY + scriptSize > bodyBottom + 4) break;
     ctx.fillText(line, pad, cursorY);
     cursorY += Math.round(scriptSize * 1.38);
   }
 
-  if (snapshot.captionsEnabled) {
-    const captionTop = height - pad - footerReserve - Math.round(height * 0.13);
-    const captionHeight = Math.round(height * 0.115);
+  if (captionLayout !== null) {
     ctx.fillStyle = brand.ink;
-    ctx.fillRect(pad, captionTop, innerWidth, Math.max(captionHeight, 24));
+    ctx.fillRect(pad, captionLayout.boxTop, innerWidth, captionLayout.boxHeight);
     ctx.fillStyle = brand.accent;
     ctx.fillRect(
       pad,
-      captionTop,
+      captionLayout.boxTop,
       Math.max(4, Math.round(width * 0.012)),
-      Math.max(captionHeight, 24),
+      captionLayout.boxHeight,
     );
     ctx.fillStyle = brand.paper;
-    const captionSize = Math.max(11, Math.round(width * 0.027));
-    ctx.font = `700 ${captionSize}px Inter, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif`;
-    const captionLines = wrapCanvasText(
-      ctx,
-      scene.caption,
-      innerWidth - Math.max(16, Math.round(width * 0.045)),
-      2,
-    );
-    let captionY = captionTop + Math.max(8, Math.round(captionHeight * 0.18));
-    for (const line of captionLines) {
-      ctx.fillText(line, pad + Math.max(12, Math.round(width * 0.03)), captionY);
-      captionY += Math.round(captionSize * 1.32);
+    ctx.font = `700 ${captionLayout.fontSize}px Inter, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif`;
+    ctx.textBaseline = "top";
+    ctx.textAlign = "left";
+    for (let index = 0; index < captionLayout.lines.length; index += 1) {
+      const line = captionLayout.lines[index];
+      if (line === undefined) continue;
+      ctx.fillText(
+        line,
+        pad + captionLayout.padX,
+        captionLayout.boxTop + captionLayout.padY + index * captionLayout.lineHeight,
+        captionLayout.textWidth,
+      );
     }
   }
 

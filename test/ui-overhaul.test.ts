@@ -199,5 +199,8 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(source(VIDEO), /MediaRecorder를 사용할 수 없습니다\./);
     assert.match(source(VIDEO), /selectedSceneStart/);
     assert.match(source(VIDEO), /video-job-list/);
+    assert.equal(source(VIDEO).match(/const originatingJob = snapshot\.activeJob/g)?.length, 3);
+    assert.equal(source(VIDEO).match(/flow\.saveArtifact\(originatingJob/g)?.length, 3);
+    assert.match(source(VIDEO), /capturingFrame/);
   });
 });

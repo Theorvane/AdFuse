@@ -416,7 +416,10 @@ describe("video studio flow async coordination", () => {
     assert.equal(flow.getSnapshot().videoState?.revision, 5);
     assert.equal(flow.getSnapshot().jobNotice, "렌더 작업을 만들었습니다.");
 
-    const savingFrame = flow.saveArtifact({
+    const activeJob = flow.getSnapshot().activeJob;
+    assert.ok(activeJob);
+    if (activeJob === null) return;
+    const savingFrame = flow.saveArtifact(activeJob, {
       kind: "preview-frame",
       filename: "preview-frame.png",
       mimeType: "image/png",
@@ -439,7 +442,7 @@ describe("video studio flow async coordination", () => {
     assert.equal(flow.getSnapshot().artifacts[0]?.id, ARTIFACT_ID);
     assert.equal(flow.getSnapshot().artifactNotice, "프리뷰 프레임을 저장했습니다.");
 
-    const exporting = flow.saveArtifact({
+    const exporting = flow.saveArtifact(previewJob, {
       kind: "video-export",
       filename: "export-clip.webm",
       mimeType: "video/webm",
@@ -488,6 +491,138 @@ describe("video studio flow async coordination", () => {
     assert.equal(await selectingLiveDraft, true);
     assert.equal(flow.getSnapshot().activeJob, null);
     assert.equal(flow.getSnapshot().activeDraft?.id, "drf_test");
+  });
+
+  it("binds artifact saves to the captured originating job across mid-export job and format switches", async () => {
+    const jobA = job({
+      id: JOB_ID,
+      format: "9:16",
+      channel: "youtube",
+      revision: 1,
+      status: "ready",
+    });
+    const jobB = job({
+      id: SECOND_JOB_ID,
+      format: "16:9",
+      channel: "instagram",
+      revision: 1,
+      status: "ready",
+      createdAt: "2026-12-30T01:05:00.000Z",
+      updatedAt: "2026-12-30T01:05:00.000Z",
+    });
+    const { controlled, flow } = await loadedFlow({
+      video: videoData(
+        videoState({
+          activeJobId: JOB_ID,
+          previewFormat: "9:16",
+          previewChannel: "youtube",
+          revision: 2,
+        }),
+        [jobA, jobB],
+      ),
+    });
+    const originatingA = flow.getSnapshot().activeJob;
+    assert.equal(originatingA?.id, JOB_ID);
+    assert.ok(originatingA);
+    if (originatingA === null) return;
+
+    const switchingJob = flow.selectJob(jobB.id);
+    const savingA = flow.saveArtifact(originatingA, {
+      kind: "video-export",
+      filename: "export-job-a.webm",
+      mimeType: "video/webm",
+      bytesBase64: "GkXfo4+ChgEC",
+    });
+    assert.equal(flow.getSnapshot().savingArtifact, true);
+    assert.equal(controlled.artifactSaves.length, 0);
+    controlled.stateSaves[0]?.deferred.resolve(
+      videoState({
+        activeJobId: SECOND_JOB_ID,
+        previewFormat: "16:9",
+        previewChannel: "instagram",
+        revision: 3,
+      }),
+    );
+    assert.equal(await switchingJob, true);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(controlled.artifactSaves.length, 1);
+    assert.deepEqual(controlled.artifactSaves[0]?.options, {
+      jobId: JOB_ID,
+      expectedJobRevision: 1,
+    });
+    const exportedA = artifact({
+      jobId: JOB_ID,
+      kind: "video-export",
+      mimeType: "video/webm",
+      filename: "export-job-a.webm",
+      byteSize: 10,
+    });
+    controlled.artifactSaves[0]?.deferred.resolve({
+      artifact: exportedA,
+      job: job({
+        id: JOB_ID,
+        format: "9:16",
+        channel: "youtube",
+        revision: 2,
+        status: "exported",
+      }),
+    });
+    assert.equal(await savingA, true);
+    const afterA = flow.getSnapshot();
+    assert.equal(afterA.activeJob?.id, SECOND_JOB_ID);
+    assert.equal(afterA.activeJob?.revision, 1);
+    assert.equal(afterA.jobs.find((item) => item.id === JOB_ID)?.status, "exported");
+    assert.equal(afterA.jobs.find((item) => item.id === JOB_ID)?.revision, 2);
+    assert.equal(afterA.artifacts[0]?.jobId, JOB_ID);
+
+    const originatingB = afterA.activeJob;
+    assert.ok(originatingB);
+    if (originatingB === null) return;
+    const clearingJobForFormat = flow.selectPreviewFormat("9:16");
+    controlled.stateSaves[1]?.deferred.resolve(
+      videoState({
+        activeJobId: null,
+        previewFormat: "9:16",
+        previewChannel: "instagram",
+        revision: 4,
+      }),
+    );
+    assert.equal(await clearingJobForFormat, true);
+    assert.equal(flow.getSnapshot().activeJob, null);
+    const savingB = flow.saveArtifact(originatingB, {
+      kind: "preview-frame",
+      filename: "preview-job-b.png",
+      mimeType: "image/png",
+      bytesBase64: PNG_BASE64,
+    });
+    assert.deepEqual(controlled.artifactSaves[1]?.options, {
+      jobId: SECOND_JOB_ID,
+      expectedJobRevision: 1,
+    });
+    controlled.artifactSaves[1]?.deferred.resolve({
+      artifact: artifact({
+        id: "art_55555555-5555-4555-8555-555555555555",
+        jobId: SECOND_JOB_ID,
+        kind: "preview-frame",
+        filename: "preview-job-b.png",
+        createdAt: "2026-12-30T01:25:00.000Z",
+      }),
+      job: job({
+        id: SECOND_JOB_ID,
+        format: "16:9",
+        channel: "instagram",
+        revision: 2,
+        status: "preview",
+      }),
+    });
+    assert.equal(await savingB, true);
+    const afterB = flow.getSnapshot();
+    assert.equal(afterB.activeJob, null);
+    assert.equal(afterB.jobs.find((item) => item.id === SECOND_JOB_ID)?.status, "preview");
+    assert.equal(afterB.artifacts[0]?.jobId, SECOND_JOB_ID);
+    assert.equal(afterB.artifacts[0]?.filename, "preview-job-b.png");
   });
 
   it("surfaces selection, job, and artifact conflicts and recovers only through reloadAfterConflict", async () => {
@@ -563,7 +698,10 @@ describe("video studio flow async coordination", () => {
     assert.equal(flow.getSnapshot().jobNotice, null);
     assert.equal(flow.getSnapshot().activeJob?.id, SECOND_JOB_ID);
 
-    const savingArtifact = flow.saveArtifact({
+    const activeJob = flow.getSnapshot().activeJob;
+    assert.ok(activeJob);
+    if (activeJob === null) return;
+    const savingArtifact = flow.saveArtifact(activeJob, {
       kind: "fallback-image",
       filename: "fallback-sheet.png",
       mimeType: "image/png",
@@ -586,7 +724,7 @@ describe("video studio flow async coordination", () => {
     assert.equal(await flow.createJob(), false);
     assert.equal(await flow.selectDraft("drf_missing"), false);
     assert.equal(
-      await flow.saveArtifact({
+      await flow.saveArtifact(job({ workspaceId: "launch" }), {
         kind: "preview-frame",
         filename: "x.png",
         mimeType: "image/png",

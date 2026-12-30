@@ -88,7 +88,7 @@ export interface VideoStudioFlow {
   selectPreviewFormat(format: DeliveryFormat): Promise<boolean>;
   selectPreviewChannel(channel: StoryChannel): Promise<boolean>;
   selectSceneRole(role: StoryboardSceneRole): Promise<boolean>;
-  saveArtifact(input: VideoArtifactInput): Promise<boolean>;
+  saveArtifact(job: VideoRenderJob, input: VideoArtifactInput): Promise<boolean>;
   reloadAfterConflict(): Promise<boolean>;
 }
 
@@ -572,11 +572,19 @@ export function createVideoStudioFlow(client: StudioClient, workspaceId: string)
     });
   }
 
-  function saveArtifact(input: VideoArtifactInput): Promise<boolean> {
-    if (disposed || isVideoBusy(state) || state.activeJob === null || state.videoState === null) {
+  function saveArtifact(job: VideoRenderJob, input: VideoArtifactInput): Promise<boolean> {
+    if (
+      disposed ||
+      state.loading ||
+      state.creatingJob ||
+      state.savingArtifact ||
+      state.reloading ||
+      state.loadProblem !== null ||
+      job.workspaceId !== workspaceId ||
+      !state.jobs.some((item) => item.id === job.id)
+    ) {
       return Promise.resolve(false);
     }
-    const job = state.activeJob;
     setState({
       ...state,
       savingArtifact: true,

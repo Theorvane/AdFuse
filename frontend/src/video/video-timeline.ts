@@ -8,6 +8,82 @@ export interface TimelineScenePosition {
   readonly localSeconds: number;
 }
 
+export function wrapVideoText(
+  text: string,
+  maxWidth: number,
+  maxLines: number,
+  measure: (text: string) => number,
+): string[] {
+  const characters = Array.from(text.trim());
+  if (characters.length === 0 || maxLines <= 0) return [];
+  const lines: string[] = [];
+  let current = "";
+  for (const character of characters) {
+    const candidate = `${current}${character}`;
+    if (measure(candidate) <= maxWidth || current.length === 0) {
+      current = candidate;
+      continue;
+    }
+    lines.push(current);
+    current = character.trimStart();
+    if (lines.length === maxLines) break;
+  }
+  if (current.length > 0 && lines.length < maxLines) lines.push(current);
+  if (lines.length === maxLines && characters.join("").length > lines.join("").length) {
+    let last = lines[maxLines - 1] ?? "";
+    while (last.length > 1 && measure(`${last}…`) > maxWidth) {
+      last = last.slice(0, -1);
+    }
+    lines[maxLines - 1] = `${last}…`;
+  }
+  return lines;
+}
+
+export interface VideoCaptionLayout {
+  readonly fontSize: number;
+  readonly lineHeight: number;
+  readonly padX: number;
+  readonly padY: number;
+  readonly textWidth: number;
+  readonly lines: readonly string[];
+  readonly boxHeight: number;
+  readonly boxTop: number;
+  readonly boxBottom: number;
+}
+
+export function layoutVideoCaption(
+  width: number,
+  height: number,
+  pad: number,
+  innerWidth: number,
+  footerReserve: number,
+  caption: string,
+  measureText: (text: string, fontSize: number) => number,
+): VideoCaptionLayout {
+  const fontSize = Math.max(11, Math.round(width * 0.027));
+  const lineHeight = Math.max(14, Math.round(fontSize * 1.32));
+  const padX = Math.max(12, Math.round(width * 0.03));
+  const padY = Math.max(8, Math.round(height * 0.015));
+  const textWidth = Math.max(40, innerWidth - padX * 2);
+  const lines = wrapVideoText(caption, textWidth, 2, (text) => measureText(text, fontSize));
+  const requiredHeight = padY * 2 + lines.length * lineHeight;
+  const boxHeight = Math.max(Math.round(height * 0.115), requiredHeight);
+  const gap = Math.max(6, Math.round(height * 0.012));
+  const boxBottom = height - pad - footerReserve - gap;
+  const boxTop = boxBottom - boxHeight;
+  return {
+    fontSize,
+    lineHeight,
+    padX,
+    padY,
+    textWidth,
+    lines,
+    boxHeight,
+    boxTop,
+    boxBottom,
+  };
+}
+
 export function sceneAtTime(
   scenes: readonly StoryboardScene[],
   timeSeconds: number,

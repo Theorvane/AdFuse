@@ -360,6 +360,16 @@ describe("StudioClient local video studio contract", () => {
       {
         videoState: videoState({ activeJobId: null }),
         jobs: [job()],
+        artifacts: [artifact({ brandSnapshot: brandSnapshot({ name: "Other Brand" }) })],
+      },
+      {
+        videoState: videoState({ activeJobId: null }),
+        jobs: [job()],
+        artifacts: [artifact({ brandSnapshot: brandSnapshot({ mediaAssets: [] }) })],
+      },
+      {
+        videoState: videoState({ activeJobId: null }),
+        jobs: [job()],
         artifacts: [artifact(), artifact()],
       },
     ];
@@ -436,6 +446,14 @@ describe("StudioClient local video studio contract", () => {
       { artifact: artifact({ kind: "video-export" }), job: savedJob },
       { artifact: artifact({ sha256: "0".repeat(63) }), job: savedJob },
       { artifact: artifact({ draftId: "drf_other" }), job: savedJob },
+      {
+        artifact: artifact({ brandSnapshot: brandSnapshot({ name: "Other Brand" }) }),
+        job: savedJob,
+      },
+      {
+        artifact: artifact({ brandSnapshot: brandSnapshot({ mediaAssets: [] }) }),
+        job: savedJob,
+      },
     ]) {
       const stub = createFetchStub([jsonResponse(200, payload)]);
       const client = createStudioClient({
