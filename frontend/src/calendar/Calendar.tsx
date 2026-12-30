@@ -6,11 +6,19 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
+  EmptyState,
   IconButton,
+  Label,
+  RadioGroup,
+  RadioGroupItem,
+  Separator,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
 } from "@theorvane/design-system";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -29,7 +37,10 @@ import {
   formatKstShort,
   groupJobsByDay,
   MONTH_WEEKDAYS_KO,
+  PLATFORM_FILTERS,
+  type Platform,
   type PlatformFilters,
+  platformCounts,
   platformVisibleJobs,
   STATUS_FILTERS,
   STATUS_LABELS,
@@ -49,6 +60,7 @@ interface CalendarProps {
   readonly onViewChange: (view: CalendarView) => void;
   readonly onAnchorChange: (anchor: number) => void;
   readonly onToday: () => void;
+  readonly onTogglePlatform: (platform: Platform) => void;
 }
 
 interface FocusRequest {
@@ -90,6 +102,7 @@ export function Calendar({
   onViewChange,
   onAnchorChange,
   onToday,
+  onTogglePlatform,
 }: CalendarProps) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
@@ -192,16 +205,14 @@ export function Calendar({
 
   function renderCalendarEmpty() {
     return (
-      <div className="calendar-empty">
-        <strong>
-          {allFiltersOff ? "선택된 채널 필터가 없습니다." : "표시할 런치가 없습니다."}
-        </strong>
-        <span>
-          {allFiltersOff
-            ? "상단 채널 필터에서 하나 이상의 채널을 켜면 캘린더와 큐가 다시 표시됩니다."
-            : "이 워크스페이스에 표시할 샘플 런치가 없습니다."}
-        </span>
-      </div>
+      <EmptyState
+        description={
+          allFiltersOff
+            ? "채널 필터에서 하나 이상의 채널을 켜면 캘린더와 큐가 다시 표시됩니다."
+            : "이 워크스페이스에 표시할 샘플 런치가 없습니다."
+        }
+        title={allFiltersOff ? "선택된 채널 필터가 없습니다." : "표시할 런치가 없습니다."}
+      />
     );
   }
 
@@ -220,11 +231,13 @@ export function Calendar({
                 <div className="cal-day-events">
                   {events.length > 0 ? (
                     events.map((entry) => (
-                      <button
+                      <Button
                         className={`cal-event is-${entry.job.status}`}
                         key={`${entry.job.id}-${entry.ms}`}
                         onClick={(event) => openJob(entry.job.id, event.currentTarget)}
+                        size="sm"
                         type="button"
+                        variant="ghost"
                       >
                         <span className="cal-event-top">
                           <span className="cal-event-time">{formatHourMinute(entry.ms)}</span>
@@ -237,7 +250,7 @@ export function Calendar({
                           entry.ms,
                           entry.job.status,
                         )}`}</span>
-                      </button>
+                      </Button>
                     ))
                   ) : (
                     <span className="cal-day-empty">–</span>
@@ -277,11 +290,13 @@ export function Calendar({
                   {events.length > 0 ? (
                     <div className="cal-month-events">
                       {events.slice(0, 3).map((entry) => (
-                        <button
+                        <Button
                           className={`cal-month-chip is-${entry.job.status}`}
                           key={`${entry.job.id}-${entry.ms}`}
                           onClick={(event) => openJob(entry.job.id, event.currentTarget)}
+                          size="sm"
                           type="button"
+                          variant="ghost"
                         >
                           <span className="cal-chip-time">{formatHourMinute(entry.ms)}</span>
                           <span className="cal-month-chip-text">{entry.job.title}</span>
@@ -289,7 +304,7 @@ export function Calendar({
                             entry.ms,
                             entry.job.status,
                           )}`}</span>
-                        </button>
+                        </Button>
                       ))}
                       {events.length > 3 ? (
                         <span className="cal-month-more">+{events.length - 3}개 더</span>
@@ -311,31 +326,40 @@ export function Calendar({
     <section className="view" id="view-calendar" aria-labelledby="calendar-title">
       <header className="page-head">
         <div className="page-head-copy">
-          <div className="eyebrow">
-            <span className="eyebrow-num">01</span>
-            <span>Launches / Calendar</span>
-          </div>
           <h1 className="page-title" id="calendar-title" tabIndex={-1}>
             런치 캘린더
           </h1>
           <p className="page-lead">
             예약·초안·게시·실패 작업을 한 화면에서 계획하고, 아래 런치 큐에서 상태와 원장을
-            관리하세요. 모든 시간은 Asia/Seoul 기준이며 외부 전송은 없습니다.
+            확인합니다. 모든 시간은 Asia/Seoul(KST) 기준이며 외부 전송은 없습니다.
           </p>
         </div>
-        <div className="page-head-aside">
-          <Badge className="badge-demo" variant="neutral">
-            DEMO · 게시 없음
-          </Badge>
-          <Button asChild size="sm" variant="secondary">
-            <a href="#/composer">
-              컴포저 열기 <span aria-hidden="true">→</span>
-            </a>
-          </Button>
-        </div>
+        <fieldset aria-label="채널 필터" className="channel-filters">
+          {PLATFORM_FILTERS.map((platform) => {
+            const active = filters[platform.id];
+            const count = platformCounts(fixture.jobs, platform.id);
+            return (
+              <Tooltip key={platform.id}>
+                <TooltipTrigger asChild>
+                  <Button
+                    aria-pressed={active}
+                    className="filter-chip ctl"
+                    onClick={() => onTogglePlatform(platform.id)}
+                    size="sm"
+                    variant="secondary"
+                  >
+                    <span>{platform.label}</span>
+                    <span className="filter-count">{count}</span>
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{platform.title}</TooltipContent>
+              </Tooltip>
+            );
+          })}
+        </fieldset>
       </header>
 
-      <section className="panel calendar-panel" aria-labelledby="calendar-panel-title">
+      <section className="calendar-panel" aria-labelledby="calendar-panel-title">
         <h2 className="tv-sr-only" id="calendar-panel-title">
           런치 캘린더 그리드
         </h2>
@@ -345,6 +369,7 @@ export function Calendar({
               <div className="cal-nav">
                 <IconButton
                   aria-label="이전 기간"
+                  className="ctl-icon"
                   onClick={() => shiftPeriod(-1)}
                   size="sm"
                   variant="outline"
@@ -353,6 +378,7 @@ export function Calendar({
                 </IconButton>
                 <IconButton
                   aria-label="다음 기간"
+                  className="ctl-icon"
                   onClick={() => shiftPeriod(1)}
                   size="sm"
                   variant="outline"
@@ -360,7 +386,7 @@ export function Calendar({
                   →
                 </IconButton>
               </div>
-              <Button onClick={onToday} size="sm" variant="secondary">
+              <Button className="ctl" onClick={onToday} size="sm" variant="secondary">
                 오늘
               </Button>
               <span className="calendar-range-label">{rangeLabel}</span>
@@ -376,17 +402,19 @@ export function Calendar({
             <div className="tray-chips">
               {pendingTrayJobs.length > 0 ? (
                 pendingTrayJobs.map((job) => (
-                  <button
+                  <Button
                     className={`cal-chip is-${job.status}`}
                     key={job.id}
                     onClick={(event) => openJob(job.id, event.currentTarget)}
+                    size="sm"
                     type="button"
+                    variant="ghost"
                   >
                     <span className="cal-chip-time">
                       {job.status === "failed" ? "실패" : "미예약"}
                     </span>
                     <span className="cal-chip-title">{job.title}</span>
-                  </button>
+                  </Button>
                 ))
               ) : (
                 <span className="tray-empty">
@@ -398,84 +426,65 @@ export function Calendar({
             </div>
           </div>
 
-          <TabsContent className="calendar-tab-content" value="week">
+          <TabsContent className="calendar-tab" value="week">
             {tabEmpty ?? renderWeekGrid()}
           </TabsContent>
-          <TabsContent className="calendar-tab-content" value="month">
+          <TabsContent className="calendar-tab" value="month">
             {tabEmpty ?? renderMonthGrid()}
           </TabsContent>
         </Tabs>
       </section>
 
+      <Separator className="section-sep" />
+
       <div className="section-head" id="queue-section">
         <div>
-          <div className="eyebrow">
-            <span className="eyebrow-num">02</span>
-            <span>Launch Queue / Ledger</span>
-          </div>
           <h2 className="section-title" id="queue-heading" ref={queueHeadingRef} tabIndex={-1}>
             멀티채널 런치 큐
           </h2>
           <p className="page-lead">
-            초안·예약·게시·실패 작업을 한 곳에서 확인합니다. 예약과 재시도는 이후 로컬 저장·승인·큐
-            단계에서 이 원장에 반영됩니다.
+            초안·예약·게시·실패 작업을 확인하고 상세를 엽니다. 예약과 재시도는 이후 단계에서
+            연결됩니다.
           </p>
         </div>
-        <Badge className="badge-demo" variant="neutral">
-          외부 전송 없음 · 샘플
-        </Badge>
       </div>
 
-      <fieldset className="stat-strip" aria-label="상태별 작업 수">
+      <RadioGroup
+        aria-label="상태별 작업 필터"
+        className="status-filter"
+        id="publish-filters"
+        onValueChange={(value) => {
+          if (STATUS_FILTERS.some((filter) => filter.id === value)) {
+            changeStatusFilter(value as StatusFilter);
+          }
+        }}
+        value={statusFilter}
+      >
         {STATUS_FILTERS.map((filter) => (
-          <div className="stat-cell" data-status={filter.id} key={filter.id}>
-            <span className="stat-label">
-              <span className="stat-dot" aria-hidden="true" />
-              <span>{filter.label}</span>
-            </span>
-            <strong className="stat-num">{counts[filter.id]}</strong>
+          <div
+            className={`status-option${statusFilter === filter.id ? " is-selected" : ""}`}
+            key={filter.id}
+          >
+            <RadioGroupItem
+              className="status-radio"
+              id={`filter-${filter.id}`}
+              ref={filter.id === "all" ? filterAllRef : undefined}
+              value={filter.id}
+            />
+            <Label className="status-label" htmlFor={`filter-${filter.id}`}>
+              {filter.label}
+            </Label>
+            <span className="status-count">{counts[filter.id]}</span>
           </div>
         ))}
-      </fieldset>
-
-      <div className="pub-toolbar">
-        <fieldset className="filter-row" id="publish-filters" aria-label="상태별 작업 필터">
-          {STATUS_FILTERS.map((filter) => (
-            <Button
-              aria-pressed={statusFilter === filter.id}
-              className="filter-btn"
-              id={`filter-${filter.id}`}
-              key={filter.id}
-              onClick={() => changeStatusFilter(filter.id)}
-              ref={filter.id === "all" ? filterAllRef : undefined}
-              size="sm"
-              variant="secondary"
-            >
-              <span>{filter.label}</span>
-              <span className="filter-count">{counts[filter.id]}</span>
-            </Button>
-          ))}
-        </fieldset>
-        <span className="toolbar-note">
-          {allFiltersOff
-            ? "채널 필터 없음 · 상단에서 채널을 켜세요 · Asia/Seoul (KST)"
-            : visibleJobs.length !== fixture.jobs.length
-              ? `채널 필터 적용 중 · ${visibleJobs.length}건 표시 · Asia/Seoul (KST)`
-              : "예약 시간대 · Asia/Seoul (KST, UTC+9)"}
-        </span>
-      </div>
+      </RadioGroup>
 
       <section className="ledger-panel" aria-labelledby="ledger-title">
         <div className="ledger-head">
-          <div className="panel-head">
-            <div>
-              <span className="panel-kicker">PUBLISH LEDGER</span>
-              <h2 className="panel-title" id="ledger-title">
-                배포 작업
-              </h2>
-            </div>
-          </div>
-          <Badge variant="neutral">표시 {visibleJobs.length}건</Badge>
+          <h3 className="ledger-title" id="ledger-title">
+            배포 작업
+          </h3>
+          <span className="count-note">표시 {visibleJobs.length}건</span>
         </div>
         <div className="job-head" aria-hidden="true">
           <span>작업</span>
@@ -484,35 +493,38 @@ export function Calendar({
         </div>
         <div className="job-list">
           {queueJobs.length === 0 ? (
-            <div className="empty-state">
-              <p className="empty-title">
-                {noVisibleJobs
+            <EmptyState
+              action={
+                statusFilter !== "all" ? (
+                  <Button
+                    className="ctl"
+                    onClick={() => {
+                      setStatusFilter("all");
+                      setFocusRequest(null);
+                      filterAllRef.current?.focus();
+                    }}
+                    size="sm"
+                    variant="secondary"
+                  >
+                    전체 작업 보기
+                  </Button>
+                ) : undefined
+              }
+              description={
+                noVisibleJobs
+                  ? allFiltersOff
+                    ? "채널 필터에서 하나 이상의 채널을 켜면 런치 큐와 캘린더가 다시 표시됩니다."
+                    : "이 워크스페이스에 표시할 샘플 작업이 없습니다."
+                  : "다른 상태 필터를 선택하거나 전체 작업으로 돌아가세요."
+              }
+              title={
+                noVisibleJobs
                   ? allFiltersOff
                     ? "선택된 채널 필터가 없습니다."
                     : "표시할 작업이 없습니다."
-                  : "이 상태의 작업이 없습니다."}
-              </p>
-              <p className="empty-copy">
-                {noVisibleJobs
-                  ? allFiltersOff
-                    ? "상단 채널 필터에서 하나 이상의 채널을 켜면 런치 큐와 캘린더가 다시 표시됩니다."
-                    : "이 워크스페이스에 표시할 샘플 작업이 없습니다."
-                  : "다른 상태 필터를 선택하거나 전체 작업으로 돌아가세요."}
-              </p>
-              {statusFilter !== "all" ? (
-                <Button
-                  onClick={() => {
-                    setStatusFilter("all");
-                    setFocusRequest(null);
-                    filterAllRef.current?.focus();
-                  }}
-                  size="sm"
-                  variant="secondary"
-                >
-                  전체 작업 보기
-                </Button>
-              ) : null}
-            </div>
+                  : "이 상태의 작업이 없습니다."
+              }
+            />
           ) : (
             queueJobs.map((job) => (
               <article
@@ -542,10 +554,7 @@ export function Calendar({
                   </div>
                 </div>
                 <div className="job-status">
-                  <Badge
-                    className={`status-badge status-${job.status}`}
-                    variant={statusVariant(job.status)}
-                  >
+                  <Badge variant={statusVariant(job.status)}>
                     <span className="status-dot" aria-hidden="true" />
                     <span>{STATUS_LABELS[job.status]}</span>
                   </Badge>
@@ -554,7 +563,7 @@ export function Calendar({
                 <div className="job-action">
                   {renderJobAction(job)}
                   <Button
-                    className="job-detail-btn"
+                    className="job-detail-btn ctl"
                     onClick={(event) => openJob(job.id, event.currentTarget)}
                     size="sm"
                     variant="ghost"
@@ -568,16 +577,14 @@ export function Calendar({
         </div>
       </section>
 
+      <Separator className="section-sep" />
+
       <div className="publish-bottom">
-        <section className="panel" aria-labelledby="events-title">
-          <div className="panel-head">
-            <div>
-              <span className="panel-kicker">RECENT EVENTS</span>
-              <h2 className="panel-title" id="events-title">
-                원장 이벤트
-              </h2>
-            </div>
-            <Badge variant="neutral">최근 {Math.min(8, fixture.events.length)}건</Badge>
+        <section className="flat-block" aria-labelledby="events-title">
+          <div className="flat-block-head">
+            <h3 className="section-heading" id="events-title">
+              원장 이벤트
+            </h3>
           </div>
           <ol className="event-list">
             {fixture.events.slice(0, 8).map((event) => (
@@ -603,35 +610,30 @@ export function Calendar({
             ))}
           </ol>
         </section>
-        <aside className="panel policy-card" aria-labelledby="policy-title">
-          <div className="panel-head">
-            <div>
-              <span className="panel-kicker">SCHEDULING RULES</span>
-              <h2 className="panel-title" id="policy-title">
-                예약 · 재시도 규칙
-              </h2>
-            </div>
-          </div>
-          <ul className="rule-list">
-            <li>
-              <strong>15분 슬롯</strong>
-              <span>로컬 예약 단계에서 00·15·30·45분 슬롯만 저장할 예정입니다.</span>
-            </li>
-            <li>
-              <strong>Asia/Seoul (KST)</strong>
-              <span>날짜와 시각은 서울 시간(UTC+9, 서머타임 없음)으로 해석합니다.</span>
-            </li>
-            <li>
-              <strong>멱등 재시도 · 중복 방지</strong>
-              <span>재시도는 같은 작업 ID와 멱등키를 제자리에서 갱신하도록 설계합니다.</span>
-            </li>
-            <li>
-              <strong>게시는 기록일 뿐</strong>
-              <span>
-                이 셸의 게시됨 항목은 샘플 원장 기록이며 실제 업로드나 외부 호출은 없습니다.
-              </span>
-            </li>
-          </ul>
+        <aside className="flat-block" aria-labelledby="policy-title">
+          <details className="policy-details">
+            <summary className="section-heading" id="policy-title">
+              예약 · 재시도 규칙
+            </summary>
+            <ul className="rule-list">
+              <li>
+                <strong>15분 슬롯</strong>
+                <span>로컬 예약 단계에서 00·15·30·45분 슬롯만 저장할 예정입니다.</span>
+              </li>
+              <li>
+                <strong>Asia/Seoul (KST)</strong>
+                <span>날짜와 시각은 서울 시간(UTC+9, 서머타임 없음)으로 해석합니다.</span>
+              </li>
+              <li>
+                <strong>멱등 재시도 · 중복 방지</strong>
+                <span>재시도는 같은 작업 ID와 멱등키를 제자리에서 갱신하도록 설계합니다.</span>
+              </li>
+              <li>
+                <strong>게시는 기록일 뿐</strong>
+                <span>게시됨 항목은 샘플 원장 기록이며 실제 업로드나 외부 호출은 없습니다.</span>
+              </li>
+            </ul>
+          </details>
         </aside>
       </div>
 
@@ -643,7 +645,7 @@ export function Calendar({
       >
         {selectedJob !== null ? (
           <DialogContent
-            className="job-dialog"
+            className="dialog-panel"
             onCloseAutoFocus={(event) => {
               if (jumpToQueueRef.current) {
                 jumpToQueueRef.current = false;
@@ -659,16 +661,16 @@ export function Calendar({
             }}
           >
             <div className="dialog-head">
-              <span className="panel-kicker">FIXTURE DETAILS · READ ONLY</span>
+              <span className="dialog-mode">읽기 전용</span>
               <DialogClose asChild>
-                <IconButton aria-label="상세 닫기" size="sm" variant="ghost">
+                <IconButton aria-label="상세 닫기" className="ctl-icon" size="sm" variant="ghost">
                   <span aria-hidden="true">×</span>
                 </IconButton>
               </DialogClose>
             </div>
             <DialogTitle>{selectedJob.title}</DialogTitle>
             <DialogDescription>
-              {selectedJob.campaign} · 샘플 픽스처 상세입니다. 외부 전송이나 실제 게시는 없습니다.
+              {selectedJob.campaign} · 샘플 픽스처 상세 · 읽기 전용
             </DialogDescription>
             <dl className="detail-list">
               <div className="detail-row">
@@ -678,10 +680,7 @@ export function Calendar({
               <div className="detail-row">
                 <dt>상태</dt>
                 <dd>
-                  <Badge
-                    className={`status-badge status-${selectedJob.status}`}
-                    variant={statusVariant(selectedJob.status)}
-                  >
+                  <Badge variant={statusVariant(selectedJob.status)}>
                     <span className="status-dot" aria-hidden="true" />
                     <span>{STATUS_LABELS[selectedJob.status]}</span>
                   </Badge>
@@ -726,15 +725,20 @@ export function Calendar({
               </div>
             </dl>
             <p className="detail-note">
-              예약 편집·재시도·게시는 이후 로컬 저장/승인/큐 단계에서 연결됩니다. 지금은 샘플
-              픽스처를 읽기 전용으로 보여줍니다.
+              예약 편집·재시도·게시는 이후 단계에서 연결됩니다. 지금은 샘플 픽스처를 읽기 전용으로
+              보여줍니다.
             </p>
             <div className="dialog-actions">
-              <Button onClick={() => jumpToQueue(selectedJob.id)} size="sm" variant="primary">
+              <Button
+                className="ctl"
+                onClick={() => jumpToQueue(selectedJob.id)}
+                size="sm"
+                variant="primary"
+              >
                 큐에서 보기
               </Button>
               <DialogClose asChild>
-                <Button size="sm" variant="secondary">
+                <Button className="ctl" size="sm" variant="secondary">
                   닫기
                 </Button>
               </DialogClose>

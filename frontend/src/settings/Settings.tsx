@@ -18,6 +18,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Separator,
   Spinner,
 } from "@theorvane/design-system";
 import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -152,67 +153,55 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
     <section className="view" id="view-settings" aria-labelledby="settings-title">
       <header className="page-head">
         <div className="page-head-copy">
-          <div className="eyebrow">
-            <span className="eyebrow-num">06</span>
-            <span>Settings</span>
-          </div>
           <h1 className="page-title" id="settings-title" tabIndex={-1}>
             설정
           </h1>
           <p className="page-lead">
-            채널 연결 상태, 외부 호스팅, 워크스페이스 기본 형식·KST 예약 슬롯·KRW 예산과 로컬 범위
-            초기화를 관리합니다. 모든 연결과 예산은 로컬 시뮬레이션이며 외부 호스팅은 OFF로
-            고정됩니다.
+            채널 연결 상태, 외부 호스팅, 워크스페이스 기본 형식·예약 슬롯·KRW 예산과 로컬 범위
+            초기화를 관리합니다.
           </p>
-        </div>
-        <div className="page-head-aside">
-          <Badge className="badge-demo" variant="neutral">
-            {workspaceName} · LOCAL SQLITE
-          </Badge>
-          <Button asChild size="sm" variant="secondary">
-            <a href="#/brand">
-              브랜드 키트 열기 <span aria-hidden="true">→</span>
-            </a>
-          </Button>
         </div>
       </header>
 
       {snapshot.loading ? (
-        <div aria-busy="true" aria-live="polite" className="panel config-state" role="status">
+        <div aria-busy="true" aria-live="polite" className="state-box" role="status">
           <Spinner label="워크스페이스 설정을 불러오는 중" />
           <p>워크스페이스 설정을 불러오는 중…</p>
         </div>
       ) : snapshot.loadProblem !== null ? (
-        <div className="panel config-state">
-          <Alert role="alert" title={snapshot.loadProblem.title} variant="danger">
-            <p>{snapshot.loadProblem.detail}</p>
-            <div className="source-alert-actions">
-              <Button
-                onClick={() => {
-                  void flow.load();
-                }}
-                size="sm"
-                type="button"
-                variant="secondary"
-              >
-                다시 시도
-              </Button>
-            </div>
-          </Alert>
-        </div>
+        <Alert
+          className="alert-compact"
+          role="alert"
+          title={snapshot.loadProblem.title}
+          variant="danger"
+        >
+          <p>{snapshot.loadProblem.detail}</p>
+          <div className="alert-actions">
+            <Button
+              className="ctl"
+              onClick={() => {
+                void flow.load();
+              }}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              다시 시도
+            </Button>
+          </div>
+        </Alert>
       ) : (
         <form className="settings-form" noValidate onSubmit={handleSubmitSettings}>
+          <Alert className="alert-compact settings-notice" role="note" variant="info">
+            연결과 예산은 로컬 시뮬레이션이며 실제 로그인·청구·외부 전송은 없습니다.
+          </Alert>
           <div className="settings-grid">
             <div className="settings-main">
-              <section className="panel connections-panel" aria-labelledby="connections-title">
-                <div className="panel-head">
-                  <div>
-                    <span className="panel-kicker">CONNECTIONS</span>
-                    <h2 className="panel-title" id="connections-title">
-                      채널 연결
-                    </h2>
-                  </div>
-                  <Badge variant="neutral">시뮬레이션</Badge>
+              <section className="flat-block" aria-labelledby="connections-title">
+                <div className="flat-block-head">
+                  <h2 className="section-heading" id="connections-title">
+                    채널 연결
+                  </h2>
                 </div>
                 <div className="connections-list">
                   {CONNECTION_ROWS.map((service) => {
@@ -236,6 +225,7 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                         <Button
                           aria-label={`${service.name} ${connected ? "연결 해제" : "연결"} (시뮬레이션)`}
                           aria-pressed={connected}
+                          className="ctl conn-toggle"
                           disabled={busy}
                           onClick={() => toggleConnection(service.id)}
                           size="sm"
@@ -248,141 +238,132 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                     );
                   })}
                 </div>
-                <p className="field-hint">
-                  로그인·OAuth·외부 요청은 일어나지 않습니다. 저장하면 이 워크스페이스의 로컬 연결
-                  상태만 갱신됩니다.
-                </p>
               </section>
 
-              <section className="panel" aria-labelledby="workspace-defaults-title">
-                <div className="panel-head">
-                  <div>
-                    <span className="panel-kicker">WORKSPACE DEFAULTS</span>
-                    <h2
-                      className="panel-title"
-                      id="workspace-defaults-title"
-                      ref={settingsHeadingRef}
-                      tabIndex={-1}
-                    >
-                      워크스페이스 기본값
-                    </h2>
-                  </div>
-                  {settingsDirty ? <Badge variant="warning">저장되지 않은 변경</Badge> : null}
-                </div>
-                <div className="setting-rows">
-                  <div className="setting-row">
-                    <span className="setting-key">워크스페이스</span>
-                    <span className="setting-val">{workspaceName}</span>
-                  </div>
-                  <div className="setting-row">
-                    <span className="setting-key">예약 시간대</span>
-                    <span className="setting-val mono">Asia/Seoul (KST, UTC+9)</span>
-                  </div>
-                </div>
+              <Separator className="section-sep" />
 
-                <Field
-                  description="KST(UTC+9) 기준 예약 슬롯 간격입니다."
-                  id="settings-slot"
-                  label="KST 예약 슬롯"
-                >
-                  <Select
-                    disabled={busy}
-                    onValueChange={(value) => {
-                      const minutes = Number(value);
-                      if (isScheduleSlotMinutes(minutes)) {
-                        flow.updateSettingsDraft({ scheduleSlotMinutes: minutes });
-                      }
-                    }}
-                    value={String(draft.scheduleSlotMinutes)}
+              <section className="flat-block" aria-labelledby="workspace-defaults-title">
+                <div className="form-head">
+                  <h2
+                    className="section-heading"
+                    id="workspace-defaults-title"
+                    ref={settingsHeadingRef}
+                    tabIndex={-1}
                   >
-                    <SelectTrigger id="settings-slot">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {([15, 30, 60] as const).map((minutes) => (
-                        <SelectItem key={minutes} value={String(minutes)}>
-                          {SLOT_LABELS[minutes]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </Field>
-
-                <fieldset className="format-fieldset" aria-describedby="settings-formats-hint">
-                  <legend>기본 출력 형식</legend>
-                  <div className="format-grid">
-                    {DELIVERY_FORMATS.map((format) => (
-                      <div className="format-check" key={format}>
-                        <Checkbox
-                          checked={draft.defaultFormats.includes(format)}
-                          disabled={busy}
-                          id={`settings-format-${format.replace(":", "-")}`}
-                          onCheckedChange={() => toggleFormat(format)}
-                        />
-                        <Label htmlFor={`settings-format-${format.replace(":", "-")}`}>
-                          {FORMAT_LABELS[format]}
-                        </Label>
-                      </div>
-                    ))}
+                    워크스페이스 기본값
+                  </h2>
+                  <div className="form-head-badges">
+                    {settingsDirty ? <Badge variant="warning">저장되지 않은 변경</Badge> : null}
                   </div>
-                  <p className="field-hint" id="settings-formats-hint">
-                    하나 이상 선택해야 저장할 수 있습니다. 선택 순서는 9:16 · 16:9 · 1:1 · 4:5
-                    순으로 정규화됩니다.
-                  </p>
-                </fieldset>
+                </div>
+                <div className="settings-fields">
+                  <Field
+                    className="form-field"
+                    description="KST(UTC+9) 기준 예약 슬롯 간격입니다."
+                    id="settings-slot"
+                    label="KST 예약 슬롯"
+                  >
+                    <Select
+                      disabled={busy}
+                      onValueChange={(value) => {
+                        const minutes = Number(value);
+                        if (isScheduleSlotMinutes(minutes)) {
+                          flow.updateSettingsDraft({ scheduleSlotMinutes: minutes });
+                        }
+                      }}
+                      value={String(draft.scheduleSlotMinutes)}
+                    >
+                      <SelectTrigger className="ctl-input" id="settings-slot">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {([15, 30, 60] as const).map((minutes) => (
+                          <SelectItem key={minutes} value={String(minutes)}>
+                            {SLOT_LABELS[minutes]}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </Field>
 
-                <Field
-                  description="로컬 시뮬레이션 예산이며 실제 청구·결제는 없습니다. 0 이상의 정수 KRW입니다."
-                  id="settings-budget"
-                  label="월 생성 예산 (KRW)"
-                >
-                  <Input
-                    autoComplete="off"
-                    disabled={busy}
-                    inputMode="numeric"
-                    max={1000000000}
-                    min={0}
-                    onChange={(event) =>
-                      flow.updateSettingsDraft({ monthlyBudgetKrw: event.target.value })
-                    }
-                    step={1}
-                    type="number"
-                    value={draft.monthlyBudgetKrw}
-                  />
-                </Field>
+                  <fieldset aria-describedby="settings-formats-hint" className="format-fieldset">
+                    <legend className="field-legend">기본 출력 형식</legend>
+                    <div className="format-grid">
+                      {DELIVERY_FORMATS.map((format) => (
+                        <div className="format-check" key={format}>
+                          <Checkbox
+                            checked={draft.defaultFormats.includes(format)}
+                            disabled={busy}
+                            id={`settings-format-${format.replace(":", "-")}`}
+                            onCheckedChange={() => toggleFormat(format)}
+                          />
+                          <Label
+                            className="format-label"
+                            htmlFor={`settings-format-${format.replace(":", "-")}`}
+                          >
+                            {FORMAT_LABELS[format]}
+                          </Label>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="field-hint" id="settings-formats-hint">
+                      하나 이상 선택해야 저장할 수 있습니다. 선택 순서는 9:16 · 16:9 · 1:1 · 4:5
+                      순으로 정규화됩니다.
+                    </p>
+                  </fieldset>
+
+                  <Field
+                    className="form-field"
+                    description="0 이상 1,000,000,000 이하의 정수 KRW입니다."
+                    id="settings-budget"
+                    label="월 생성 예산 (KRW)"
+                  >
+                    <Input
+                      autoComplete="off"
+                      className="ctl-input"
+                      disabled={busy}
+                      inputMode="numeric"
+                      max={1000000000}
+                      min={0}
+                      onChange={(event) =>
+                        flow.updateSettingsDraft({ monthlyBudgetKrw: event.target.value })
+                      }
+                      step={1}
+                      type="number"
+                      value={draft.monthlyBudgetKrw}
+                    />
+                  </Field>
+                </div>
               </section>
 
-              <section className="panel" aria-labelledby="settings-save-title">
-                <div className="panel-head">
-                  <div>
-                    <span className="panel-kicker">SAVE SETTINGS</span>
-                    <h2 className="panel-title" id="settings-save-title">
-                      변경 사항 저장
-                    </h2>
-                  </div>
-                  <Badge variant="neutral">
-                    {snapshot.settings === null ? "LOCAL" : `r${snapshot.settings.revision}`}
-                  </Badge>
+              <Separator className="section-sep" />
+
+              <section className="flat-block" aria-labelledby="settings-save-title">
+                <div className="flat-block-head">
+                  <h2 className="section-heading" id="settings-save-title">
+                    변경 사항 저장
+                  </h2>
                 </div>
 
                 {snapshot.settingsProblem !== null ? (
                   <Alert
-                    className="source-alert"
+                    className="alert-compact"
                     role="alert"
                     title={snapshot.settingsProblem.title}
                     variant={snapshot.settingsProblem.code === "conflict" ? "warning" : "danger"}
                   >
                     <p>{snapshot.settingsProblem.detail}</p>
                     {snapshot.settingsProblem.issues.length > 0 ? (
-                      <ul className="source-issues">
+                      <ul className="alert-issues">
                         {snapshot.settingsProblem.issues.map((issue) => (
                           <li key={issue}>{issue}</li>
                         ))}
                       </ul>
                     ) : null}
                     {snapshot.settingsProblem.code === "conflict" ? (
-                      <div className="source-alert-actions">
+                      <div className="alert-actions">
                         <Button
+                          className="ctl"
                           disabled={busy}
                           onClick={() => {
                             void handleReloadSettings();
@@ -400,7 +381,7 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
 
                 {snapshot.settingsReloadProblem !== null ? (
                   <Alert
-                    className="source-alert"
+                    className="alert-compact"
                     role="alert"
                     title={snapshot.settingsReloadProblem.title}
                     variant="danger"
@@ -410,36 +391,29 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                 ) : null}
 
                 {snapshot.settingsNotice !== null ? (
-                  <Alert className="source-alert" role="status" variant="success">
+                  <Alert className="alert-compact" role="status" variant="success">
                     {snapshot.settingsNotice}
                   </Alert>
                 ) : null}
 
-                <div className="source-form-actions">
-                  <Button disabled={busy} size="sm" type="submit" variant="primary">
+                <div className="form-actions">
+                  <Button className="ctl" disabled={busy} size="sm" type="submit" variant="primary">
                     {snapshot.settingsSubmitting ? "저장 중…" : "워크스페이스 설정 저장"}
                   </Button>
                 </div>
-                <p className="source-form-note">
-                  저장 시 설정 revision이 증가하며, 현재 워크스페이스의 revision이 오래된 경우 최신
-                  내용을 불러온 뒤 다시 저장해야 합니다.
-                </p>
               </section>
             </div>
 
             <div className="settings-col">
-              <section className="panel hosting-panel" aria-labelledby="hosting-title">
-                <div className="panel-head">
-                  <div>
-                    <span className="panel-kicker">HOSTING</span>
-                    <h2 className="panel-title" id="hosting-title">
-                      외부 호스팅
-                    </h2>
-                  </div>
+              <section className="flat-block" aria-labelledby="hosting-title">
+                <div className="flat-block-head">
+                  <h2 className="section-heading" id="hosting-title">
+                    외부 호스팅
+                  </h2>
                   <Badge variant="neutral">OFF · 고정</Badge>
                 </div>
                 <div className="switch-row">
-                  <div>
+                  <div className="switch-copy">
                     <Label className="switch-title" htmlFor="hostingToggle">
                       외부 호스팅 사용
                     </Label>
@@ -455,45 +429,40 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                     id="hostingToggle"
                   />
                 </div>
-                <Alert className="source-alert" role="status" variant="neutral">
-                  현재 상태 · 외부 호스팅 OFF (기본값) · 실제 외부 전송 없음
-                </Alert>
               </section>
 
-              <section className="panel danger-panel" aria-labelledby="reset-title">
-                <div className="panel-head">
-                  <div>
-                    <span className="panel-kicker">LOCAL DATA</span>
-                    <h2 className="panel-title" id="reset-title">
-                      워크스페이스 초기화
-                    </h2>
-                  </div>
-                  <Badge variant="neutral">범위 제한</Badge>
+              <Separator className="section-sep" />
+
+              <section className="flat-block reset-block" aria-labelledby="reset-title">
+                <div className="flat-block-head">
+                  <h2 className="section-heading" id="reset-title">
+                    워크스페이스 초기화
+                  </h2>
                 </div>
                 <p className="body-copy">
-                  현재 워크스페이스({workspaceName})의 브랜드 키트와 설정만 결정적 기본값으로
-                  되돌립니다. 소스 라이브러리와 다른 워크스페이스의 데이터는 유지되며 확인 후에만
-                  실행됩니다.
+                  현재 워크스페이스의 브랜드 키트와 설정만 결정적 기본값으로 되돌립니다. 소스
+                  라이브러리와 다른 워크스페이스의 데이터는 유지되며 확인 후에만 실행됩니다.
                 </p>
 
                 {snapshot.resetProblem !== null ? (
                   <Alert
-                    className="source-alert"
+                    className="alert-compact"
                     role="alert"
                     title={snapshot.resetProblem.title}
                     variant={snapshot.resetProblem.code === "conflict" ? "warning" : "danger"}
                   >
                     <p>{snapshot.resetProblem.detail}</p>
                     {snapshot.resetProblem.issues.length > 0 ? (
-                      <ul className="source-issues">
+                      <ul className="alert-issues">
                         {snapshot.resetProblem.issues.map((issue) => (
                           <li key={issue}>{issue}</li>
                         ))}
                       </ul>
                     ) : null}
                     {snapshot.resetProblem.code === "conflict" ? (
-                      <div className="source-alert-actions">
+                      <div className="alert-actions">
                         <Button
+                          className="ctl"
                           disabled={busy}
                           onClick={() => {
                             void handleReloadReset();
@@ -511,7 +480,7 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
 
                 {snapshot.resetReloadProblem !== null ? (
                   <Alert
-                    className="source-alert"
+                    className="alert-compact"
                     role="alert"
                     title={snapshot.resetReloadProblem.title}
                     variant="danger"
@@ -520,27 +489,33 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                   </Alert>
                 ) : null}
 
+                <Separator className="section-sep-tight" />
+
                 <AlertDialog>
                   <AlertDialogTrigger asChild>
                     <Button
+                      className="ctl"
                       disabled={busy}
                       ref={resetTriggerRef}
                       size="sm"
                       type="button"
-                      variant="secondary"
+                      variant="danger"
                     >
                       {snapshot.resetting ? "초기화 중…" : "브랜드·설정 초기화"}
                     </Button>
                   </AlertDialogTrigger>
-                  <AlertDialogContent className="job-dialog">
+                  <AlertDialogContent className="dialog-panel">
                     <AlertDialogTitle>워크스페이스 브랜드·설정을 초기화할까요?</AlertDialogTitle>
                     <AlertDialogDescription>
                       {workspaceName}의 브랜드 키트와 설정만 기본값으로 되돌립니다. 소스
                       라이브러리와 다른 워크스페이스 데이터는 변경되지 않습니다.
                     </AlertDialogDescription>
                     <div className="dialog-actions">
-                      <AlertDialogCancel type="button">취소</AlertDialogCancel>
+                      <AlertDialogCancel className="ctl" type="button">
+                        취소
+                      </AlertDialogCancel>
                       <AlertDialogAction
+                        className="ctl"
                         onClick={() => {
                           void handleConfirmReset();
                         }}

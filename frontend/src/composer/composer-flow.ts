@@ -63,7 +63,7 @@ export interface ComposerSnapshot {
   readonly creating: boolean;
   readonly savingDraft: boolean;
   readonly reapplyingBrand: boolean;
-  readonly savingState: boolean;
+  readonly pendingSelection: ComposerStateInput | null;
   readonly draftProblem: ComposerProblem | null;
   readonly draftNotice: string | null;
   readonly draftReloading: boolean;
@@ -289,6 +289,15 @@ export function draftFormMatchesDraft(draft: StoryboardDraft, form: StoryboardDr
   return JSON.stringify(normalized) === JSON.stringify(saved);
 }
 
+export function shouldConfirmDraftSwitch(
+  draft: StoryboardDraft | null,
+  form: StoryboardDraftInput | null,
+  targetDraftId: string,
+): boolean {
+  if (draft === null || form === null || draft.id === targetDraftId) return false;
+  return !draftFormMatchesDraft(draft, form);
+}
+
 function draftConflictProblem(): ComposerProblem {
   return {
     code: "conflict",
@@ -317,13 +326,13 @@ function sameComposerInput(current: ComposerState, next: ComposerStateInput): bo
   );
 }
 
-function isComposerBusy(snapshot: ComposerSnapshot): boolean {
+export function isComposerBusy(snapshot: ComposerSnapshot): boolean {
   return (
     snapshot.loading ||
     snapshot.creating ||
     snapshot.savingDraft ||
     snapshot.reapplyingBrand ||
-    snapshot.savingState ||
+    snapshot.pendingSelection !== null ||
     snapshot.draftReloading ||
     snapshot.stateReloading ||
     snapshot.loadProblem !== null
@@ -343,7 +352,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
     creating: false,
     savingDraft: false,
     reapplyingBrand: false,
-    savingState: false,
+    pendingSelection: null,
     draftProblem: null,
     draftNotice: null,
     draftReloading: false,
@@ -369,7 +378,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
       state.creating ||
       state.savingDraft ||
       state.reapplyingBrand ||
-      state.savingState ||
+      state.pendingSelection !== null ||
       state.draftReloading ||
       state.stateReloading
     ) {
@@ -753,7 +762,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
     if (sameComposerInput(current, nextInput)) return Promise.resolve(true);
     setState({
       ...state,
-      savingState: true,
+      pendingSelection: nextInput,
       stateProblem: null,
       stateNotice: null,
       stateReloadProblem: null,
@@ -785,7 +794,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
               ? null
               : activeDraft.revision
             : state.draftFormBaseRevision,
-          savingState: false,
+          pendingSelection: null,
           stateProblem: null,
           stateNotice: "컴포저 선택 상태를 저장했습니다.",
           stateReloadProblem: null,
@@ -803,7 +812,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
         if (disposed) return false;
         setState({
           ...state,
-          savingState: false,
+          pendingSelection: null,
           stateProblem: composerProblemFromError(error),
           stateNotice: null,
         });

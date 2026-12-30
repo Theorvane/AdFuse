@@ -1,5 +1,6 @@
 import {
-  Badge,
+  Avatar,
+  AvatarFallback,
   Button,
   DropdownMenu,
   DropdownMenuContent,
@@ -9,6 +10,9 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   IconButton,
+  Label,
+  RadioGroup,
+  RadioGroupItem,
   Sheet,
   SheetClose,
   SheetContent,
@@ -25,17 +29,12 @@ import { useEffect, useRef, useState } from "react";
 import { Calendar } from "./calendar/Calendar.tsx";
 import {
   type CalendarView,
-  countJobsByStatus,
-  formatDateLong,
   msUntilNextKstMidnight,
-  PLATFORM_FILTERS,
   type Platform,
   type PlatformFilters,
-  platformCounts,
   refreshKstNow,
   todayAnchor,
   type WorkspaceId,
-  weeklyScheduledCount,
 } from "./calendar/calendar.ts";
 import { createWorkspaceFixtures, WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
 import { Composer } from "./composer/Composer.tsx";
@@ -55,37 +54,14 @@ const ROUTES: readonly Route[] = [
   "settings",
 ];
 
-const NAV_ITEMS: readonly { readonly id: Route; readonly label: string; readonly en: string }[] = [
-  { id: "calendar", label: "런치 캘린더", en: "LAUNCHES / CALENDAR" },
-  { id: "composer", label: "컴포저", en: "COMPOSER / PROMO STUDIO" },
-  { id: "sources", label: "소스", en: "SOURCES" },
-  { id: "brand", label: "미디어 · 브랜드 키트", en: "MEDIA / BRAND KIT" },
-  { id: "analytics", label: "애널리틱스", en: "ANALYTICS" },
-  { id: "settings", label: "설정", en: "SETTINGS" },
+const NAV_ITEMS: readonly { readonly id: Route; readonly label: string }[] = [
+  { id: "calendar", label: "런치 캘린더" },
+  { id: "composer", label: "컴포저" },
+  { id: "sources", label: "소스" },
+  { id: "brand", label: "미디어 · 브랜드 키트" },
+  { id: "analytics", label: "애널리틱스" },
+  { id: "settings", label: "설정" },
 ];
-
-interface OfflineCopy {
-  readonly eyebrow: string;
-  readonly en: string;
-  readonly title: string;
-  readonly lead: string;
-  readonly emptyTitle: string;
-  readonly emptyDescription: string;
-}
-
-type OfflineRouteId = Exclude<Route, "calendar" | "sources" | "brand" | "settings" | "composer">;
-
-const OFFLINE_COPY: Record<OfflineRouteId, OfflineCopy> = {
-  analytics: {
-    eyebrow: "05",
-    en: "Analytics",
-    title: "애널리틱스",
-    lead: "연결된 채널과 상단 채널 필터를 기준으로 조회·도달·참여·팔로워 변화를 요약하는 화면입니다. 모든 수치는 이후 로컬 영수증에서 계산됩니다.",
-    emptyTitle: "애널리틱스는 아직 오프라인 준비 단계입니다",
-    emptyDescription:
-      "승인된 게시와 로컬 영수증이 쌓이면 이 화면에서 채널별 결과를 확인할 수 있습니다. 지금은 어떤 채널 지표도 수집하거나 시뮬레이션하지 않습니다.",
-  },
-};
 
 const THEME_STORAGE_KEY = "adfuse.theme-mode";
 const ALL_PLATFORMS_ON: PlatformFilters = { youtube: true, instagram: true, tiktok: true };
@@ -115,23 +91,6 @@ function hasStoredThemeOverride(): boolean {
     return saved === "light" || saved === "dark";
   } catch {
     return false;
-  }
-}
-
-function navMeta(route: Route, jobCount: number): string {
-  switch (route) {
-    case "calendar":
-      return String(jobCount);
-    case "composer":
-      return "LOCAL";
-    case "sources":
-      return "LOCAL";
-    case "brand":
-      return "KIT";
-    case "analytics":
-      return "예정";
-    case "settings":
-      return "LOCAL";
   }
 }
 
@@ -252,45 +211,27 @@ function BrandMark() {
   );
 }
 
-function OfflineRoute({ route }: { readonly route: OfflineRouteId }) {
-  const copy = OFFLINE_COPY[route];
+function OfflineRoute() {
   return (
-    <section aria-labelledby={`${route}-title`} className="view" id={`view-${route}`}>
+    <section aria-labelledby="analytics-title" className="view" id="view-analytics">
       <header className="page-head">
         <div className="page-head-copy">
-          <div className="eyebrow">
-            <span className="eyebrow-num">{copy.eyebrow}</span>
-            <span>{copy.en}</span>
-          </div>
-          <h1 className="page-title" id={`${route}-title`} tabIndex={-1}>
-            {copy.title}
+          <h1 className="page-title" id="analytics-title" tabIndex={-1}>
+            애널리틱스
           </h1>
-          <p className="page-lead">{copy.lead}</p>
-        </div>
-        <div className="page-head-aside">
-          <Badge className="badge-demo" variant="neutral">
-            OFFLINE · 준비 중
-          </Badge>
         </div>
       </header>
-      <div className="panel offline-panel">
-        <EmptyState
-          action={
-            <Button asChild size="sm" variant="primary">
-              <a href="#/calendar">
-                런치 캘린더로 돌아가기 <span aria-hidden="true">→</span>
-              </a>
-            </Button>
-          }
-          description={copy.emptyDescription}
-          icon={
-            <span aria-hidden="true" className="offline-mark">
-              {copy.eyebrow}
-            </span>
-          }
-          title={copy.emptyTitle}
-        />
-      </div>
+      <EmptyState
+        action={
+          <Button asChild className="ctl" size="sm" variant="secondary">
+            <a href="#/calendar">
+              런치 캘린더로 돌아가기 <span aria-hidden="true">→</span>
+            </a>
+          </Button>
+        }
+        description="승인된 게시와 로컬 영수증이 쌓이면 채널별 결과를 이 화면에서 확인할 수 있습니다."
+        title="애널리틱스는 아직 오프라인 준비 단계입니다"
+      />
     </section>
   );
 }
@@ -366,11 +307,7 @@ export function App({ client }: { readonly client: StudioClient }) {
 
   const workspace = WORKSPACE_MAP[workspaceId];
   const fixture = fixtures[workspaceId];
-  const counts = countJobsByStatus(fixture.jobs);
-  const weekScheduled = weeklyScheduledCount(fixture.jobs, now);
-  const queueSummary = `큐 ${fixture.jobs.length} · 예약 ${counts.scheduled} · 초안 ${counts.draft}${
-    counts.failed > 0 ? ` · 실패 ${counts.failed}` : ""
-  }`;
+  const routeLabel = NAV_ITEMS.find((item) => item.id === route)?.label ?? "런치 캘린더";
   const themeLabel = themeMode === "dark" ? "라이트 모드" : "다크 모드";
   const themeAction = `${themeLabel}로 전환`;
 
@@ -398,10 +335,7 @@ export function App({ client }: { readonly client: StudioClient }) {
     return (
       <div className="app-brand">
         <BrandMark />
-        <span className="brand-text">
-          <span className="brand-name">AdFuse</span>
-          <span className="app-tag">STUDIO</span>
-        </span>
+        <span className="brand-name">AdFuse</span>
       </div>
     );
   }
@@ -409,29 +343,33 @@ export function App({ client }: { readonly client: StudioClient }) {
   function renderWorkspaceControl(variant: "desktop" | "drawer") {
     if (variant === "drawer") {
       return (
-        <fieldset aria-label="워크스페이스 선택" className="drawer-workspaces">
+        <RadioGroup
+          aria-label="워크스페이스 선택"
+          className="drawer-workspaces"
+          onValueChange={(value) => {
+            if (value === "growth" || value === "launch") setWorkspaceId(value);
+          }}
+          value={workspaceId}
+        >
           {WORKSPACES.map((item) => {
             const selected = item.id === workspaceId;
             return (
-              <Button
-                aria-pressed={selected}
-                className="drawer-workspace-btn"
-                key={item.id}
-                onClick={() => setWorkspaceId(item.id)}
-                size="sm"
-                variant={selected ? "primary" : "secondary"}
-              >
-                <span aria-hidden="true" className="workspace-avatar workspace-avatar-sm">
-                  {item.initial}
-                </span>
-                <span className="workspace-option-copy">
-                  <span className="workspace-option-name">{item.name}</span>
-                  <span className="workspace-option-sub">{item.sub}</span>
-                </span>
-              </Button>
+              <div className={`drawer-workspace${selected ? " is-selected" : ""}`} key={item.id}>
+                <RadioGroupItem
+                  className="drawer-radio"
+                  id={`drawer-workspace-${item.id}`}
+                  value={item.id}
+                />
+                <Label className="drawer-workspace-label" htmlFor={`drawer-workspace-${item.id}`}>
+                  <Avatar className="ws-avatar">
+                    <AvatarFallback className="ws-avatar-fallback">{item.initial}</AvatarFallback>
+                  </Avatar>
+                  <span>{item.name}</span>
+                </Label>
+              </div>
             );
           })}
-        </fieldset>
+        </RadioGroup>
       );
     }
     return (
@@ -439,23 +377,20 @@ export function App({ client }: { readonly client: StudioClient }) {
         <DropdownMenuTrigger asChild>
           <Button
             aria-label={`워크스페이스 전환: ${workspace.name}`}
-            className="workspace-btn"
+            className="workspace-btn ctl"
             variant="outline"
           >
-            <span aria-hidden="true" className="workspace-avatar">
-              {workspace.initial}
-            </span>
-            <span className="workspace-copy">
-              <span className="workspace-name">{workspace.name}</span>
-              <span className="workspace-sub">{workspace.sub}</span>
-            </span>
+            <Avatar className="ws-avatar">
+              <AvatarFallback className="ws-avatar-fallback">{workspace.initial}</AvatarFallback>
+            </Avatar>
+            <span className="workspace-name">{workspace.name}</span>
             <span aria-hidden="true" className="workspace-chevron">
               ▾
             </span>
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="workspace-menu">
-          <DropdownMenuLabel>Workspaces</DropdownMenuLabel>
+          <DropdownMenuLabel>워크스페이스</DropdownMenuLabel>
           <DropdownMenuRadioGroup
             onValueChange={(value) => {
               if (value === "growth" || value === "launch") setWorkspaceId(value);
@@ -464,13 +399,10 @@ export function App({ client }: { readonly client: StudioClient }) {
           >
             {WORKSPACES.map((item) => (
               <DropdownMenuRadioItem className="workspace-option" key={item.id} value={item.id}>
-                <span aria-hidden="true" className="workspace-avatar workspace-avatar-sm">
-                  {item.initial}
-                </span>
-                <span className="workspace-option-copy">
-                  <span className="workspace-option-name">{item.name}</span>
-                  <span className="workspace-option-sub">{item.sub}</span>
-                </span>
+                <Avatar className="ws-avatar">
+                  <AvatarFallback className="ws-avatar-fallback">{item.initial}</AvatarFallback>
+                </Avatar>
+                <span className="workspace-option-name">{item.name}</span>
               </DropdownMenuRadioItem>
             ))}
           </DropdownMenuRadioGroup>
@@ -481,58 +413,32 @@ export function App({ client }: { readonly client: StudioClient }) {
 
   function renderNav() {
     return (
-      <div className="nav-wrap">
-        <span className="nav-section-label">Workspace</span>
-        <nav aria-label="워크스페이스 섹션" className="nav">
-          {NAV_ITEMS.map((item) => {
-            const active = route === item.id;
-            return (
-              <a
-                aria-current={active ? "page" : undefined}
-                className={`nav-item${active ? " is-active" : ""}`}
-                href={`#/${item.id}`}
-                key={item.id}
-                onClick={() => setMobileMenuOpen(false)}
-              >
-                <span aria-hidden="true" className="nav-ico">
-                  <NavIcon route={item.id} />
-                </span>
-                <span className="nav-copy">
-                  <span className="nav-label">{item.label}</span>
-                  <span className="nav-en">{item.en}</span>
-                </span>
-                <span className="nav-meta">{navMeta(item.id, fixture.jobs.length)}</span>
-              </a>
-            );
-          })}
-        </nav>
-      </div>
+      <nav aria-label="워크스페이스 섹션" className="nav">
+        {NAV_ITEMS.map((item) => {
+          const active = route === item.id;
+          return (
+            <a
+              aria-current={active ? "page" : undefined}
+              className={`nav-item${active ? " is-active" : ""}`}
+              href={`#/${item.id}`}
+              key={item.id}
+              onClick={() => setMobileMenuOpen(false)}
+            >
+              <span aria-hidden="true" className="nav-ico">
+                <NavIcon route={item.id} />
+              </span>
+              <span className="nav-label">{item.label}</span>
+            </a>
+          );
+        })}
+      </nav>
     );
   }
 
   function renderSidebarFoot() {
-    const meterWidth = Math.min(100, Math.round((weekScheduled / 8) * 100));
     return (
       <div className="sidebar-foot">
-        <div className="side-meter">
-          <div className="side-meter-head">
-            <span>이번 주 예약</span>
-            <span>{weekScheduled} / 8</span>
-          </div>
-          <div aria-hidden="true" className="meter-track">
-            <span style={{ width: `${meterWidth}%` }} />
-          </div>
-        </div>
-        <p className="side-kicker">LOCAL / OFFLINE</p>
-        <p>
-          생성·예약·게시·연결은 아직 구현되지 않았습니다. 소스·브랜드·설정·스토리보드는 로컬
-          SQLite에 저장되며, 캘린더 샘플 픽스처는 새로고침하면 초기화됩니다.
-        </p>
-        <p className="side-ver">
-          THEORVANE DS v2.4.0 · SIGNAL PINK
-          <br />
-          STUDIO SHELL / PR 1
-        </p>
+        <p className="side-note">로컬 데모 · 외부 전송 없음</p>
       </div>
     );
   }
@@ -555,7 +461,7 @@ export function App({ client }: { readonly client: StudioClient }) {
               {renderBrand()}
               {renderWorkspaceControl("desktop")}
             </div>
-            {renderNav()}
+            <div className="nav-wrap">{renderNav()}</div>
             {renderSidebarFoot()}
           </aside>
 
@@ -566,14 +472,14 @@ export function App({ client }: { readonly client: StudioClient }) {
                   <SheetTrigger asChild>
                     <IconButton
                       aria-label="내비게이션 메뉴 열기"
-                      className="mobile-menu-btn"
+                      className="mobile-menu-btn ctl-icon"
                       size="sm"
                       variant="outline"
                     >
                       <span aria-hidden="true">≡</span>
                     </IconButton>
                   </SheetTrigger>
-                  <SheetContent className="mobile-drawer" side="left">
+                  <SheetContent className="drawer-panel" side="left">
                     <SheetTitle className="tv-sr-only">AdFuse Studio 내비게이션</SheetTitle>
                     <SheetDescription className="tv-sr-only">
                       워크스페이스와 스튜디오 섹션을 이동합니다.
@@ -581,60 +487,44 @@ export function App({ client }: { readonly client: StudioClient }) {
                     <div className="mobile-drawer-head">
                       {renderBrand()}
                       <SheetClose asChild>
-                        <IconButton aria-label="내비게이션 닫기" size="sm" variant="ghost">
+                        <IconButton
+                          aria-label="내비게이션 닫기"
+                          className="ctl-icon"
+                          size="sm"
+                          variant="ghost"
+                        >
                           <span aria-hidden="true">×</span>
                         </IconButton>
                       </SheetClose>
                     </div>
                     {renderWorkspaceControl("drawer")}
-                    {renderNav()}
+                    <div className="nav-wrap">{renderNav()}</div>
                     {renderSidebarFoot()}
                   </SheetContent>
                 </Sheet>
-                <div className="topbar-status">
-                  <span className="topbar-date">{formatDateLong(now)} · KST</span>
-                  <span className="topbar-queue">{queueSummary}</span>
+                <div className="topbar-crumb">
+                  <span className="topbar-workspace">{workspace.name}</span>
+                  <span aria-hidden="true" className="topbar-sep">
+                    /
+                  </span>
+                  <span className="topbar-route">{routeLabel}</span>
                 </div>
               </div>
 
-              <fieldset aria-label="채널 필터" className="topbar-filters">
-                {PLATFORM_FILTERS.map((platform) => {
-                  const active = filters[platform.id];
-                  const count = platformCounts(fixture.jobs, platform.id);
-                  return (
-                    <Button
-                      aria-pressed={active}
-                      className="filter-chip"
-                      key={platform.id}
-                      onClick={() => togglePlatform(platform.id)}
-                      size="sm"
-                      title={platform.title}
-                      variant="secondary"
-                    >
-                      <span aria-hidden="true" className="avatar">
-                        {platform.mark}
-                      </span>
-                      <span>{platform.label}</span>
-                      <span className="filter-chip-count">{count}</span>
-                    </Button>
-                  );
-                })}
-              </fieldset>
-
               <div className="topbar-actions">
-                <Button asChild className="topbar-new" size="sm" variant="primary">
+                <Button asChild className="topbar-new ctl" size="sm" variant="primary">
                   <a href="#/composer">
                     <span aria-hidden="true">+</span> 새 캠페인
                   </a>
                 </Button>
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <Button
+                    <IconButton
                       aria-label={themeAction}
-                      className="theme-toggle"
+                      className="ctl-icon"
                       onClick={toggleTheme}
                       size="sm"
-                      variant="secondary"
+                      variant="outline"
                     >
                       {themeMode === "dark" ? (
                         <svg
@@ -666,8 +556,7 @@ export function App({ client }: { readonly client: StudioClient }) {
                           <path d="M20 15.2A8.5 8.5 0 0 1 8.8 4 8.5 8.5 0 1 0 20 15.2Z" />
                         </svg>
                       )}
-                      <span className="theme-label">{themeLabel}</span>
-                    </Button>
+                    </IconButton>
                   </TooltipTrigger>
                   <TooltipContent>{themeAction}</TooltipContent>
                 </Tooltip>
@@ -684,6 +573,7 @@ export function App({ client }: { readonly client: StudioClient }) {
                   now={now}
                   onAnchorChange={setCalendarAnchor}
                   onToday={resetToToday}
+                  onTogglePlatform={togglePlatform}
                   onViewChange={setCalendarView}
                   view={calendarView}
                 />
@@ -716,14 +606,9 @@ export function App({ client }: { readonly client: StudioClient }) {
                   workspaceName={workspace.name}
                 />
               ) : (
-                <OfflineRoute route={route} />
+                <OfflineRoute />
               )}
             </main>
-
-            <footer className="main-foot">
-              <span>AdFuse Studio · Theorvane flat system · Signal Pink</span>
-              <span>Offline shell · No billing, no external calls</span>
-            </footer>
           </div>
         </div>
       </div>
