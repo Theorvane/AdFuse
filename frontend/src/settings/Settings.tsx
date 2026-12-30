@@ -30,7 +30,7 @@ import {
   type WorkspaceId,
 } from "../../../src/studio.ts";
 import type { StudioClient } from "../sources/client.ts";
-import { createResetFocusRestorer } from "./reset-focus.ts";
+import { restoreResetFocusIfUnclaimed } from "./reset-focus.ts";
 import { createWorkspaceConfigFlow } from "./workspace-config-flow.ts";
 
 interface SettingsProps {
@@ -68,7 +68,7 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
   const snapshot = useSyncExternalStore(flow.subscribe, flow.getSnapshot);
   const settingsHeadingRef = useRef<HTMLHeadingElement>(null);
   const resetTriggerRef = useRef<HTMLButtonElement>(null);
-  const resetFocusRef = useRef(createResetFocusRestorer());
+  const resetFocusPendingRef = useRef(false);
 
   useEffect(() => {
     flow.activate();
@@ -79,14 +79,13 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
   }, [flow]);
 
   useEffect(() => {
-    resetFocusRef.current.settleIfReady(
-      {
-        activeElement: document.activeElement,
-        body: document.body,
-        documentElement: document.documentElement,
-      },
+    if (!resetFocusPendingRef.current || snapshot.resetting) return;
+    resetFocusPendingRef.current = false;
+    restoreResetFocusIfUnclaimed(
+      document.activeElement,
+      document.body,
+      document.documentElement,
       resetTriggerRef.current,
-      snapshot.resetting,
     );
   });
 
@@ -145,7 +144,7 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
   }
 
   async function handleConfirmReset(): Promise<void> {
-    resetFocusRef.current.request();
+    resetFocusPendingRef.current = true;
     await flow.resetWorkspaceConfig();
   }
 

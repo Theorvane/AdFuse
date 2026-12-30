@@ -1,46 +1,23 @@
-export interface ResetFocusDocument {
-  readonly activeElement: unknown;
-  readonly body: unknown;
-  readonly documentElement: unknown;
-}
-
 export interface ResetFocusTrigger {
   readonly disabled: boolean;
   focus(options?: { readonly preventScroll?: boolean }): void;
+  scrollIntoView(options?: {
+    readonly block?: "start" | "center" | "end" | "nearest";
+    readonly inline?: "start" | "center" | "end" | "nearest";
+  }): void;
 }
 
-export interface ResetFocusRestorer {
-  request(): void;
-  settleIfReady(
-    documentLike: ResetFocusDocument,
-    trigger: ResetFocusTrigger | null,
-    resetting: boolean,
-  ): boolean;
-}
-
-function restoreResetFocusIfUnclaimed(
-  documentLike: ResetFocusDocument,
+export function restoreResetFocusIfUnclaimed(
+  activeElement: unknown,
+  body: unknown,
+  documentElement: unknown,
   trigger: ResetFocusTrigger | null,
 ): boolean {
   if (trigger === null || trigger.disabled) return false;
-  const active = documentLike.activeElement;
   const focusUnclaimed =
-    active === null || active === documentLike.body || active === documentLike.documentElement;
+    activeElement === null || activeElement === body || activeElement === documentElement;
   if (!focusUnclaimed) return false;
-  trigger.focus({ preventScroll: true });
+  trigger.focus({ preventScroll: false });
+  trigger.scrollIntoView({ block: "nearest", inline: "nearest" });
   return true;
-}
-
-export function createResetFocusRestorer(): ResetFocusRestorer {
-  let pending = false;
-  return {
-    request() {
-      pending = true;
-    },
-    settleIfReady(documentLike, trigger, resetting) {
-      if (!pending || resetting) return false;
-      pending = false;
-      return restoreResetFocusIfUnclaimed(documentLike, trigger);
-    },
-  };
 }

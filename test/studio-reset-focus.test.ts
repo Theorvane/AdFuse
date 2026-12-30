@@ -1,73 +1,85 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createResetFocusRestorer } from "../frontend/src/settings/reset-focus.ts";
+import {
+  type ResetFocusTrigger,
+  restoreResetFocusIfUnclaimed,
+} from "../frontend/src/settings/reset-focus.ts";
 
 function createTrigger(disabled = false) {
   const focusCalls: Array<{ readonly preventScroll?: boolean } | undefined> = [];
-  const trigger = {
+  const scrollCalls: Array<{ readonly block?: string; readonly inline?: string } | undefined> = [];
+  const trigger: ResetFocusTrigger = {
     disabled,
     focus(options?: { readonly preventScroll?: boolean }) {
       focusCalls.push(options);
     },
+    scrollIntoView(options?: { readonly block?: string; readonly inline?: string }) {
+      scrollCalls.push(options);
+    },
   };
-  return { trigger, focusCalls };
+  return { trigger, focusCalls, scrollCalls };
 }
 
 describe("reset focus restoration", () => {
-  it("waits for a delayed reset success, then returns focus to the re-enabled trigger", () => {
+  it("allows scrolling and brings unclaimed focus back to the reset trigger when activeElement is BODY", () => {
     const body = { tag: "BODY" };
     const documentElement = { tag: "HTML" };
-    const documentLike = { activeElement: body, body, documentElement };
-    const { trigger, focusCalls } = createTrigger();
-    const restorer = createResetFocusRestorer();
+    const { trigger, focusCalls, scrollCalls } = createTrigger();
 
-    restorer.request();
-    assert.equal(restorer.settleIfReady(documentLike, trigger, true), false);
-    assert.deepEqual(focusCalls, []);
-
-    assert.equal(restorer.settleIfReady(documentLike, trigger, false), true);
-    assert.deepEqual(focusCalls, [{ preventScroll: true }]);
-    assert.equal(restorer.settleIfReady(documentLike, trigger, false), false);
+    assert.equal(restoreResetFocusIfUnclaimed(body, body, documentElement, trigger), true);
+    assert.deepEqual(focusCalls, [{ preventScroll: false }]);
+    assert.deepEqual(scrollCalls, [{ block: "nearest", inline: "nearest" }]);
   });
 
-  it("returns focus after a delayed reset conflict when the dialog has closed and focus is unclaimed", () => {
+  it("allows scrolling and brings unclaimed focus back when activeElement is the document element", () => {
     const body = { tag: "BODY" };
     const documentElement = { tag: "HTML" };
-    const documentLike = { activeElement: documentElement, body, documentElement };
-    const { trigger, focusCalls } = createTrigger();
-    const restorer = createResetFocusRestorer();
+    const { trigger, focusCalls, scrollCalls } = createTrigger();
 
-    restorer.request();
-    assert.equal(restorer.settleIfReady(documentLike, trigger, true), false);
-    assert.equal(restorer.settleIfReady(documentLike, trigger, false), true);
-    assert.deepEqual(focusCalls, [{ preventScroll: true }]);
+    assert.equal(
+      restoreResetFocusIfUnclaimed(documentElement, body, documentElement, trigger),
+      true,
+    );
+    assert.deepEqual(focusCalls, [{ preventScroll: false }]);
+    assert.deepEqual(scrollCalls, [{ block: "nearest", inline: "nearest" }]);
   });
 
-  it("does not steal focus when the user moved focus elsewhere after the dialog closed", () => {
+  it("preserves the moved-focus guard without focusing or scrolling", () => {
     const body = { tag: "BODY" };
     const documentElement = { tag: "HTML" };
-    const documentLike = { activeElement: { tag: "A" }, body, documentElement };
-    const { trigger, focusCalls } = createTrigger();
-    const restorer = createResetFocusRestorer();
+    const elsewhere = { tag: "A" };
+    const { trigger, focusCalls, scrollCalls } = createTrigger();
 
-    restorer.request();
-    assert.equal(restorer.settleIfReady(documentLike, trigger, true), false);
-    assert.equal(restorer.settleIfReady(documentLike, trigger, false), false);
+    assert.equal(restoreResetFocusIfUnclaimed(elsewhere, body, documentElement, trigger), false);
     assert.deepEqual(focusCalls, []);
+    assert.deepEqual(scrollCalls, []);
+
+    const alreadyFocused = createTrigger();
+    assert.equal(
+      restoreResetFocusIfUnclaimed(
+        alreadyFocused.trigger,
+        body,
+        documentElement,
+        alreadyFocused.trigger,
+      ),
+      false,
+    );
+    assert.deepEqual(alreadyFocused.focusCalls, []);
+    assert.deepEqual(alreadyFocused.scrollCalls, []);
   });
 
   it("leaves focus alone when the trigger is disabled or unavailable", () => {
     const body = { tag: "BODY" };
     const documentElement = { tag: "HTML" };
-    const documentLike = { activeElement: body, body, documentElement };
     const disabledTrigger = createTrigger(true);
-    const restorer = createResetFocusRestorer();
 
-    restorer.request();
-    assert.equal(restorer.settleIfReady(documentLike, disabledTrigger.trigger, false), false);
+    assert.equal(
+      restoreResetFocusIfUnclaimed(body, body, documentElement, disabledTrigger.trigger),
+      false,
+    );
     assert.deepEqual(disabledTrigger.focusCalls, []);
+    assert.deepEqual(disabledTrigger.scrollCalls, []);
 
-    restorer.request();
-    assert.equal(restorer.settleIfReady(documentLike, null, false), false);
+    assert.equal(restoreResetFocusIfUnclaimed(body, body, documentElement, null), false);
   });
 });
