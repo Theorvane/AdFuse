@@ -1,0 +1,498 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TestContext } from "node:test";
+import { describe, it } from "node:test";
+import { createStudioClient, StudioClientError } from "../frontend/src/sources/client.ts";
+import { openStudioDatabase } from "../server/database.ts";
+import {
+  createStudioHttpServer,
+  MAX_STUDIO_BODY_BYTES,
+  type StudioHttpServer,
+} from "../server/http.ts";
+import { createStudioService } from "../server/studio-service.ts";
+import type {
+  ListSourcesResponse,
+  SaveSourceResponse,
+  StudioErrorResponse,
+} from "../src/studio.ts";
+
+interface RunningServer {
+  readonly port: number;
+  readonly origin: string;
+  stop(): Promise<void>;
+}
+
+function createTempDir(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), "adfuse-http-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function startServer(
+  t: TestContext,
+  dbPath: string,
+  staticDir?: string,
+): Promise<RunningServer> {
+  const db = openStudioDatabase(dbPath);
+  const service = createStudioService(db);
+  const server: StudioHttpServer = createStudioHttpServer(
+    staticDir === undefined ? { service } : { service, staticDir },
+  );
+  const { port, origin } = await server.listen(0);
+  let closed = false;
+  const stop = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    try {
+      await server.close();
+    } finally {
+      db.close();
+    }
+  };
+  t.after(stop);
+  return { port, origin, stop };
+}
+
+interface RawResponse {
+  readonly status: number;
+  readonly headers: IncomingHttpHeaders;
+  readonly body: string;
+}
+
+function rawRequest(
+  port: number,
+  options: {
+    readonly method?: string;
+    readonly path?: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: string;
+  },
+): Promise<RawResponse> {
+  return new Promise((resolvePromise, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        method: options.method ?? "GET",
+        path: options.path ?? "/",
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () =>
+          resolvePromise({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    if (options.body !== undefined) req.write(options.body);
+    req.end();
+  });
+}
+
+function sourcesUrl(origin: string, workspaceId: string): string {
+  return `${origin}/api/workspaces/${encodeURIComponent(workspaceId)}/sources`;
+}
+
+async function postSource(
+  origin: string,
+  workspaceId: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Promise<Response> {
+  return await fetch(sourcesUrl(origin, workspaceId), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: origin,
+      ...headers,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+describe("studio HTTP transport", () => {
+  it("serves loopback API reads, same-origin creates, and explicit samples", async (t) => {
+    const dir = createTempDir(t);
+    const server = await startServer(t, join(dir, "studio.sqlite"));
+
+    const listResponse = await fetch(sourcesUrl(server.origin, "growth"));
+    assert.equal(listResponse.status, 200);
+    assert.equal(listResponse.headers.get("cache-control"), "no-store");
+    const listed = (await listResponse.json()) as ListSourcesResponse;
+    assert.equal(listed.sources.length, 2);
+
+    const subpathList = await fetch(`${server.origin}/studio/api/workspaces/growth/sources`);
+    assert.equal(subpathList.status, 200);
+    const listedSubpath = (await subpathList.json()) as ListSourcesResponse;
+    assert.equal(listedSubpath.sources.length, 2);
+
+    const createResponse = await postSource(server.origin, "growth", {
+      input: {
+        kind: "app",
+        url: "https://example.com/app",
+        title: "Example App",
+        content: "Pasted app facts stored locally.",
+      },
+    });
+    assert.equal(createResponse.status, 201);
+    const created = (await createResponse.json()) as SaveSourceResponse;
+    assert.equal(created.source.workspaceId, "growth");
+    assert.equal(created.source.revision, 1);
+    assert.equal(created.source.provenance, "pasted");
+
+    const urlOnly = await postSource(server.origin, "growth", {
+      input: { kind: "webpage", url: "https://example.com/only" },
+    });
+    assert.equal(urlOnly.status, 400);
+    const urlOnlyError = (await urlOnly.json()) as StudioErrorResponse;
+    assert.equal(urlOnlyError.error.code, "invalid");
+    assert.match(
+      urlOnlyError.error.message,
+      /URL-only input needs pasted text or an explicit sample/,
+    );
+    assert.ok(urlOnlyError.error.issues?.some((issue) => issue.includes("explicit sample option")));
+
+    const sample = await postSource(server.origin, "growth", {
+      input: { kind: "webpage", url: "https://example.com/only" },
+      useSample: true,
+    });
+    assert.equal(sample.status, 201);
+    const sampled = (await sample.json()) as SaveSourceResponse;
+    assert.equal(sampled.source.provenance, "explicit-sample");
+    assert.equal(sampled.source.url, "https://example.com/only");
+
+    const after = await fetch(sourcesUrl(server.origin, "growth"));
+    const afterList = (await after.json()) as ListSourcesResponse;
+    assert.equal(afterList.sources.length, 4);
+  });
+
+  it("rejects non-loopback hosts, cross-origin writes, malformed bodies, and oversized requests", async (t) => {
+    const dir = createTempDir(t);
+    const server = await startServer(t, join(dir, "studio.sqlite"));
+
+    const badHost = await rawRequest(server.port, {
+      path: "/api/workspaces/growth/sources",
+      headers: { Host: "evil.example" },
+    });
+    assert.equal(badHost.status, 403);
+    assert.equal((JSON.parse(badHost.body) as StudioErrorResponse).error.code, "invalid");
+
+    const crossOriginRead = await rawRequest(server.port, {
+      path: "/api/workspaces/growth/sources",
+      headers: { Host: `127.0.0.1:${server.port}`, Origin: "http://example.invalid" },
+    });
+    assert.equal(crossOriginRead.status, 403);
+
+    const missingOriginWrite = await rawRequest(server.port, {
+      method: "POST",
+      path: "/api/workspaces/growth/sources",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: { kind: "manual", content: "no origin" } }),
+    });
+    assert.equal(missingOriginWrite.status, 403);
+
+    const crossOriginWrite = await postSource(
+      server.origin,
+      "growth",
+      { input: { kind: "manual", content: "cross origin" } },
+      { Origin: "http://127.0.0.1:9" },
+    );
+    assert.equal(crossOriginWrite.status, 403);
+
+    const crossHostOrigin = await postSource(
+      server.origin,
+      "growth",
+      { input: { kind: "manual", content: "other host" } },
+      { Origin: `http://localhost:${server.port}` },
+    );
+    assert.equal(crossHostOrigin.status, 403);
+
+    const malformed = await fetch(sourcesUrl(server.origin, "growth"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: "{",
+    });
+    assert.equal(malformed.status, 400);
+    assert.equal(((await malformed.json()) as StudioErrorResponse).error.code, "invalid");
+
+    const wrongType = await fetch(sourcesUrl(server.origin, "growth"), {
+      method: "POST",
+      headers: { "Content-Type": "text/plain", Origin: server.origin },
+      body: JSON.stringify({ input: { kind: "manual", content: "text" } }),
+    });
+    assert.equal(wrongType.status, 415);
+
+    const emptyBody = await fetch(sourcesUrl(server.origin, "growth"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: "",
+    });
+    assert.equal(emptyBody.status, 400);
+
+    const oversizedPayload = JSON.stringify({
+      input: { kind: "manual", content: "x".repeat(MAX_STUDIO_BODY_BYTES) },
+    });
+    const oversized = await fetch(sourcesUrl(server.origin, "growth"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: oversizedPayload,
+    });
+    assert.equal(oversized.status, 413);
+    assert.equal(((await oversized.json()) as StudioErrorResponse).error.code, "invalid");
+
+    const chunkedOversized = await rawRequest(server.port, {
+      method: "POST",
+      path: "/api/workspaces/growth/sources",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: server.origin,
+        "Transfer-Encoding": "chunked",
+      },
+      body: oversizedPayload,
+    });
+    assert.equal(chunkedOversized.status, 413);
+
+    const badEncoding = await rawRequest(server.port, {
+      path: "/api/workspaces/%E0%A4%A/sources",
+    });
+    assert.equal(badEncoding.status, 400);
+
+    const methodNotAllowed = await fetch(sourcesUrl(server.origin, "growth"), {
+      method: "DELETE",
+      headers: { Origin: server.origin },
+    });
+    assert.equal(methodNotAllowed.status, 405);
+    assert.equal(methodNotAllowed.headers.get("allow"), "GET, POST");
+
+    const unknownRoute = await fetch(`${server.origin}/api/unknown`, {
+      headers: { Origin: server.origin },
+    });
+    assert.equal(unknownRoute.status, 404);
+
+    const list = await fetch(sourcesUrl(server.origin, "growth"));
+    const listed = (await list.json()) as ListSourcesResponse;
+    assert.equal(listed.sources.length, 2);
+  });
+
+  it("rejects stale revisions and cross-workspace edits over HTTP", async (t) => {
+    const dir = createTempDir(t);
+    const server = await startServer(t, join(dir, "studio.sqlite"));
+
+    const createResponse = await postSource(server.origin, "growth", {
+      input: { kind: "manual", content: "Initial facts" },
+    });
+    assert.equal(createResponse.status, 201);
+    const created = (await createResponse.json()) as SaveSourceResponse;
+
+    const editResponse = await postSource(server.origin, "growth", {
+      sourceId: created.source.id,
+      expectedRevision: 1,
+      input: { kind: "manual", content: "Corrected facts" },
+    });
+    assert.equal(editResponse.status, 200);
+    const edited = (await editResponse.json()) as SaveSourceResponse;
+    assert.equal(edited.source.revision, 2);
+
+    const staleResponse = await postSource(server.origin, "growth", {
+      sourceId: created.source.id,
+      expectedRevision: 1,
+      input: { kind: "manual", content: "Stale overwrite" },
+    });
+    assert.equal(staleResponse.status, 409);
+    assert.equal(((await staleResponse.json()) as StudioErrorResponse).error.code, "conflict");
+
+    const crossWorkspace = await postSource(server.origin, "launch", {
+      sourceId: created.source.id,
+      expectedRevision: 2,
+      input: { kind: "manual", content: "Cross workspace edit" },
+    });
+    assert.equal(crossWorkspace.status, 409);
+    assert.equal(((await crossWorkspace.json()) as StudioErrorResponse).error.code, "conflict");
+
+    const launchListResponse = await fetch(sourcesUrl(server.origin, "launch"));
+    const launchList = (await launchListResponse.json()) as ListSourcesResponse;
+    assert.deepEqual(launchList.sources, []);
+
+    const launchCreated = await postSource(server.origin, "launch", {
+      input: { kind: "app", url: "https://example.com/launch", content: "Launch facts" },
+    });
+    assert.equal(launchCreated.status, 201);
+
+    const growthAfter = await fetch(sourcesUrl(server.origin, "growth"));
+    const growthList = (await growthAfter.json()) as ListSourcesResponse;
+    assert.equal(
+      growthList.sources.some((source) => source.content === "Launch facts"),
+      false,
+    );
+  });
+
+  it("serves built assets on loopback with safe subpath resolution", async (t) => {
+    const dir = createTempDir(t);
+    const staticDir = join(dir, "dist");
+    mkdirSync(join(staticDir, "assets"), { recursive: true });
+    writeFileSync(join(staticDir, "index.html"), "<!doctype html><title>Studio</title>");
+    writeFileSync(join(staticDir, "assets", "app.js"), "console.log('studio');");
+    const server = await startServer(t, join(dir, "studio.sqlite"), staticDir);
+
+    const root = await fetch(`${server.origin}/`);
+    assert.equal(root.status, 200);
+    assert.match(root.headers.get("content-type") ?? "", /text\/html/);
+    assert.match(await root.text(), /Studio/);
+
+    const studioRoot = await fetch(`${server.origin}/studio/`);
+    assert.equal(studioRoot.status, 200);
+    assert.match(await studioRoot.text(), /Studio/);
+
+    const asset = await fetch(`${server.origin}/studio/assets/app.js`);
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get("content-type") ?? "", /text\/javascript/);
+
+    const redirect = await rawRequest(server.port, { path: "/studio" });
+    assert.equal(redirect.status, 308);
+    assert.equal(redirect.headers.location, "/studio/");
+
+    const missing = await fetch(`${server.origin}/assets/missing.js`);
+    assert.equal(missing.status, 404);
+
+    const traversal = await rawRequest(server.port, {
+      path: "/studio/assets/%2e%2e%2f%2e%2e%2fpackage.json",
+    });
+    assert.equal(traversal.status, 404);
+
+    const staticPost = await fetch(`${server.origin}/studio/`, {
+      method: "POST",
+      headers: { Origin: server.origin },
+    });
+    assert.equal(staticPost.status, 405);
+
+    const staticCrossOrigin = await rawRequest(server.port, {
+      path: "/studio/",
+      headers: { Origin: "http://example.invalid" },
+    });
+    assert.equal(staticCrossOrigin.status, 403);
+  });
+
+  it("keeps persisted sources across a server restart and shared service lifecycle", async (t) => {
+    const dir = createTempDir(t);
+    const dbPath = join(dir, "studio.sqlite");
+    const first = await startServer(t, dbPath);
+    const createResponse = await postSource(first.origin, "launch", {
+      input: {
+        kind: "webpage",
+        url: "https://example.com/restart",
+        title: "Restart Test",
+        content: "Facts persisted across restart.",
+      },
+    });
+    assert.equal(createResponse.status, 201);
+    const created = (await createResponse.json()) as SaveSourceResponse;
+    await first.stop();
+
+    const second = await startServer(t, dbPath);
+    const listResponse = await fetch(sourcesUrl(second.origin, "launch"));
+    assert.equal(listResponse.status, 200);
+    const listed = (await listResponse.json()) as ListSourcesResponse;
+    assert.deepEqual(
+      listed.sources.map((source) => [source.id, source.title, source.revision]),
+      [[created.source.id, "Restart Test", 1]],
+    );
+  });
+
+  it("runs the injected StudioClient contract against the real HTTP transport", async (t) => {
+    const dir = createTempDir(t);
+    const server = await startServer(t, join(dir, "studio.sqlite"));
+    const browserLikeFetch: typeof fetch = (input, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (method !== "GET" && method !== "HEAD") headers.set("Origin", server.origin);
+      return fetch(input, { ...init, headers });
+    };
+    const client = createStudioClient({
+      fetch: browserLikeFetch,
+      apiBase: "./api/",
+      documentBase: `${server.origin}/`,
+    });
+
+    const growth = await client.listSources("growth");
+    assert.equal(growth.length, 2);
+
+    const created = await client.saveSource("growth", {
+      kind: "app",
+      url: "https://example.com/client-app",
+      title: "Client App",
+      content: "Pasted facts from the client contract test.",
+    });
+    assert.equal(created.revision, 1);
+    assert.equal(created.provenance, "pasted");
+
+    const edited = await client.saveSource(
+      "growth",
+      { kind: "app", title: "Client App Edited", content: "Edited facts." },
+      { sourceId: created.id, expectedRevision: 1 },
+    );
+    assert.equal(edited.revision, 2);
+    assert.equal(edited.title, "Client App Edited");
+
+    await assert.rejects(
+      async () =>
+        await client.saveSource(
+          "growth",
+          { kind: "app", content: "Stale" },
+          { sourceId: created.id, expectedRevision: 1 },
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof StudioClientError);
+        assert.equal(error.code, "conflict");
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      async () =>
+        await client.saveSource("growth", {
+          kind: "webpage",
+          url: "javascript:alert(1)",
+          content: "bad url",
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof StudioClientError);
+        assert.equal(error.code, "invalid");
+        assert.ok(error.issues?.some((issue) => issue.includes("valid http(s) URL")));
+        return true;
+      },
+    );
+
+    const sampled = await client.saveSource(
+      "launch",
+      { kind: "webpage", url: "https://example.com/sample" },
+      { useSample: true },
+    );
+    assert.equal(sampled.workspaceId, "launch");
+    assert.equal(sampled.provenance, "explicit-sample");
+
+    const growthAfter = await client.listSources("growth");
+    assert.equal(
+      growthAfter.some((source) => source.id === sampled.id),
+      false,
+    );
+    assert.deepEqual(await client.listSources("launch"), [sampled]);
+
+    await assert.rejects(
+      async () => await client.listSources("growth/../launch"),
+      (error: unknown) => {
+        assert.ok(error instanceof StudioClientError);
+        assert.equal(error.code, "invalid");
+        return true;
+      },
+    );
+  });
+});

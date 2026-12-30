@@ -19,16 +19,42 @@ Input (webpage / app / manual)
 3. **Review:** Approve the exact content, targets, and schedule before anything is published.
 4. **Publish:** Send approved output to connected channels with a local ledger and safe retries.
 
-## Studio shell (Phase 1 / PR 1)
+## Studio shell and local sources (Phase 1–2)
 
-`frontend/` contains the offline React 19 + Vite 8 + TypeScript Studio shell. It is a local-only renderer built on the exact public `@theorvane/design-system` v2.4.0 tarball and its accessible Radix-based controls. The shell provides:
+`frontend/` contains the local-first React 19 + Vite 8 + TypeScript Studio renderer built on the exact public `@theorvane/design-system` v2.4.0 tarball and its accessible Radix-based controls. The shell provides:
 
-- A flat Postiz-style left rail with workspace switching between isolated `Theorvane Growth` and `Theorvane Launch` fixture sets, six destinations in demo order, sticky KST date/queue status, platform filters, a new-campaign route link, and a persisted light/dark theme with system preference as the initial default.
-- Launch calendar week (Monday-start) and month grids with today/previous/next navigation, an unscheduled tray, clickable read-only fixture details, and status/platform-filtered launch queue counts.
-- Meaningful offline empty states for Composer, Sources, Media / Brand Kit, Analytics, and Settings; no pretend submit actions and no future feature implementations.
-- localStorage persistence only for the theme override. Fixtures are fixed KST day offsets from today and reset on reload; there is no backend, credentials, paid generation, external publishing, or runtime network request.
+- A flat Postiz-style left rail with workspace switching between isolated `Theorvane Growth` and `Theorvane Launch` workspaces, six destinations in demo order, sticky KST date/queue status, platform filters, a new-campaign route link, and a persisted light/dark theme with system preference as the initial default.
+- Launch calendar week (Monday-start) and month grids with today/previous/next navigation, an unscheduled tray, clickable read-only fixture details, and status/platform-filtered launch queue counts. Calendar fixtures remain explicit and seeded until the scheduling stage.
+- A functional Sources library backed by the local SQLite service: loading, empty, unavailable/error, validation, and conflict states; workspace-isolated lists; create and edit flows with revisioned saves and stale-revision conflict handling; pasted facts with provenance and editable corrections; URL references stored as inert text without fetching; URL-only input requires pasted text or an explicit sample.
+- Meaningful offline empty states for Composer, Media / Brand Kit, Analytics, and Settings; no pretend submit actions and no future feature implementations.
+- localStorage persistence only for the theme override; sources persist in the local SQLite database.
 
-The shell uses `html[data-theme="theorvane"]` with `data-theme-mode="light|dark"`, relative asset output by default, and hash navigation (`#/calendar`, `#/composer`, ...). `VITE_ASSET_BASE` overrides the Vite asset base (default `./`). `VITE_API_BASE` keeps its documented `./api/` default for the first typed client in PR 2. Phase 1 has no backend, so Vite installs no API proxy and no renderer transport exists; stage 2 adds the loopback-only service/client, and any dev/preview proxy added then must reject non-loopback targets. No speculative client exists in PR 1.
+The renderer uses `html[data-theme="theorvane"]` with `data-theme-mode="light|dark"`, relative asset output by default, and hash navigation (`#/calendar`, `#/composer`, `#/sources`, ...). `VITE_ASSET_BASE` overrides the Vite asset base (default `./`). `VITE_API_BASE` defaults to `./api/` and is normalized against `document.baseURI`, so a build served at `/studio/` calls `/studio/api/` by default (the local server accepts both `/api/` and `/studio/api/`). `VITE_API_PROXY_TARGET` is optional and only installed for an explicit loopback target such as `http://127.0.0.1:4317`; non-loopback, credentialed, or malformed targets throw before any dev/preview proxy is installed.
+
+### Local Studio service (Phase 2 / PR 2)
+
+`server/` owns the loopback-only Node HTTP service and `node:sqlite` database. It binds only `127.0.0.1`, serves the built frontend from `frontend/dist` at `/` and `/studio/` for same-origin production use, and exposes workspace-scoped source operations at `GET`/`POST /api/workspaces/:workspaceId/sources`:
+
+- Migrations in `server/database.ts` run atomically with `schema_migrations` tracking; the deterministic Growth demo sources are seeded once by migration `002_seed_demo_sources_once`, so restarts preserve edits and never duplicate demo data. Launch starts empty to demonstrate workspace isolation and the empty state.
+- Every write validates the body shape and `SourceInput` server-side with the existing `validateSourceInput`; URLs are stored as references without any outbound fetch; pasted content is provenance-marked and editable; URL-only writes return `400` asking for pasted text or `useSample: true` explicit sample content; edits require `sourceId` and `expectedRevision` and stale or cross-workspace edits return `409 conflict`.
+- HTTP boundaries reject non-loopback `Host` values, require same-origin loopback `Origin` for writes, reject cross-origin reads/writes, malformed or non-JSON bodies, wrong content types, wrong methods, oversized bodies over 1 MiB, and invalid workspace identifiers; SQL is parameterized and static paths stay confined to `frontend/dist`.
+
+Run the same-origin production service after building:
+
+```bash
+npm run build
+ADFUSE_DB_PATH=.adfuse/studio.sqlite npm run serve
+# http://127.0.0.1:4317/ and http://127.0.0.1:4317/studio/
+```
+
+`ADFUSE_PORT` defaults to `4317`, `ADFUSE_DB_PATH` defaults to `.adfuse/studio.sqlite` (ignored by git), and `ADFUSE_STATIC_DIR` defaults to `frontend/dist` (set it to an empty string for an API-only service). For Vite dev with the API, start the loopback service with `ADFUSE_STATIC_DIR=` and set the optional loopback proxy explicitly:
+
+```bash
+ADFUSE_DB_PATH=.adfuse/studio.sqlite ADFUSE_STATIC_DIR= npm run serve
+VITE_API_PROXY_TARGET=http://127.0.0.1:4317 npm run dev -- --host 127.0.0.1
+```
+
+Never expose the service or dev server publicly.
 
 ## Branches
 
@@ -37,9 +63,12 @@ The shell uses `html[data-theme="theorvane"]` with `data-theme-mode="light|dark"
 ## Repository layout
 
 - `src/` — core domain types and validation helpers.
-- `frontend/` — React Studio shell (`index.html`, `vite.config.ts`, `tsconfig.json`, `src/`).
+  - `studio.ts` — shared JSON source/workspace/error types and client contract shapes.
+- `server/` — loopback-only Node Studio service: `database.ts` (SQLite migrations and seeds), `studio-service.ts` (validation/use cases), `http.ts` (host/origin/body boundaries, API, static serving), and `index.ts` (entrypoint).
+- `frontend/` — React Studio renderer (`index.html`, `vite.config.ts`, `tsconfig.json`, `src/`).
   - `src/calendar/` — pure KST calendar helpers, isolated workspace fixtures, and calendar/queue UI.
-- `test/` — offline Node test runner tests, including calendar/filter fixture tests.
+  - `src/sources/` — injected concrete `StudioClient` and the functional sources library UI.
+- `test/` — offline Node test runner tests, including calendar/filter fixtures, SQLite/service migrations and revisions, HTTP boundaries, and client contract tests.
 - `scripts/check.mjs` — repository verification harness.
 - `docs/architecture.md` — architecture, the nine-stage implementation sequence, and the minimal Electron-ready contract.
 - `docs/plans/` — historical design and planning input migrated from OpenScene PR #728.
@@ -54,15 +83,16 @@ npm ci
 npm run check
 ```
 
-`npm run check` runs diff whitespace, required repository files, working-tree and staged-file secret scan, typecheck for both the root and frontend TypeScript projects, Biome lint/format, offline Node tests, and the Vite production build. It needs no network access after `npm ci`. Development/preview servers are for loopback use only; never expose them publicly.
+`npm run check` runs diff whitespace, required repository files, working-tree and staged-file secret scan, typecheck for both the root (including `server/`) and frontend TypeScript projects, Biome lint/format, offline Node tests, and the Vite production build. It needs no network access after `npm ci`. Development/preview/server processes are for loopback use only; never expose them publicly.
 
 Individual commands:
 
 ```bash
+npm run serve        # loopback local Studio server (API + frontend/dist; 127.0.0.1:4317)
 npm run dev          # Vite dev server for frontend/ (use -- --host 127.0.0.1)
 npm run build        # production build to frontend/dist (relative base by default)
 npm run preview      # preview frontend/dist (use -- --host 127.0.0.1)
-npm run typecheck    # root + frontend tsc --noEmit
+npm run typecheck    # root (src, server, test, Vite config) + frontend tsc --noEmit
 npm run lint         # Biome lint and format check
 npm test             # node:test offline tests
 npm run diff-check   # whitespace check on the working diff
@@ -74,8 +104,8 @@ Build and preview a subpath deployment locally with `npm run build -- --base=/st
 
 The cohesive nine-stage sequence is documented in [`docs/architecture.md`](docs/architecture.md). In order:
 
-1. **Studio shell** — offline React/Vite shell, KST calendar/queue fixtures, theme, workspace/channel filters (this PR). No backend, transport, or Electron packaging.
-2. **Local workspace and ingest** — loopback-only Node service, SQLite migrations, workspace-scoped sources/revisions, server validation.
+1. **Studio shell (PR 1)** — React/Vite shell, KST calendar/queue fixtures, theme, workspace/channel filters, responsive empty states. No Electron packaging.
+2. **Local workspace and ingest (PR 2)** — loopback-only Node service, SQLite migrations, seeded demo data once, workspace-scoped source revisions, server validation, inert URL references, provenance/explicit sample, stale-revision conflicts, injected StudioClient, and functional Sources UI.
 3. **Brand and settings** — workspace presets/colors, local media, formats, KST schedule, mock channel status, KRW budget, hosted mode off.
 4. **Composer and storyboard** — source to value proposition, tone, editable four-scene script, channel copy and previews, revisioned drafts.
 5. **Local video studio** — timeline play/seek, local canvas render and supported `MediaRecorder` export with explicit fallback, hashed output bound to draft/brand revisions.
@@ -84,16 +114,21 @@ The cohesive nine-stage sequence is documented in [`docs/architecture.md`](docs/
 8. **Offline queue and analytics** — transactional claims, idempotent attempts/receipts, bounded retries, unknown reconciliation, local queue/events/analytics.
 9. **Desktop host contract** — narrow preload contract exercised through a local host harness when desktop work begins; no packaging, updater, distribution, or speculative adapters.
 
-## Minimal Electron-ready contract (not implemented in PR 1)
+## Minimal Electron-ready contract (not implemented in PR 2)
 
-The renderer stays browser-only and never reads Node, Electron, `process`, `require`, or filesystem globals. The Vite base is relative/configurable (`./` by default) and all navigation is hash-based, so the build can be served from a loopback path (including subpaths such as `/studio/`) and loaded by a future desktop host through its own supported local asset protocol. Loopback preview (`npm run preview -- --host 127.0.0.1`) is the supported Phase 1 browser path; opening `frontend/dist/index.html` directly via `file://` in Chrome/Chromium is not supported because it blocks the module and stylesheet under file CORS and leaves a blank page.
+The renderer stays browser-only and never reads Node, Electron, `process`, `require`, or filesystem globals. The Vite base is relative/configurable (`./` by default) and all navigation is hash-based, so the build can be served from a loopback path (including subpaths such as `/studio/`) and loaded by a future desktop host through its own supported local asset protocol. Loopback serving (`npm run serve` or `npm run preview -- --host 127.0.0.1`) is the supported browser path; opening `frontend/dist/index.html` directly via `file://` in Chrome/Chromium is not supported because it blocks the module and stylesheet under file CORS and leaves a blank page.
 
-When desktop work begins, the preload exposes only named operations through `contextBridge` using allowlisted `studio:listSources` and `studio:saveSource` IPC channels; no arbitrary `invoke`, URLs, SQL, paths, or secrets is exposed. The host keeps `sandbox` and `contextIsolation` on and `nodeIntegration` off, and the main process validates sender, payload, and workspace before calling the same local use cases as the loopback service. A desktop host must supply a supported local asset loading policy rather than relying on Chromium `file://`. Renderer builds remain independent of Electron; packaging, updater, distribution, and speculative platform adapters are out of scope for Phase 1.
+The renderer uses an injected concrete `StudioClient` (`frontend/src/sources/client.ts`) created once in `main.tsx` with `fetch` and a same-origin relative API base. When desktop work begins, the preload exposes only named operations through `contextBridge` using allowlisted `studio:listSources` and `studio:saveSource` IPC channels:
+
+- `listSources(workspaceId): Promise<Source[]>`
+- `saveSource(workspaceId, input: SourceInput, options?: { sourceId?: string; expectedRevision?: number; useSample?: boolean }): Promise<Source>`
+
+No arbitrary `invoke`, URLs, SQL, paths, or secrets are exposed. The host keeps `sandbox` and `contextIsolation` on and `nodeIntegration` off. The main process validates the sender, workspace allowlist, and payload shape, then calls the same concrete `createStudioService` use cases as the HTTP service; source validation, workspace isolation, revision conflict checks, and provenance rules remain identical across transports. HTTP boundary tests (`Host`, same-origin `Origin`, body size/type, method) are transport-specific; any future IPC transport must add equivalent sender/payload/isolation tests. A desktop host must supply a supported local asset loading policy rather than relying on Chromium `file://`. Renderer builds remain independent of Electron; packaging, updater, distribution, and speculative platform adapters are out of scope.
 
 ## Security and approval model
 
 - Never commit secrets, tokens, credentials, or real `.env` files.
-- Paid generation calls require explicit per-call approval.
+- Paid generation calls require explicit per-call approval; no URL autofetches, external hosting, or paid/social calls occur in the local source flow.
 - External public media hosting is OFF by default; local files and direct uploads are preferred.
 - Publishing requires an explicit approval gate for the exact content and targets.
 
@@ -101,7 +136,7 @@ See [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), and [CONTRIBUTING.md](CO
 
 ## Status
 
-Phase 1 delivers the offline Studio shell and its pure fixture tests; local ingest, generation, review, scheduling, publishing, analytics, and the desktop host are not implemented yet. See [docs/architecture.md](docs/architecture.md) for the planned structure and `docs/plans/` for historical context from OpenScene.
+Phase 1 delivers the Studio shell and its pure fixture tests. Phase 2 delivers the local SQLite workspace/source ingest service, injected `StudioClient`, and functional Sources library; calendar fixtures remain explicit until scheduling, and generation, review, scheduling, publishing, analytics, and the desktop host are not implemented yet. See [docs/architecture.md](docs/architecture.md) for the planned structure and `docs/plans/` for historical context from OpenScene.
 
 ## License
 
