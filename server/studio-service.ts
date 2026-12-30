@@ -5,8 +5,11 @@ import {
   BRAND_TONES,
   type BrandKit,
   type BrandKitInput,
+  type BrandSnapshot,
   type BrandTone,
   brandPresetFor,
+  type ComposerState,
+  type ComposerStateInput,
   DELIVERY_FORMATS,
   type DeliveryFormat,
   isBrandTone,
@@ -15,6 +18,8 @@ import {
   isIncrementableRevision,
   isMediaAssetKind,
   isScheduleSlotMinutes,
+  isStoryboardSceneRole,
+  isStoryChannel,
   isWorkspaceId,
   MEDIA_ASSET_KINDS,
   type MediaAsset,
@@ -22,17 +27,34 @@ import {
   type Source,
   type SourceInput,
   type SourceProvenance,
+  STORY_CHANNELS,
+  STORYBOARD_SCENE_ROLES,
+  type StoryboardChannelCopies,
+  type StoryboardDraft,
+  type StoryboardDraftInput,
+  type StoryboardScene,
+  type StoryboardSceneRole,
+  type StoryboardValueProposition,
+  truncateTextUnits,
   type WorkspaceSettings,
   type WorkspaceSettingsInput,
 } from "../src/studio.ts";
 import {
   getStudioBrandKit,
+  getStudioComposerState,
+  getStudioSource,
+  getStudioStoryboardDraft,
   getStudioWorkspaceSettings,
   insertStudioSource,
+  insertStudioStoryboardDraft,
   listStudioSources,
+  listStudioStoryboardDrafts,
+  reapplyStudioStoryboardBrand,
   resetStudioWorkspaceConfig,
   updateStudioBrandKit,
+  updateStudioComposerState,
   updateStudioSource,
+  updateStudioStoryboardDraft,
   updateStudioWorkspaceSettings,
 } from "./database.ts";
 
@@ -66,6 +88,21 @@ export type ResetWorkspaceConfigServiceResult =
   | { readonly ok: true; readonly brandKit: BrandKit; readonly settings: WorkspaceSettings }
   | ServiceFailure;
 
+export type ListStoryboardDraftsResult =
+  { readonly ok: true; readonly drafts: StoryboardDraft[] } | ServiceFailure;
+
+export type SaveStoryboardDraftResult =
+  | {
+      readonly ok: true;
+      readonly draft: StoryboardDraft;
+      readonly created: boolean;
+      readonly composerState?: ComposerState;
+    }
+  | ServiceFailure;
+
+export type ComposerStateServiceResult =
+  { readonly ok: true; readonly composerState: ComposerState } | ServiceFailure;
+
 export interface StudioService {
   listSources(workspaceId: string): ListSourcesResult;
   saveSource(workspaceId: string, payload: unknown): SaveSourceResult;
@@ -74,6 +111,10 @@ export interface StudioService {
   getSettings(workspaceId: string): WorkspaceSettingsServiceResult;
   saveSettings(workspaceId: string, payload: unknown): WorkspaceSettingsServiceResult;
   resetWorkspaceConfig(workspaceId: string, payload: unknown): ResetWorkspaceConfigServiceResult;
+  listDrafts(workspaceId: string): ListStoryboardDraftsResult;
+  saveDraft(workspaceId: string, payload: unknown): SaveStoryboardDraftResult;
+  getComposerState(workspaceId: string): ComposerStateServiceResult;
+  saveComposerState(workspaceId: string, payload: unknown): ComposerStateServiceResult;
 }
 
 function invalid(message: string, issues?: readonly string[]): ServiceFailure {
@@ -354,6 +395,367 @@ function validateWorkspaceSettingsInput(
   };
 }
 
+function hasControlCharacters(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const code = character.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+}
+
+function isResourceId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    !hasControlCharacters(value) &&
+    value.trim() === value
+  );
+}
+
+function readRequiredText(
+  value: unknown,
+  fieldName: string,
+  maxLength: number,
+  issues: string[],
+): string | null {
+  if (typeof value !== "string") {
+    issues.push(`${fieldName} must be a string`);
+    return null;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    issues.push(`${fieldName} must not be empty`);
+    return null;
+  }
+  if (trimmed.length > maxLength) {
+    issues.push(`${fieldName} must be at most ${maxLength} characters`);
+    return null;
+  }
+  if (hasControlCharacters(trimmed)) {
+    issues.push(`${fieldName} must not contain control characters`);
+    return null;
+  }
+  return trimmed;
+}
+
+function validateStoryboardDraftInput(
+  input: unknown,
+):
+  | { readonly ok: true; readonly value: StoryboardDraftInput }
+  | { readonly ok: false; readonly issues: readonly string[] } {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return { ok: false, issues: ["storyboard input must be an object"] };
+  }
+  const record = input as Record<string, unknown>;
+  const issues: string[] = [];
+
+  const name = readRequiredText(record.name, "name", 60, issues);
+  const tone = isBrandTone(record.tone) ? record.tone : null;
+  if (tone === null) issues.push(`tone must be one of: ${BRAND_TONES.join(", ")}`);
+
+  const scenes: StoryboardScene[] = [];
+  if (!Array.isArray(record.scenes) || record.scenes.length !== 4) {
+    issues.push("scenes must contain exactly 4 items");
+  } else {
+    const seenRoles = new Set<StoryboardSceneRole>();
+    for (let index = 0; index < record.scenes.length; index += 1) {
+      const rawScene = record.scenes[index];
+      const prefix = `scenes[${index}]`;
+      if (typeof rawScene !== "object" || rawScene === null || Array.isArray(rawScene)) {
+        issues.push(`${prefix} must be an object`);
+        continue;
+      }
+      const sceneRecord = rawScene as Record<string, unknown>;
+      const role = isStoryboardSceneRole(sceneRecord.role) ? sceneRecord.role : null;
+      if (role === null) {
+        issues.push(`${prefix}.role must be one of: ${STORYBOARD_SCENE_ROLES.join(", ")}`);
+      } else if (seenRoles.has(role)) {
+        issues.push(`${prefix}.role must be unique`);
+      } else {
+        seenRoles.add(role);
+      }
+      const title = readRequiredText(sceneRecord.title, `${prefix}.title`, 60, issues);
+      const script = readRequiredText(sceneRecord.script, `${prefix}.script`, 240, issues);
+      const caption = readRequiredText(sceneRecord.caption, `${prefix}.caption`, 120, issues);
+      let durationSeconds: number | null = null;
+      if (
+        typeof sceneRecord.durationSeconds !== "number" ||
+        !Number.isInteger(sceneRecord.durationSeconds) ||
+        sceneRecord.durationSeconds < 1 ||
+        sceneRecord.durationSeconds > 30
+      ) {
+        issues.push(`${prefix}.durationSeconds must be an integer between 1 and 30`);
+      } else {
+        durationSeconds = sceneRecord.durationSeconds;
+      }
+      if (
+        role !== null &&
+        title !== null &&
+        script !== null &&
+        caption !== null &&
+        durationSeconds !== null
+      ) {
+        scenes.push({ role, title, script, caption, durationSeconds });
+      }
+    }
+    if (seenRoles.size !== STORYBOARD_SCENE_ROLES.length) {
+      issues.push(`scenes must contain each role once: ${STORYBOARD_SCENE_ROLES.join(", ")}`);
+    }
+  }
+
+  const channelCopies: Record<string, { title: string; caption: string }> = {};
+  if (
+    typeof record.channelCopies !== "object" ||
+    record.channelCopies === null ||
+    Array.isArray(record.channelCopies)
+  ) {
+    issues.push("channelCopies must be an object");
+  } else {
+    const copiesRecord = record.channelCopies as Record<string, unknown>;
+    for (const channel of STORY_CHANNELS) {
+      const rawCopy = copiesRecord[channel];
+      const prefix = `channelCopies.${channel}`;
+      if (typeof rawCopy !== "object" || rawCopy === null || Array.isArray(rawCopy)) {
+        issues.push(`${prefix} must be an object`);
+        continue;
+      }
+      const copyRecord = rawCopy as Record<string, unknown>;
+      const title = readRequiredText(copyRecord.title, `${prefix}.title`, 60, issues);
+      const caption = readRequiredText(copyRecord.caption, `${prefix}.caption`, 300, issues);
+      if (title !== null && caption !== null) channelCopies[channel] = { title, caption };
+    }
+  }
+
+  const captionsEnabled = record.captionsEnabled;
+  if (typeof captionsEnabled !== "boolean") {
+    issues.push("captionsEnabled must be a boolean");
+  }
+
+  if (issues.length > 0 || name === null || tone === null || typeof captionsEnabled !== "boolean") {
+    return { ok: false, issues };
+  }
+  return {
+    ok: true,
+    value: {
+      name,
+      tone,
+      scenes,
+      channelCopies: channelCopies as unknown as StoryboardChannelCopies,
+      captionsEnabled,
+    },
+  };
+}
+
+function validateComposerStateInput(
+  input: unknown,
+):
+  | { readonly ok: true; readonly value: ComposerStateInput }
+  | { readonly ok: false; readonly issues: readonly string[] } {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return { ok: false, issues: ["composer state input must be an object"] };
+  }
+  const record = input as Record<string, unknown>;
+  const issues: string[] = [];
+  let activeDraftId: string | null = null;
+  if (record.activeDraftId !== null) {
+    if (!isResourceId(record.activeDraftId)) {
+      issues.push("activeDraftId must be null or a non-empty valid draft id");
+    } else {
+      activeDraftId = record.activeDraftId;
+    }
+  }
+  const previewFormat = isDeliveryFormat(record.previewFormat) ? record.previewFormat : null;
+  if (previewFormat === null) {
+    issues.push(`previewFormat must be one of: ${DELIVERY_FORMATS.join(", ")}`);
+  }
+  const previewChannel = isStoryChannel(record.previewChannel) ? record.previewChannel : null;
+  if (previewChannel === null) {
+    issues.push(`previewChannel must be one of: ${STORY_CHANNELS.join(", ")}`);
+  }
+  const selectedSceneRole = isStoryboardSceneRole(record.selectedSceneRole)
+    ? record.selectedSceneRole
+    : null;
+  if (selectedSceneRole === null) {
+    issues.push(`selectedSceneRole must be one of: ${STORYBOARD_SCENE_ROLES.join(", ")}`);
+  }
+  if (
+    issues.length > 0 ||
+    previewFormat === null ||
+    previewChannel === null ||
+    selectedSceneRole === null
+  ) {
+    return { ok: false, issues };
+  }
+  return {
+    ok: true,
+    value: {
+      activeDraftId,
+      previewFormat,
+      previewChannel,
+      selectedSceneRole,
+    },
+  };
+}
+
+function cleanTemplateText(value: string, maxLength: number): string {
+  const withoutControls = Array.from(value)
+    .map((character) => {
+      const code = character.charCodeAt(0);
+      return code < 32 || code === 127 ? " " : character;
+    })
+    .join("");
+  const cleaned = withoutControls.replace(/\s+/g, " ").trim();
+  return truncateTextUnits(cleaned, maxLength);
+}
+
+function buildBrandSnapshot(brandKit: BrandKit): BrandSnapshot {
+  return {
+    brandRevision: brandKit.revision,
+    preset: brandKit.preset,
+    name: brandKit.name,
+    accent: brandKit.accent,
+    ink: brandKit.ink,
+    paper: brandKit.paper,
+    tone: brandKit.tone,
+    mediaAssets: brandKit.mediaAssets.map((asset) => ({ ...asset })),
+  };
+}
+
+function buildStoryboardTemplate(
+  source: Source,
+  brandKit: BrandKit,
+  requestedName: string | undefined,
+): {
+  readonly sourceTitle: string;
+  readonly name: string;
+  readonly tone: BrandTone;
+  readonly valuePropositions: readonly StoryboardValueProposition[];
+  readonly scenes: readonly StoryboardScene[];
+  readonly channelCopies: StoryboardChannelCopies;
+  readonly captionsEnabled: true;
+  readonly brandSnapshot: BrandSnapshot;
+} {
+  const sourceTitle =
+    cleanTemplateText(source.title ?? source.url ?? `${source.kind} source`, 120) ||
+    `${source.kind} source`;
+  const sourceLine =
+    source.content
+      .split(/\r?\n/)
+      .map((line) => cleanTemplateText(line, 90))
+      .find((line) => line.length > 0) ?? cleanTemplateText(source.content, 90);
+  const excerpt = cleanTemplateText(sourceLine || sourceTitle, 90);
+  const name = cleanTemplateText(requestedName ?? sourceTitle, 60) || "새 스토리보드";
+
+  const tone = brandKit.tone;
+  let hookTitle = "3초 안에 던지는 질문";
+  let hookScript = `${sourceTitle}, 이 한 장면으로 정리합니다.`;
+  let ctaTitle = "승인 전에는 비용 0원";
+  let ctaScript = "견적을 확인하고 승인한 뒤에만 생성을 시작하세요.";
+  if (tone === BRAND_TONES[1]) {
+    hookTitle = "쉽게 시작하는 첫 장면";
+    hookScript = `${sourceTitle}의 핵심을 한 문장으로 소개합니다.`;
+    ctaTitle = "지금 바로 확인하세요";
+    ctaScript = "필요한 채널을 골라 승인한 뒤 안전하게 이어가세요.";
+  } else if (tone === BRAND_TONES[2]) {
+    hookTitle = "멈추게 하는 한 문장";
+    hookScript = `${sourceTitle}의 가장 강한 주장부터 시작합니다.`;
+    ctaTitle = "지금 결정하세요";
+    ctaScript = "승인 전에는 비용 0원, 준비되면 바로 실행하세요.";
+  }
+
+  const hookText = cleanTemplateText(hookScript, 120);
+  const problemScript = cleanTemplateText(
+    `리서치가 쌓일수록 채널별 편집은 더 느려집니다. ${excerpt}`,
+    240,
+  );
+  const demoScript = cleanTemplateText(
+    `${sourceTitle}의 사실을 네 장면 스토리보드로 재구성합니다.`,
+    240,
+  );
+  const ctaText = cleanTemplateText(ctaScript, 240);
+  const brandName = cleanTemplateText(brandKit.name, 24) || "Theorvane";
+
+  const valuePropositions: StoryboardValueProposition[] = [
+    {
+      title: "한 소스, 네 채널",
+      body:
+        cleanTemplateText(
+          `${sourceTitle}의 사실을 채널별 숏폼·롱폼 장면으로 재구성합니다. ${excerpt}`,
+          180,
+        ) || "소스의 사실을 채널별 장면으로 재구성합니다.",
+    },
+    {
+      title: "승인 전에는 비용 0원",
+      body: "견적을 확인하고 승인한 뒤에만 생성을 시작해 비용을 통제합니다.",
+    },
+    {
+      title: "흔들리지 않는 브랜드",
+      body:
+        cleanTemplateText(
+          `${brandName}의 팔레트·톤·보이스를 모든 장면과 캡션에 일관되게 적용합니다.`,
+          180,
+        ) || "브랜드의 팔레트와 톤을 모든 장면에 일관되게 적용합니다.",
+    },
+  ];
+
+  const scenes: StoryboardScene[] = [
+    {
+      role: "hook",
+      title: cleanTemplateText(hookTitle, 60),
+      script: cleanTemplateText(hookScript, 240),
+      caption: hookText,
+      durationSeconds: 3,
+    },
+    {
+      role: "problem",
+      title: "반복되는 수작업",
+      script: problemScript,
+      caption: cleanTemplateText(problemScript, 120),
+      durationSeconds: 6,
+    },
+    {
+      role: "demo",
+      title: "소스에서 장면으로",
+      script: demoScript,
+      caption: cleanTemplateText(demoScript, 120),
+      durationSeconds: 8,
+    },
+    {
+      role: "cta",
+      title: cleanTemplateText(ctaTitle, 60),
+      script: ctaText,
+      caption: cleanTemplateText(ctaScript, 120),
+      durationSeconds: 6,
+    },
+  ];
+
+  const channelCopies: StoryboardChannelCopies = {
+    youtube: {
+      title: cleanTemplateText(`${name} | YouTube`, 60),
+      caption: cleanTemplateText(`${hookScript} #Shorts #YouTube`, 300),
+    },
+    instagram: {
+      title: cleanTemplateText(`${name} | Reels`, 60),
+      caption: cleanTemplateText(`${hookScript} #Reels #Instagram`, 300),
+    },
+    tiktok: {
+      title: cleanTemplateText(`${name} | TikTok`, 60),
+      caption: cleanTemplateText(`${hookScript} #TikTok`, 300),
+    },
+  };
+
+  return {
+    sourceTitle,
+    name,
+    tone,
+    valuePropositions,
+    scenes,
+    channelCopies,
+    captionsEnabled: true,
+    brandSnapshot: buildBrandSnapshot(brandKit),
+  };
+}
+
 export function createStudioService(db: DatabaseSync): StudioService {
   return {
     listSources(workspaceId) {
@@ -572,6 +974,216 @@ export function createStudioService(db: DatabaseSync): StudioService {
         );
       }
       return { ok: true, brandKit: reset.brandKit, settings: reset.settings };
+    },
+
+    listDrafts(workspaceId) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      return { ok: true, drafts: listStudioStoryboardDrafts(db, workspaceId) };
+    },
+
+    saveDraft(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+
+      if (record.reapplyBrand === true) {
+        const issues: string[] = [];
+        if (!isResourceId(record.draftId)) {
+          issues.push("draftId must be a non-empty valid draft id");
+        }
+        if (!isIncrementableRevision(record.expectedRevision)) {
+          issues.push("expectedRevision must be a positive safe integer.");
+        }
+        if (issues.length > 0) return invalid("Brand snapshot reapply request is invalid.", issues);
+        const draftId = record.draftId as string;
+        const expectedRevision = record.expectedRevision as number;
+        const brandKit = getStudioBrandKit(db, workspaceId);
+        const updated = reapplyStudioStoryboardBrand(db, {
+          workspaceId,
+          draftId,
+          expectedRevision,
+          brandSnapshot: buildBrandSnapshot(brandKit),
+          updatedAt: new Date().toISOString(),
+        });
+        if (updated === null) {
+          return conflict(
+            "Storyboard draft was not found in the target workspace or has a stale revision. Reload and try again.",
+          );
+        }
+        return { ok: true, draft: updated, created: false };
+      }
+
+      if (record.draftId !== undefined) {
+        const issues: string[] = [];
+        const draftId = isResourceId(record.draftId) ? record.draftId : null;
+        if (draftId === null) issues.push("draftId must be a non-empty valid draft id");
+        const expectedRevision = isIncrementableRevision(record.expectedRevision)
+          ? record.expectedRevision
+          : null;
+        if (expectedRevision === null) {
+          issues.push("expectedRevision must be a positive safe integer.");
+        }
+        const inputResult = validateStoryboardDraftInput(record.input);
+        if (!inputResult.ok) issues.push(...inputResult.issues);
+        if (issues.length > 0 || draftId === null || expectedRevision === null || !inputResult.ok) {
+          return invalid("Storyboard draft input is invalid.", issues);
+        }
+        const input = inputResult.value;
+        const updated = updateStudioStoryboardDraft(db, {
+          workspaceId,
+          draftId,
+          expectedRevision,
+          name: input.name,
+          tone: input.tone,
+          scenes: input.scenes,
+          channelCopies: input.channelCopies,
+          captionsEnabled: input.captionsEnabled,
+          updatedAt: new Date().toISOString(),
+        });
+        if (updated === null) {
+          return conflict(
+            "Storyboard draft was not found in the target workspace or has a stale revision. Reload and try again.",
+          );
+        }
+        return { ok: true, draft: updated, created: false };
+      }
+
+      const issues: string[] = [];
+      const sourceId = isResourceId(record.sourceId) ? record.sourceId : null;
+      if (sourceId === null) issues.push("sourceId must be a non-empty valid source id");
+      let requestedName: string | undefined;
+      if (record.name !== undefined) {
+        const parsedName = readRequiredText(record.name, "name", 60, issues);
+        if (parsedName !== null) requestedName = parsedName;
+      }
+      if (issues.length > 0 || sourceId === null) {
+        return invalid("Storyboard draft creation request is invalid.", issues);
+      }
+      const source = getStudioSource(db, workspaceId, sourceId);
+      if (source === null) {
+        return invalid("Source was not found in the target workspace.");
+      }
+      const brandKit = getStudioBrandKit(db, workspaceId);
+      const template = buildStoryboardTemplate(source, brandKit, requestedName);
+      const generatedIssues: string[] = [];
+      const generatedInputResult = validateStoryboardDraftInput({
+        name: template.name,
+        tone: template.tone,
+        scenes: template.scenes,
+        channelCopies: template.channelCopies,
+        captionsEnabled: template.captionsEnabled,
+      });
+      if (!generatedInputResult.ok) generatedIssues.push(...generatedInputResult.issues);
+      if (template.valuePropositions.length !== 3) {
+        generatedIssues.push("valuePropositions must contain exactly 3 items");
+      }
+      for (const [index, proposition] of template.valuePropositions.entries()) {
+        readRequiredText(
+          proposition.title,
+          `valuePropositions[${index}].title`,
+          60,
+          generatedIssues,
+        );
+        readRequiredText(
+          proposition.body,
+          `valuePropositions[${index}].body`,
+          180,
+          generatedIssues,
+        );
+      }
+      readRequiredText(template.sourceTitle, "sourceTitle", 200, generatedIssues);
+      const snapshotResult = validateBrandKitInput({
+        name: template.brandSnapshot.name,
+        accent: template.brandSnapshot.accent,
+        ink: template.brandSnapshot.ink,
+        paper: template.brandSnapshot.paper,
+        tone: template.brandSnapshot.tone,
+        mediaAssets: template.brandSnapshot.mediaAssets,
+      });
+      if (!snapshotResult.ok) {
+        generatedIssues.push(...snapshotResult.issues.map((issue) => `brandSnapshot: ${issue}`));
+      }
+      if (generatedIssues.length > 0 || !generatedInputResult.ok) {
+        return invalid("Generated storyboard draft failed validation.", generatedIssues);
+      }
+      const generated = generatedInputResult.value;
+      const timestamp = new Date().toISOString();
+      const draft: StoryboardDraft = {
+        id: `drf_${randomUUID()}`,
+        workspaceId,
+        sourceId: source.id,
+        sourceKind: source.kind,
+        sourceTitle: template.sourceTitle,
+        name: generated.name,
+        tone: generated.tone,
+        valuePropositions: template.valuePropositions,
+        scenes: generated.scenes,
+        channelCopies: generated.channelCopies,
+        captionsEnabled: generated.captionsEnabled,
+        brandSnapshot: template.brandSnapshot,
+        brandSnapshotStale: false,
+        revision: 1,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      };
+      const inserted = insertStudioStoryboardDraft(db, draft);
+      return {
+        ok: true,
+        draft: inserted.draft,
+        created: true,
+        composerState: inserted.composerState,
+      };
+    },
+
+    getComposerState(workspaceId) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      return { ok: true, composerState: getStudioComposerState(db, workspaceId) };
+    },
+
+    saveComposerState(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const expectedRevision = isIncrementableRevision(record.expectedRevision)
+        ? record.expectedRevision
+        : null;
+      if (expectedRevision === null) {
+        issues.push("expectedRevision must be a positive safe integer.");
+      }
+      const inputResult = validateComposerStateInput(record.input);
+      if (!inputResult.ok) issues.push(...inputResult.issues);
+      if (issues.length > 0 || expectedRevision === null || !inputResult.ok) {
+        return invalid("Composer state input is invalid.", issues);
+      }
+      const input = inputResult.value;
+      if (
+        input.activeDraftId !== null &&
+        getStudioStoryboardDraft(db, workspaceId, input.activeDraftId) === null
+      ) {
+        return invalid("Composer state input is invalid.", [
+          "activeDraftId must reference a storyboard draft in the target workspace.",
+        ]);
+      }
+      const updated = updateStudioComposerState(db, {
+        workspaceId,
+        expectedRevision,
+        activeDraftId: input.activeDraftId,
+        previewFormat: input.previewFormat,
+        previewChannel: input.previewChannel,
+        selectedSceneRole: input.selectedSceneRole,
+        updatedAt: new Date().toISOString(),
+      });
+      if (updated === null) {
+        return conflict(
+          "Composer state revision is stale for the target workspace. Reload and try again.",
+        );
+      }
+      return { ok: true, composerState: updated };
     },
   };
 }

@@ -38,6 +38,7 @@ import {
   weeklyScheduledCount,
 } from "./calendar/calendar.ts";
 import { createWorkspaceFixtures, WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
+import { Composer } from "./composer/Composer.tsx";
 import { BrandKit } from "./settings/BrandKit.tsx";
 import { Settings } from "./settings/Settings.tsx";
 import type { StudioClient } from "./sources/client.ts";
@@ -72,18 +73,9 @@ interface OfflineCopy {
   readonly emptyDescription: string;
 }
 
-type OfflineRouteId = Exclude<Route, "calendar" | "sources" | "brand" | "settings">;
+type OfflineRouteId = Exclude<Route, "calendar" | "sources" | "brand" | "settings" | "composer">;
 
 const OFFLINE_COPY: Record<OfflineRouteId, OfflineCopy> = {
-  composer: {
-    eyebrow: "02",
-    en: "Composer / Promo Studio",
-    title: "컴포저",
-    lead: "소스를 검증해 스토리보드로 넘기고, 후킹·장면·채널별 미리보기를 다듬은 뒤 유료 생성 승인을 진행하는 화면입니다. 생성과 청구는 아직 구현되지 않았습니다.",
-    emptyTitle: "컴포저는 다음 단계에서 연결됩니다",
-    emptyDescription:
-      "소스 수집, 브랜드 설정, 장면 편집과 초안 저장이 준비되면 이 화면에서 스토리보드를 만들 수 있습니다. 지금은 런치 캘린더의 샘플 일정만 둘러볼 수 있습니다.",
-  },
   analytics: {
     eyebrow: "05",
     en: "Analytics",
@@ -131,7 +123,7 @@ function navMeta(route: Route, jobCount: number): string {
     case "calendar":
       return String(jobCount);
     case "composer":
-      return "예정";
+      return "LOCAL";
     case "sources":
       return "LOCAL";
     case "brand":
@@ -533,8 +525,8 @@ export function App({ client }: { readonly client: StudioClient }) {
         </div>
         <p className="side-kicker">LOCAL / OFFLINE</p>
         <p>
-          생성·예약·게시·연결은 아직 구현되지 않았습니다. 소스·브랜드·설정은 로컬 SQLite에 저장되며,
-          캘린더 샘플 픽스처는 새로고침하면 초기화됩니다.
+          생성·예약·게시·연결은 아직 구현되지 않았습니다. 소스·브랜드·설정·스토리보드는 로컬
+          SQLite에 저장되며, 캘린더 샘플 픽스처는 새로고침하면 초기화됩니다.
         </p>
         <p className="side-ver">
           THEORVANE DS v2.4.0 · SIGNAL PINK
@@ -694,6 +686,13 @@ export function App({ client }: { readonly client: StudioClient }) {
                   onToday={resetToToday}
                   onViewChange={setCalendarView}
                   view={calendarView}
+                />
+              ) : route === "composer" ? (
+                <Composer
+                  client={client}
+                  key={workspaceId}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
                 />
               ) : route === "sources" ? (
                 <Sources

@@ -63,6 +63,24 @@ function createControlledClient(): ControlledClient {
     resetWorkspaceConfig() {
       throw new Error("Reset methods are not used in source flow tests");
     },
+    listDrafts() {
+      throw new Error("Storyboard methods are not used in source flow tests");
+    },
+    createDraft() {
+      throw new Error("Storyboard methods are not used in source flow tests");
+    },
+    saveDraft() {
+      throw new Error("Storyboard methods are not used in source flow tests");
+    },
+    reapplyDraftBrand() {
+      throw new Error("Storyboard methods are not used in source flow tests");
+    },
+    getComposerState() {
+      throw new Error("Composer state methods are not used in source flow tests");
+    },
+    saveComposerState() {
+      throw new Error("Composer state methods are not used in source flow tests");
+    },
   };
   return { client, listRequests, saveRequests };
 }

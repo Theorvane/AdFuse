@@ -198,6 +198,151 @@ export interface ResetWorkspaceConfigResponse {
   readonly settings: WorkspaceSettings;
 }
 
+export const STORYBOARD_SCENE_ROLES = ["hook", "problem", "demo", "cta"] as const;
+export type StoryboardSceneRole = (typeof STORYBOARD_SCENE_ROLES)[number];
+
+export const STORY_CHANNELS = ["youtube", "instagram", "tiktok"] as const;
+export type StoryChannel = (typeof STORY_CHANNELS)[number];
+
+export interface StoryboardValueProposition {
+  readonly title: string;
+  readonly body: string;
+}
+
+export interface StoryboardScene {
+  readonly role: StoryboardSceneRole;
+  readonly title: string;
+  readonly script: string;
+  readonly caption: string;
+  readonly durationSeconds: number;
+}
+
+export interface StoryChannelCopy {
+  readonly title: string;
+  readonly caption: string;
+}
+
+export interface StoryboardChannelCopies {
+  readonly youtube: StoryChannelCopy;
+  readonly instagram: StoryChannelCopy;
+  readonly tiktok: StoryChannelCopy;
+}
+
+export interface BrandSnapshot {
+  readonly brandRevision: number;
+  readonly preset: BrandPresetId;
+  readonly name: string;
+  readonly accent: string;
+  readonly ink: string;
+  readonly paper: string;
+  readonly tone: BrandTone;
+  readonly mediaAssets: readonly MediaAsset[];
+}
+
+export interface StoryboardDraft {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly sourceId: string;
+  readonly sourceKind: SourceKind;
+  readonly sourceTitle: string;
+  readonly name: string;
+  readonly tone: BrandTone;
+  readonly valuePropositions: readonly StoryboardValueProposition[];
+  readonly scenes: readonly StoryboardScene[];
+  readonly channelCopies: StoryboardChannelCopies;
+  readonly captionsEnabled: boolean;
+  readonly brandSnapshot: BrandSnapshot;
+  readonly brandSnapshotStale: boolean;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface StoryboardDraftInput {
+  readonly name: string;
+  readonly tone: BrandTone;
+  readonly scenes: readonly StoryboardScene[];
+  readonly channelCopies: StoryboardChannelCopies;
+  readonly captionsEnabled: boolean;
+}
+
+export interface CreateStoryboardDraftRequest {
+  readonly sourceId: string;
+  readonly name?: string;
+}
+
+export interface SaveStoryboardDraftRequest {
+  readonly draftId: string;
+  readonly expectedRevision: number;
+  readonly input: StoryboardDraftInput;
+}
+
+export interface ReapplyBrandSnapshotRequest {
+  readonly draftId: string;
+  readonly expectedRevision: number;
+  readonly reapplyBrand: true;
+}
+
+export interface ListStoryboardDraftsResponse {
+  readonly drafts: readonly StoryboardDraft[];
+}
+
+export interface StoryboardDraftResponse {
+  readonly draft: StoryboardDraft;
+}
+
+export interface CreateStoryboardDraftResponse extends StoryboardDraftResponse {
+  readonly composerState: ComposerState;
+}
+
+export interface ComposerState {
+  readonly workspaceId: WorkspaceId;
+  readonly activeDraftId: string | null;
+  readonly previewFormat: DeliveryFormat;
+  readonly previewChannel: StoryChannel;
+  readonly selectedSceneRole: StoryboardSceneRole;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ComposerStateInput {
+  readonly activeDraftId: string | null;
+  readonly previewFormat: DeliveryFormat;
+  readonly previewChannel: StoryChannel;
+  readonly selectedSceneRole: StoryboardSceneRole;
+}
+
+export interface SaveComposerStateRequest {
+  readonly expectedRevision: number;
+  readonly input: ComposerStateInput;
+}
+
+export interface ComposerStateResponse {
+  readonly composerState: ComposerState;
+}
+
+export function isStoryboardSceneRole(value: unknown): value is StoryboardSceneRole {
+  return typeof value === "string" && (STORYBOARD_SCENE_ROLES as readonly string[]).includes(value);
+}
+
+export function isStoryChannel(value: unknown): value is StoryChannel {
+  return typeof value === "string" && (STORY_CHANNELS as readonly string[]).includes(value);
+}
+
+export function storyboardTotalDuration(scenes: readonly StoryboardScene[]): number {
+  return scenes.reduce((total, scene) => total + scene.durationSeconds, 0);
+}
+
+export function truncateTextUnits(value: string, maxLength: number): string {
+  if (maxLength <= 0) return "";
+  if (value.length <= maxLength) return value;
+  let end = maxLength;
+  const lastCode = value.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+  return value.slice(0, end).trim();
+}
+
 export function isBrandTone(value: unknown): value is BrandTone {
   return typeof value === "string" && (BRAND_TONES as readonly string[]).includes(value);
 }

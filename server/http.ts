@@ -3,10 +3,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { extname, resolve, sep } from "node:path";
 import {
   type BrandKitResponse,
+  type ComposerStateResponse,
+  type CreateStoryboardDraftResponse,
   isLoopbackHostname,
   type ListSourcesResponse,
+  type ListStoryboardDraftsResponse,
   type ResetWorkspaceConfigResponse,
   type SaveSourceResponse,
+  type StoryboardDraftResponse,
   type StudioApiError,
   type StudioErrorCode,
   type StudioErrorResponse,
@@ -212,7 +216,8 @@ async function handleApiRequest(
   apiPath: string,
   service: StudioService,
 ): Promise<void> {
-  const match = /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset)\/?$/.exec(apiPath);
+  const match =
+    /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset|drafts|composer)\/?$/.exec(apiPath);
   if (match === null) {
     sendError(res, 404, "invalid", "API route not found.");
     return;
@@ -312,6 +317,76 @@ async function handleApiRequest(
         return;
       }
       const payload: WorkspaceSettingsResponse = { settings: result.settings };
+      sendJson(res, 200, payload);
+      return;
+    }
+    res.setHeader("Allow", "GET, POST");
+    sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+    return;
+  }
+
+  if (resource === "drafts") {
+    if (method === "GET") {
+      const result = service.listDrafts(workspaceId);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: ListStoryboardDraftsResponse = { drafts: result.drafts };
+      sendJson(res, 200, payload);
+      return;
+    }
+    if (method === "POST") {
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) {
+        sendError(res, bodyResult.status, "invalid", bodyResult.message);
+        return;
+      }
+      const result = service.saveDraft(workspaceId, bodyResult.body);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      if (result.created && result.composerState !== undefined) {
+        const payload: CreateStoryboardDraftResponse = {
+          draft: result.draft,
+          composerState: result.composerState,
+        };
+        sendJson(res, 201, payload);
+        return;
+      }
+      const payload: StoryboardDraftResponse = { draft: result.draft };
+      sendJson(res, 200, payload);
+      return;
+    }
+    res.setHeader("Allow", "GET, POST");
+    sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+    return;
+  }
+
+  if (resource === "composer") {
+    if (method === "GET") {
+      const result = service.getComposerState(workspaceId);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: ComposerStateResponse = { composerState: result.composerState };
+      sendJson(res, 200, payload);
+      return;
+    }
+    if (method === "POST") {
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) {
+        sendError(res, bodyResult.status, "invalid", bodyResult.message);
+        return;
+      }
+      const result = service.saveComposerState(workspaceId, bodyResult.body);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: ComposerStateResponse = { composerState: result.composerState };
       sendJson(res, 200, payload);
       return;
     }

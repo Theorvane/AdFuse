@@ -130,7 +130,7 @@ function trackConfigWrite(
   state.pending.add(settled);
 }
 
-function configWriteSnapshot(
+export function configWriteSnapshot(
   client: StudioClient,
   workspaceId: string,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
