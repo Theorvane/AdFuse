@@ -315,6 +315,14 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
     const originatingJob = snapshot.activeJob;
     const canvas = canvasRef.current;
     if (originatingJob === null || canvas === null || exporting || capturingFrame) return;
+    if (!flow.beginExport()) {
+      if (!flow.getSnapshot().exporting) {
+        setExportError(
+          "다른 작업이 진행 중이라 프레임을 저장할 수 없습니다. 완료된 뒤 다시 시도해 주세요.",
+        );
+      }
+      return;
+    }
     setPlaying(false);
     setExportError(null);
     setCapturingFrame(true);
@@ -323,24 +331,36 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
       const base64 = await blobToBase64(blob);
       const offsetMs = Math.round(safePlayhead * 1000);
       const filename = `preview-${originatingJob.id.slice(4, 12)}-${offsetMs}.png`;
-      await flow.saveArtifact(originatingJob, {
+      const saved = await flow.saveArtifact(originatingJob, {
         kind: "preview-frame",
         filename,
         mimeType: "image/png",
         bytesBase64: base64,
       });
+      if (!saved && flow.getSnapshot().artifactProblem === null) {
+        setExportError("완료된 프레임을 저장하지 못했습니다. 다시 시도해 주세요.");
+      }
     } catch (error) {
       setExportError(
         error instanceof Error ? error.message : "프리뷰 프레임을 저장하지 못했습니다.",
       );
     } finally {
       setCapturingFrame(false);
+      flow.endExport();
     }
   }
 
   async function handleExportFallback(): Promise<void> {
     const originatingJob = snapshot.activeJob;
     if (originatingJob === null || exporting) return;
+    if (!flow.beginExport()) {
+      if (!flow.getSnapshot().exporting) {
+        setExportError(
+          "다른 작업이 진행 중이라 대체 PNG를 내보낼 수 없습니다. 완료된 뒤 다시 시도해 주세요.",
+        );
+      }
+      return;
+    }
     setPlaying(false);
     setExportError(null);
     setExporting(true);
@@ -353,17 +373,21 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
       );
       const base64 = await blobToBase64(blob);
       const filename = `fallback-${originatingJob.id.slice(4, 12)}.png`;
-      await flow.saveArtifact(originatingJob, {
+      const saved = await flow.saveArtifact(originatingJob, {
         kind: "fallback-image",
         filename,
         mimeType: "image/png",
         bytesBase64: base64,
       });
+      if (!saved && flow.getSnapshot().artifactProblem === null) {
+        setExportError("완료된 대체 PNG를 저장하지 못했습니다. 다시 내보내 주세요.");
+      }
     } catch (error) {
       setExportError(error instanceof Error ? error.message : "대체 PNG를 저장하지 못했습니다.");
     } finally {
       setExporting(false);
       setExportStage(null);
+      flow.endExport();
     }
   }
 
@@ -373,6 +397,14 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
     setExportError(null);
     if (!recorderSupport.supported) {
       await handleExportFallback();
+      return;
+    }
+    if (!flow.beginExport()) {
+      if (!flow.getSnapshot().exporting) {
+        setExportError(
+          "다른 작업이 진행 중이라 영상을 내보낼 수 없습니다. 완료된 뒤 다시 시도해 주세요.",
+        );
+      }
       return;
     }
     setPlaying(false);
@@ -387,17 +419,21 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
       setExportStage("아티팩트 저장 중…");
       const base64 = await blobToBase64(recorded.blob);
       const filename = `export-${originatingJob.id.slice(4, 12)}.${recorded.extension}`;
-      await flow.saveArtifact(originatingJob, {
+      const saved = await flow.saveArtifact(originatingJob, {
         kind: "video-export",
         filename,
         mimeType: recorded.mimeType,
         bytesBase64: base64,
       });
+      if (!saved && flow.getSnapshot().artifactProblem === null) {
+        setExportError("완료된 영상을 저장하지 못했습니다. 다시 내보내 주세요.");
+      }
     } catch (error) {
       setExportError(error instanceof Error ? error.message : "로컬 영상 내보내기에 실패했습니다.");
     } finally {
       setExporting(false);
       setExportStage(null);
+      flow.endExport();
     }
   }
 
@@ -738,7 +774,14 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
             <AlertDialogTrigger asChild>
               <Button
                 className="ctl"
-                disabled={busy || snapshot.activeDraft === null}
+                disabled={
+                  busy ||
+                  snapshot.activeDraft === null ||
+                  exporting ||
+                  snapshot.exporting ||
+                  snapshot.savingArtifact ||
+                  capturingFrame
+                }
                 ref={jobTriggerRef}
                 size="sm"
                 type="button"

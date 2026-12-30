@@ -625,6 +625,260 @@ describe("video studio flow async coordination", () => {
     assert.equal(afterB.artifacts[0]?.filename, "preview-job-b.png");
   });
 
+  it("gates job creation attempts and still saves artifacts for WebM and PNG fallback exports", async () => {
+    const exportCases = [
+      {
+        kind: "video-export",
+        filename: "export-clip.webm",
+        mimeType: "video/webm",
+        bytesBase64: "GkXfo4+ChgEC",
+        notice: "영상 아티팩트를 저장했습니다.",
+        status: "exported",
+      },
+      {
+        kind: "fallback-image",
+        filename: "fallback-sheet.png",
+        mimeType: "image/png",
+        bytesBase64: PNG_BASE64,
+        notice: "대체 PNG 아티팩트를 저장했습니다.",
+        status: "fallback",
+      },
+    ] as const;
+    for (const exportCase of exportCases) {
+      const { controlled, flow } = await loadedFlow({
+        video: videoData(
+          videoState({
+            activeJobId: JOB_ID,
+            previewFormat: "16:9",
+            previewChannel: "instagram",
+            revision: 2,
+          }),
+          [job()],
+        ),
+      });
+      const originatingJob = flow.getSnapshot().activeJob;
+      assert.ok(originatingJob);
+      if (originatingJob === null) return;
+      assert.equal(flow.beginExport(), true);
+      assert.equal(flow.getSnapshot().exporting, true);
+
+      assert.equal(await flow.createJob(), false);
+      assert.equal(controlled.jobCreates.length, 0);
+      assert.equal(flow.getSnapshot().creatingJob, false);
+      const jobProblem = flow.getSnapshot().jobProblem;
+      assert.equal(jobProblem?.title, "내보내기 또는 저장이 진행 중입니다.");
+      assert.ok(jobProblem?.detail.includes("내보내기 또는 아티팩트 저장이 끝난 뒤"));
+
+      const saving = flow.saveArtifact(originatingJob, {
+        kind: exportCase.kind,
+        filename: exportCase.filename,
+        mimeType: exportCase.mimeType,
+        bytesBase64: exportCase.bytesBase64,
+      });
+      assert.equal(flow.getSnapshot().savingArtifact, true);
+      assert.equal(controlled.artifactSaves.length, 1);
+      assert.deepEqual(controlled.artifactSaves[0]?.options, {
+        jobId: JOB_ID,
+        expectedJobRevision: 1,
+      });
+      assert.equal(controlled.artifactSaves[0]?.input.kind, exportCase.kind);
+      controlled.artifactSaves[0]?.deferred.resolve({
+        artifact: artifact({
+          kind: exportCase.kind,
+          mimeType: exportCase.mimeType,
+          filename: exportCase.filename,
+          byteSize: 10,
+        }),
+        job: job({ status: exportCase.status, revision: 2 }),
+      });
+      assert.equal(await saving, true);
+      assert.equal(flow.getSnapshot().artifactProblem, null);
+      assert.equal(flow.getSnapshot().artifactNotice, exportCase.notice);
+      assert.equal(flow.getSnapshot().activeJob?.status, exportCase.status);
+      flow.endExport();
+      assert.equal(flow.getSnapshot().exporting, false);
+    }
+  });
+
+  it("serializes a delayed job creation before saving WebM and PNG fallback exports", async () => {
+    const exportCases = [
+      {
+        kind: "video-export",
+        filename: "export-clip.webm",
+        mimeType: "video/webm",
+        bytesBase64: "GkXfo4+ChgEC",
+        status: "exported",
+      },
+      {
+        kind: "fallback-image",
+        filename: "fallback-sheet.png",
+        mimeType: "image/png",
+        bytesBase64: PNG_BASE64,
+        status: "fallback",
+      },
+    ] as const;
+    for (const exportCase of exportCases) {
+      const { controlled, flow } = await loadedFlow({
+        video: videoData(
+          videoState({
+            activeJobId: JOB_ID,
+            previewFormat: "16:9",
+            previewChannel: "instagram",
+            revision: 2,
+          }),
+          [job()],
+        ),
+      });
+      const originatingJob = flow.getSnapshot().activeJob;
+      assert.ok(originatingJob);
+      if (originatingJob === null) return;
+      const creating = flow.createJob();
+      assert.equal(flow.getSnapshot().creatingJob, true);
+      assert.equal(controlled.jobCreates.length, 1);
+      assert.equal(flow.beginExport(), false);
+
+      const saving = flow.saveArtifact(originatingJob, {
+        kind: exportCase.kind,
+        filename: exportCase.filename,
+        mimeType: exportCase.mimeType,
+        bytesBase64: exportCase.bytesBase64,
+      });
+      assert.equal(flow.getSnapshot().artifactProblem, null);
+      assert.equal(flow.getSnapshot().savingArtifact, false);
+      assert.equal(controlled.artifactSaves.length, 0);
+
+      const secondJob = job({
+        id: SECOND_JOB_ID,
+        format: "9:16",
+        channel: "youtube",
+        createdAt: "2026-12-30T01:30:00.000Z",
+        updatedAt: "2026-12-30T01:30:00.000Z",
+      });
+      controlled.jobCreates[0]?.deferred.resolve({
+        job: secondJob,
+        videoState: videoState({
+          activeJobId: SECOND_JOB_ID,
+          previewFormat: "9:16",
+          previewChannel: "youtube",
+          revision: 3,
+        }),
+      });
+      assert.equal(await creating, true);
+      for (let index = 0; index < 8; index += 1) await Promise.resolve();
+      assert.equal(controlled.artifactSaves.length, 1);
+      assert.deepEqual(controlled.artifactSaves[0]?.options, {
+        jobId: JOB_ID,
+        expectedJobRevision: 1,
+      });
+      assert.equal(controlled.artifactSaves[0]?.input.kind, exportCase.kind);
+      controlled.artifactSaves[0]?.deferred.resolve({
+        artifact: artifact({
+          jobId: JOB_ID,
+          kind: exportCase.kind,
+          mimeType: exportCase.mimeType,
+          filename: exportCase.filename,
+          byteSize: 10,
+        }),
+        job: job({ status: exportCase.status, revision: 2 }),
+      });
+      assert.equal(await saving, true);
+      const settled = flow.getSnapshot();
+      assert.equal(settled.artifactProblem, null);
+      assert.equal(settled.activeJob?.id, SECOND_JOB_ID);
+      assert.equal(settled.activeJob?.status, "ready");
+      assert.equal(settled.artifacts[0]?.jobId, JOB_ID);
+      assert.equal(settled.jobs.find((item) => item.id === JOB_ID)?.status, exportCase.status);
+    }
+  });
+
+  it("surfaces clear errors when artifact saves are declined", async () => {
+    const exportCases = [
+      {
+        kind: "video-export",
+        filename: "export-clip.webm",
+        mimeType: "video/webm",
+        bytesBase64: "GkXfo4+ChgEC",
+      },
+      {
+        kind: "fallback-image",
+        filename: "fallback-sheet.png",
+        mimeType: "image/png",
+        bytesBase64: PNG_BASE64,
+      },
+    ] as const;
+    const missingJob = job({ id: SECOND_JOB_ID });
+    for (const exportCase of exportCases) {
+      const { controlled, flow } = await loadedFlow({
+        video: videoData(
+          videoState({
+            activeJobId: JOB_ID,
+            previewFormat: "16:9",
+            previewChannel: "instagram",
+            revision: 2,
+          }),
+          [job()],
+        ),
+      });
+      assert.equal(
+        await flow.saveArtifact(missingJob, {
+          kind: exportCase.kind,
+          filename: exportCase.filename,
+          mimeType: exportCase.mimeType,
+          bytesBase64: exportCase.bytesBase64,
+        }),
+        false,
+      );
+      assert.equal(controlled.artifactSaves.length, 0);
+      const problem = flow.getSnapshot().artifactProblem;
+      assert.equal(problem?.code, "conflict");
+      assert.equal(problem?.title, "아티팩트를 저장할 수 없습니다.");
+      assert.ok(problem?.detail.includes("선택한 렌더 작업을 찾을 수 없습니다."));
+    }
+
+    const { controlled, flow } = await loadedFlow({
+      video: videoData(
+        videoState({
+          activeJobId: JOB_ID,
+          previewFormat: "16:9",
+          previewChannel: "instagram",
+          revision: 2,
+        }),
+        [job()],
+      ),
+    });
+    const originatingJob = flow.getSnapshot().activeJob;
+    assert.ok(originatingJob);
+    if (originatingJob === null) return;
+    const firstSave = flow.saveArtifact(originatingJob, {
+      kind: "video-export",
+      filename: "export-first.webm",
+      mimeType: "video/webm",
+      bytesBase64: "GkXfo4+ChgEC",
+    });
+    assert.equal(flow.getSnapshot().savingArtifact, true);
+    const secondSave = await flow.saveArtifact(originatingJob, {
+      kind: "fallback-image",
+      filename: "fallback-second.png",
+      mimeType: "image/png",
+      bytesBase64: PNG_BASE64,
+    });
+    assert.equal(secondSave, false);
+    assert.equal(controlled.artifactSaves.length, 1);
+    const busyProblem = flow.getSnapshot().artifactProblem;
+    assert.equal(busyProblem?.title, "아티팩트를 저장할 수 없습니다.");
+    assert.ok(busyProblem?.detail.includes("아티팩트 저장이 이미 진행 중입니다."));
+    controlled.artifactSaves[0]?.deferred.resolve({
+      artifact: artifact({
+        kind: "video-export",
+        filename: "export-first.webm",
+        mimeType: "video/webm",
+        byteSize: 10,
+      }),
+      job: job({ status: "exported", revision: 2 }),
+    });
+    assert.equal(await firstSave, true);
+  });
+
   it("surfaces selection, job, and artifact conflicts and recovers only through reloadAfterConflict", async () => {
     const firstJob = job();
     const { controlled, flow } = await loadedFlow({

@@ -201,6 +201,16 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(source(VIDEO), /video-job-list/);
     assert.equal(source(VIDEO).match(/const originatingJob = snapshot\.activeJob/g)?.length, 3);
     assert.equal(source(VIDEO).match(/flow\.saveArtifact\(originatingJob/g)?.length, 3);
+    assert.equal(
+      source(VIDEO).match(/const saved = await flow\.saveArtifact\(originatingJob/g)?.length,
+      3,
+    );
     assert.match(source(VIDEO), /capturingFrame/);
+    assert.match(source(VIDEO), /snapshot\.exporting/);
+    assert.equal(source(VIDEO).match(/flow\.beginExport\(\)/g)?.length, 3);
+    assert.equal(source(VIDEO).match(/flow\.endExport\(\)/g)?.length, 3);
+    assert.match(source(VIDEO), /완료된 영상을 저장하지 못했습니다/);
+    assert.match(source(VIDEO), /완료된 대체 PNG를 저장하지 못했습니다/);
+    assert.match(source(VIDEO), /완료된 프레임을 저장하지 못했습니다/);
   });
 });

@@ -64,6 +64,7 @@ export interface VideoStudioSnapshot {
   readonly loading: boolean;
   readonly loadProblem: VideoProblem | null;
   readonly pendingSelection: VideoStudioStateInput | null;
+  readonly exporting: boolean;
   readonly stateProblem: VideoProblem | null;
   readonly stateNotice: string | null;
   readonly creatingJob: boolean;
@@ -83,6 +84,8 @@ export interface VideoStudioFlow {
   dispose(): void;
   load(): Promise<boolean>;
   createJob(): Promise<boolean>;
+  beginExport(): boolean;
+  endExport(): void;
   selectDraft(draftId: string): Promise<boolean>;
   selectJob(jobId: string): Promise<boolean>;
   selectPreviewFormat(format: DeliveryFormat): Promise<boolean>;
@@ -303,6 +306,7 @@ export function createVideoStudioFlow(client: StudioClient, workspaceId: string)
     loading: true,
     loadProblem: null,
     pendingSelection: null,
+    exporting: false,
     stateProblem: null,
     stateNotice: null,
     creatingJob: false,
@@ -317,11 +321,48 @@ export function createVideoStudioFlow(client: StudioClient, workspaceId: string)
   const listeners = new Set<() => void>();
   let disposed = false;
   let requestGeneration = 0;
+  let pendingJobCreation: Promise<boolean> | null = null;
 
   function setState(next: VideoStudioSnapshot): void {
     if (disposed) return;
     state = next;
     for (const listener of listeners) listener();
+  }
+
+  function declineArtifactSave(
+    detail: string,
+    code: StudioErrorCode = "unavailable",
+  ): Promise<boolean> {
+    if (disposed) return Promise.resolve(false);
+    setState({
+      ...state,
+      artifactProblem: {
+        code,
+        title: "아티팩트를 저장할 수 없습니다.",
+        detail,
+        issues: [],
+      },
+      artifactNotice: null,
+    });
+    return Promise.resolve(false);
+  }
+
+  function beginExport(): boolean {
+    if (disposed || isVideoBusy(state) || state.exporting || state.videoState === null) {
+      return false;
+    }
+    setState({
+      ...state,
+      exporting: true,
+      artifactProblem: null,
+      artifactNotice: null,
+    });
+    return true;
+  }
+
+  function endExport(): void {
+    if (disposed || !state.exporting) return;
+    setState({ ...state, exporting: false });
   }
 
   function load(): Promise<boolean> {
@@ -448,7 +489,22 @@ export function createVideoStudioFlow(client: StudioClient, workspaceId: string)
   }
 
   function createJob(): Promise<boolean> {
-    if (disposed || isVideoBusy(state) || state.activeDraft === null || state.videoState === null) {
+    if (disposed) return Promise.resolve(false);
+    if (state.exporting || state.savingArtifact) {
+      setState({
+        ...state,
+        jobProblem: {
+          code: "unavailable",
+          title: "내보내기 또는 저장이 진행 중입니다.",
+          detail:
+            "내보내기 또는 아티팩트 저장이 끝난 뒤 다시 시도해 주세요. 완료된 내보내기는 자동으로 저장되지 않습니다.",
+          issues: [],
+        },
+        jobNotice: null,
+      });
+      return Promise.resolve(false);
+    }
+    if (isVideoBusy(state) || state.activeDraft === null || state.videoState === null) {
       return Promise.resolve(false);
     }
     const draft = state.activeDraft;
@@ -473,7 +529,7 @@ export function createVideoStudioFlow(client: StudioClient, workspaceId: string)
     };
     const pendingWait = pendingVideoWriteDrain(client, workspaceId);
     const operation = pendingWait === null ? startRequest() : pendingWait.then(startRequest);
-    return operation.then(
+    const jobOperation = operation.then(
       ({ job, videoState }: CreateVideoRenderJobResponse) => {
         if (disposed) return false;
         const jobs = sortJobs([job, ...state.jobs.filter((item) => item.id !== job.id)]);
@@ -508,6 +564,11 @@ export function createVideoStudioFlow(client: StudioClient, workspaceId: string)
         return false;
       },
     );
+    pendingJobCreation = jobOperation;
+    void jobOperation.then(() => {
+      if (pendingJobCreation === jobOperation) pendingJobCreation = null;
+    });
+    return jobOperation;
   }
 
   function selectDraft(draftId: string): Promise<boolean> {
@@ -573,17 +634,34 @@ export function createVideoStudioFlow(client: StudioClient, workspaceId: string)
   }
 
   function saveArtifact(job: VideoRenderJob, input: VideoArtifactInput): Promise<boolean> {
-    if (
-      disposed ||
-      state.loading ||
-      state.creatingJob ||
-      state.savingArtifact ||
-      state.reloading ||
-      state.loadProblem !== null ||
-      job.workspaceId !== workspaceId ||
-      !state.jobs.some((item) => item.id === job.id)
-    ) {
-      return Promise.resolve(false);
+    if (disposed) return Promise.resolve(false);
+    if (state.creatingJob) {
+      const pending = pendingJobCreation;
+      if (pending !== null) {
+        return pending.then(() => saveArtifact(job, input));
+      }
+    }
+    if (state.loading || state.creatingJob || state.reloading || state.loadProblem !== null) {
+      return declineArtifactSave(
+        "작업 생성 또는 상태 불러오기가 진행 중이라 아티팩트를 저장할 수 없습니다. 완료된 내보내기는 저장되지 않았으니 다시 내보내 주세요.",
+      );
+    }
+    if (state.savingArtifact) {
+      return declineArtifactSave(
+        "아티팩트 저장이 이미 진행 중입니다. 저장이 끝난 뒤 다시 시도해 주세요.",
+      );
+    }
+    if (job.workspaceId !== workspaceId) {
+      return declineArtifactSave(
+        "현재 워크스페이스의 렌더 작업에만 아티팩트를 저장할 수 있습니다. 작업을 다시 선택한 뒤 내보내 주세요.",
+        "invalid",
+      );
+    }
+    if (!state.jobs.some((item) => item.id === job.id)) {
+      return declineArtifactSave(
+        "선택한 렌더 작업을 찾을 수 없습니다. 최신 상태를 불러온 뒤 다시 내보내 주세요.",
+        "conflict",
+      );
     }
     setState({
       ...state,
@@ -746,6 +824,8 @@ export function createVideoStudioFlow(client: StudioClient, workspaceId: string)
     },
     load,
     createJob,
+    beginExport,
+    endExport,
     selectDraft,
     selectJob,
     selectPreviewFormat,
