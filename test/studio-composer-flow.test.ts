@@ -697,6 +697,84 @@ describe("composer flow async coordination", () => {
     );
   });
 
+  it("refreshes stale brand metadata on a dirty form after a selection 409 without advancing its base revision", async () => {
+    const original = draft({ name: "Brand Draft", revision: 1, brandSnapshotStale: false });
+    const { controlled, flow } = await loadedFlow({
+      drafts: [original],
+      state: composerState({ activeDraftId: original.id, revision: 2 }),
+    });
+    assert.equal(flow.updateDraftName("Local Brand Edit"), true);
+    assert.equal(flow.updateScene("demo", { title: "Local Demo Edit" }), true);
+
+    const selecting = flow.selectPreviewFormat("16:9");
+    controlled.stateSaves[0]?.deferred.reject(
+      new StudioClientError("conflict", "Composer state changed elsewhere"),
+    );
+    assert.equal(await selecting, false);
+    assert.equal(flow.getSnapshot().stateProblem?.code, "conflict");
+
+    const brandOnlyFresh = draft({
+      id: original.id,
+      name: original.name,
+      revision: 1,
+      brandSnapshotStale: true,
+    });
+    const reload = flow.reloadStateAfterConflict();
+    controlled.draftLists[1]?.deferred.resolve([brandOnlyFresh]);
+    controlled.stateGets[1]?.deferred.resolve(
+      composerState({
+        activeDraftId: original.id,
+        previewFormat: "4:5",
+        previewChannel: "instagram",
+        selectedSceneRole: "demo",
+        revision: 4,
+      }),
+    );
+    assert.equal(await reload, true);
+    const refreshed = flow.getSnapshot();
+    assert.equal(refreshed.stateProblem, null);
+    assert.equal(refreshed.draftProblem, null);
+    assert.equal(refreshed.activeDraft?.id, original.id);
+    assert.equal(refreshed.activeDraft?.revision, 1);
+    assert.equal(refreshed.activeDraft?.brandSnapshotStale, true);
+    assert.equal(refreshed.activeDraft?.brandSnapshot.brandRevision, 1);
+    assert.equal(refreshed.draftFormBaseRevision, 1);
+    assert.equal(refreshed.draftForm?.name, "Local Brand Edit");
+    assert.equal(
+      refreshed.draftForm?.scenes.find((scene) => scene.role === "demo")?.title,
+      "Local Demo Edit",
+    );
+    assert.equal(refreshed.drafts[0]?.brandSnapshotStale, true);
+    assert.equal(refreshed.composerState?.previewFormat, "4:5");
+    assert.equal(refreshed.composerState?.previewChannel, "instagram");
+    assert.equal(refreshed.composerState?.selectedSceneRole, "demo");
+
+    const saving = flow.saveDraft();
+    assert.equal(controlled.draftSaves[0]?.expectedRevision, 1);
+    assert.equal(controlled.draftSaves[0]?.input.name, "Local Brand Edit");
+    assert.equal(
+      controlled.draftSaves[0]?.input.scenes.find((scene) => scene.role === "demo")?.title,
+      "Local Demo Edit",
+    );
+    controlled.draftSaves[0]?.deferred.reject(
+      new StudioClientError("conflict", "Draft changed elsewhere"),
+    );
+    assert.equal(await saving, false);
+    assert.equal(flow.getSnapshot().draftProblem?.code, "conflict");
+    assert.equal(flow.getSnapshot().draftFormBaseRevision, 1);
+    assert.equal(flow.getSnapshot().draftForm?.name, "Local Brand Edit");
+
+    const reapplying = flow.reapplyBrand();
+    assert.equal(controlled.reapplies[0]?.expectedRevision, 1);
+    controlled.reapplies[0]?.deferred.reject(
+      new StudioClientError("conflict", "Draft changed elsewhere"),
+    );
+    assert.equal(await reapplying, false);
+    assert.equal(flow.getSnapshot().draftProblem?.code, "conflict");
+    assert.equal(flow.getSnapshot().draftFormBaseRevision, 1);
+    assert.equal(flow.getSnapshot().draftForm?.name, "Local Brand Edit");
+  });
+
   it("loads empty Launch state and reports create/load failures for retry", async () => {
     const controlled = createControlledClient();
     const flow = createComposerFlow(controlled.client, "launch");

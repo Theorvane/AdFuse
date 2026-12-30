@@ -955,11 +955,16 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
           });
           return true;
         }
+        // A dirty form keeps its local edits and base revision, but same-revision
+        // reads can still carry fresher read-only metadata (for example
+        // brandSnapshotStale after a brand-only kit change). Refresh that metadata
+        // without replacing local edits or advancing the conflict-protection base.
+        const activeDraft = revisionChanged ? oldActive : freshActive;
         setState({
           ...state,
           drafts: sortedDrafts,
           composerState,
-          activeDraft: oldActive,
+          activeDraft,
           draftForm: state.draftForm,
           draftFormBaseRevision: baseRevision,
           stateReloading: false,
