@@ -9,15 +9,27 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "dev": "vite --config frontend/vite.config.ts",
+    "build": "vite build --config frontend/vite.config.ts",
+    "preview": "vite preview --config frontend/vite.config.ts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p frontend/tsconfig.json",
     "lint": "biome check .",
     "test": "node --test test/*.test.ts",
     "diff-check": "node scripts/check.mjs --diff-only",
     "check": "node scripts/check.mjs"
   },
+  "dependencies": {
+    "@theorvane/design-system": "https://github.com/Theorvane/design-system/releases/download/v2.4.0/theorvane-design-system-2.4.0.tgz",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
     "@types/node": "^22.20.8",
-    "typescript": "^7.1.2"
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "typescript": "^7.1.2",
+    "vite": "8.4.6"
   }
 }
