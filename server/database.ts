@@ -6,18 +6,29 @@ import {
   type BrandKit,
   type BrandKitInput,
   type BrandPresetId,
+  type BrandSnapshot,
   brandPresetFor,
+  type ComposerState,
   type DeliveryFormat,
   isBrandPresetId,
   isBrandTone,
   isDeliveryFormat,
+  isHexColor,
   isMediaAssetKind,
+  isStoryboardSceneRole,
+  isStoryChannel,
   isWorkspaceId,
   type MediaAsset,
   type ScheduleSlotMinutes,
+  SOURCE_KINDS,
   type Source,
   type SourceKind,
   type SourceProvenance,
+  type StoryboardChannelCopies,
+  type StoryboardDraft,
+  type StoryboardScene,
+  type StoryboardValueProposition,
+  type StoryChannelCopy,
   type WorkspaceId,
   type WorkspaceSettings,
   type WorkspaceSettingsInput,
@@ -124,6 +135,27 @@ function workspaceSettingsSeedSql(): string {
     ${rows.join(",\n    ")};`;
 }
 
+function composerStateSeedSql(): string {
+  const rows = (["growth", "launch"] as const).map((workspaceId) => {
+    const values = [
+      sqlText(workspaceId),
+      "NULL",
+      "'9:16'",
+      "'youtube'",
+      "'hook'",
+      "1",
+      sqlText(SEED_TIMESTAMP),
+      sqlText(SEED_TIMESTAMP),
+    ];
+    return `(${values.join(", ")})`;
+  });
+  return `INSERT INTO composer_states (
+    workspace_id, active_draft_id, preview_format, preview_channel,
+    selected_scene_role, revision, created_at, updated_at
+  ) VALUES
+    ${rows.join(",\n    ")};`;
+}
+
 export const STUDIO_MIGRATIONS: readonly Migration[] = [
   {
     id: "001_studio_sources_schema",
@@ -225,6 +257,55 @@ Step 3: Approve the exact creative and schedule before publishing.',
       ${brandKitSeedSql()}
 
       ${workspaceSettingsSeedSql()}
+    `,
+  },
+  {
+    id: "004_storyboard_composer_schema",
+    sql: `
+      CREATE TABLE storyboard_drafts (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE RESTRICT,
+        source_kind TEXT NOT NULL CHECK (source_kind IN ('webpage', 'app', 'manual')),
+        source_title TEXT NOT NULL,
+        name TEXT NOT NULL,
+        tone TEXT NOT NULL,
+        value_propositions_json TEXT NOT NULL,
+        channel_copies_json TEXT NOT NULL,
+        captions_enabled INTEGER NOT NULL CHECK (captions_enabled IN (0, 1)),
+        brand_snapshot_json TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX storyboard_drafts_workspace_updated_idx
+        ON storyboard_drafts (workspace_id, updated_at DESC, id ASC);
+
+      CREATE TABLE storyboard_scenes (
+        draft_id TEXT NOT NULL REFERENCES storyboard_drafts(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL CHECK (position >= 0 AND position < 4),
+        role TEXT NOT NULL CHECK (role IN ('hook', 'problem', 'demo', 'cta')),
+        title TEXT NOT NULL,
+        script TEXT NOT NULL,
+        caption TEXT NOT NULL,
+        duration_seconds INTEGER NOT NULL CHECK (duration_seconds BETWEEN 1 AND 30),
+        PRIMARY KEY (draft_id, position),
+        UNIQUE (draft_id, role)
+      );
+
+      CREATE TABLE composer_states (
+        workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+        active_draft_id TEXT REFERENCES storyboard_drafts(id) ON DELETE SET NULL,
+        preview_format TEXT NOT NULL CHECK (preview_format IN ('9:16', '16:9', '1:1', '4:5')),
+        preview_channel TEXT NOT NULL CHECK (preview_channel IN ('youtube', 'instagram', 'tiktok')),
+        selected_scene_role TEXT NOT NULL CHECK (selected_scene_role IN ('hook', 'problem', 'demo', 'cta')),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      ${composerStateSeedSql()}
     `,
   },
 ];
@@ -670,4 +751,497 @@ export function resetStudioWorkspaceConfig(
     db.exec("ROLLBACK");
     throw error;
   }
+}
+
+export function getStudioSource(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  sourceId: string,
+): Source | null {
+  const row = db
+    .prepare(`SELECT ${SOURCE_COLUMNS} FROM sources WHERE id = ? AND workspace_id = ?`)
+    .get(sourceId, workspaceId) as unknown as SourceRow | undefined;
+  return row === undefined ? null : rowToSource(row);
+}
+
+interface StoryboardDraftRow {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly source_id: string;
+  readonly source_kind: string;
+  readonly source_title: string;
+  readonly name: string;
+  readonly tone: string;
+  readonly value_propositions_json: string;
+  readonly channel_copies_json: string;
+  readonly captions_enabled: number;
+  readonly brand_snapshot_json: string;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface StoryboardSceneRow {
+  readonly draft_id: string;
+  readonly position: number;
+  readonly role: string;
+  readonly title: string;
+  readonly script: string;
+  readonly caption: string;
+  readonly duration_seconds: number;
+}
+
+interface ComposerStateRow {
+  readonly workspace_id: string;
+  readonly active_draft_id: string | null;
+  readonly preview_format: string;
+  readonly preview_channel: string;
+  readonly selected_scene_role: string;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+const STORYBOARD_DRAFT_COLUMNS = `
+  id, workspace_id, source_id, source_kind, source_title, name, tone,
+  value_propositions_json, channel_copies_json, captions_enabled,
+  brand_snapshot_json, revision, created_at, updated_at
+`;
+
+const STORYBOARD_SCENE_COLUMNS = `
+  draft_id, position, role, title, script, caption, duration_seconds
+`;
+
+const COMPOSER_STATE_COLUMNS = `
+  workspace_id, active_draft_id, preview_format, preview_channel, selected_scene_role,
+  revision, created_at, updated_at
+`;
+
+function parseStoredValuePropositions(raw: string, draftId: string): StoryboardValueProposition[] {
+  const parsed = JSON.parse(raw) as unknown;
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Stored storyboard draft ${draftId} has invalid value propositions`);
+  }
+  const values: StoryboardValueProposition[] = [];
+  for (const item of parsed) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new Error(`Stored storyboard draft ${draftId} has invalid value propositions`);
+    }
+    const record = item as Record<string, unknown>;
+    if (typeof record.title !== "string" || typeof record.body !== "string") {
+      throw new Error(`Stored storyboard draft ${draftId} has invalid value propositions`);
+    }
+    values.push({ title: record.title, body: record.body });
+  }
+  return values;
+}
+
+function parseStoredChannelCopy(
+  value: unknown,
+  draftId: string,
+  channel: string,
+): StoryChannelCopy {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`Stored storyboard draft ${draftId} has invalid ${channel} copy`);
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.title !== "string" || typeof record.caption !== "string") {
+    throw new Error(`Stored storyboard draft ${draftId} has invalid ${channel} copy`);
+  }
+  return { title: record.title, caption: record.caption };
+}
+
+function parseStoredChannelCopies(raw: string, draftId: string): StoryboardChannelCopies {
+  const parsed = JSON.parse(raw) as unknown;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Stored storyboard draft ${draftId} has invalid channel copies`);
+  }
+  const record = parsed as Record<string, unknown>;
+  return {
+    youtube: parseStoredChannelCopy(record.youtube, draftId, "youtube"),
+    instagram: parseStoredChannelCopy(record.instagram, draftId, "instagram"),
+    tiktok: parseStoredChannelCopy(record.tiktok, draftId, "tiktok"),
+  };
+}
+
+function parseStoredBrandSnapshot(raw: string, draftId: string): BrandSnapshot {
+  const parsed = JSON.parse(raw) as unknown;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Stored storyboard draft ${draftId} has invalid brand snapshot`);
+  }
+  const record = parsed as Record<string, unknown>;
+  if (
+    typeof record.brandRevision !== "number" ||
+    !Number.isSafeInteger(record.brandRevision) ||
+    record.brandRevision < 1 ||
+    !isBrandPresetId(record.preset) ||
+    typeof record.name !== "string" ||
+    !isHexColor(record.accent) ||
+    !isHexColor(record.ink) ||
+    !isHexColor(record.paper) ||
+    !isBrandTone(record.tone) ||
+    !Array.isArray(record.mediaAssets)
+  ) {
+    throw new Error(`Stored storyboard draft ${draftId} has invalid brand snapshot`);
+  }
+  const mediaAssets: MediaAsset[] = [];
+  for (const item of record.mediaAssets) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new Error(`Stored storyboard draft ${draftId} has invalid brand snapshot media`);
+    }
+    const asset = item as Record<string, unknown>;
+    if (
+      !isMediaAssetKind(asset.kind) ||
+      typeof asset.label !== "string" ||
+      typeof asset.filename !== "string"
+    ) {
+      throw new Error(`Stored storyboard draft ${draftId} has invalid brand snapshot media`);
+    }
+    mediaAssets.push({ kind: asset.kind, label: asset.label, filename: asset.filename });
+  }
+  return {
+    brandRevision: record.brandRevision,
+    preset: record.preset,
+    name: record.name,
+    accent: record.accent,
+    ink: record.ink,
+    paper: record.paper,
+    tone: record.tone,
+    mediaAssets,
+  };
+}
+
+function rowToStoryboardDraft(
+  row: StoryboardDraftRow,
+  sceneRows: readonly StoryboardSceneRow[],
+  currentBrandRevision: number,
+): StoryboardDraft {
+  if (!isWorkspaceId(row.workspace_id)) {
+    throw new Error(`Stored storyboard draft ${row.id} has an unknown workspace`);
+  }
+  if (!(SOURCE_KINDS as readonly string[]).includes(row.source_kind)) {
+    throw new Error(`Stored storyboard draft ${row.id} has an unknown source kind`);
+  }
+  if (!isBrandTone(row.tone)) {
+    throw new Error(`Stored storyboard draft ${row.id} has an unknown tone`);
+  }
+  const scenes: StoryboardScene[] = sceneRows.map((scene) => {
+    if (!isStoryboardSceneRole(scene.role)) {
+      throw new Error(`Stored storyboard draft ${row.id} has an unknown scene role`);
+    }
+    return {
+      role: scene.role,
+      title: scene.title,
+      script: scene.script,
+      caption: scene.caption,
+      durationSeconds: Number(scene.duration_seconds),
+    };
+  });
+  const brandSnapshot = parseStoredBrandSnapshot(row.brand_snapshot_json, row.id);
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    sourceId: row.source_id,
+    sourceKind: row.source_kind as SourceKind,
+    sourceTitle: row.source_title,
+    name: row.name,
+    tone: row.tone,
+    valuePropositions: parseStoredValuePropositions(row.value_propositions_json, row.id),
+    scenes,
+    channelCopies: parseStoredChannelCopies(row.channel_copies_json, row.id),
+    captionsEnabled: row.captions_enabled === 1,
+    brandSnapshot,
+    brandSnapshotStale: brandSnapshot.brandRevision !== currentBrandRevision,
+    revision: Number(row.revision),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function currentBrandRevisionForWorkspace(db: DatabaseSync, workspaceId: WorkspaceId): number {
+  const row = db
+    .prepare("SELECT revision FROM brand_kits WHERE workspace_id = ?")
+    .get(workspaceId) as unknown as { readonly revision: number } | undefined;
+  if (row === undefined) throw new Error(`Brand kit for ${workspaceId} was not found`);
+  return Number(row.revision);
+}
+
+export function listStudioStoryboardDrafts(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+): StoryboardDraft[] {
+  const currentBrandRevision = currentBrandRevisionForWorkspace(db, workspaceId);
+  const rows = db
+    .prepare(
+      `SELECT ${STORYBOARD_DRAFT_COLUMNS}
+       FROM storyboard_drafts
+       WHERE workspace_id = ?
+       ORDER BY updated_at DESC, id ASC`,
+    )
+    .all(workspaceId) as unknown as StoryboardDraftRow[];
+  const sceneRows = db
+    .prepare(
+      `SELECT ${STORYBOARD_SCENE_COLUMNS}
+       FROM storyboard_scenes
+       WHERE draft_id IN (SELECT id FROM storyboard_drafts WHERE workspace_id = ?)
+       ORDER BY draft_id ASC, position ASC`,
+    )
+    .all(workspaceId) as unknown as StoryboardSceneRow[];
+  const scenesByDraft = new Map<string, StoryboardSceneRow[]>();
+  for (const sceneRow of sceneRows) {
+    const existing = scenesByDraft.get(sceneRow.draft_id);
+    if (existing === undefined) scenesByDraft.set(sceneRow.draft_id, [sceneRow]);
+    else existing.push(sceneRow);
+  }
+  return rows.map((row) =>
+    rowToStoryboardDraft(row, scenesByDraft.get(row.id) ?? [], currentBrandRevision),
+  );
+}
+
+export function getStudioStoryboardDraft(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  draftId: string,
+): StoryboardDraft | null {
+  const row = db
+    .prepare(
+      `SELECT ${STORYBOARD_DRAFT_COLUMNS}
+       FROM storyboard_drafts
+       WHERE workspace_id = ? AND id = ?`,
+    )
+    .get(workspaceId, draftId) as unknown as StoryboardDraftRow | undefined;
+  if (row === undefined) return null;
+  const sceneRows = db
+    .prepare(
+      `SELECT ${STORYBOARD_SCENE_COLUMNS}
+       FROM storyboard_scenes
+       WHERE draft_id = ?
+       ORDER BY position ASC`,
+    )
+    .all(draftId) as unknown as StoryboardSceneRow[];
+  return rowToStoryboardDraft(row, sceneRows, currentBrandRevisionForWorkspace(db, workspaceId));
+}
+
+export function getStudioComposerState(db: DatabaseSync, workspaceId: WorkspaceId): ComposerState {
+  const row = db
+    .prepare(`SELECT ${COMPOSER_STATE_COLUMNS} FROM composer_states WHERE workspace_id = ?`)
+    .get(workspaceId) as unknown as ComposerStateRow | undefined;
+  if (row === undefined) throw new Error(`Composer state for ${workspaceId} was not found`);
+  if (!isWorkspaceId(row.workspace_id)) {
+    throw new Error("Stored composer state has an unknown workspace");
+  }
+  if (!isDeliveryFormat(row.preview_format)) {
+    throw new Error(`Stored composer state for ${workspaceId} has an invalid preview format`);
+  }
+  if (!isStoryChannel(row.preview_channel)) {
+    throw new Error(`Stored composer state for ${workspaceId} has an invalid preview channel`);
+  }
+  if (!isStoryboardSceneRole(row.selected_scene_role)) {
+    throw new Error(`Stored composer state for ${workspaceId} has an invalid scene role`);
+  }
+  return {
+    workspaceId: row.workspace_id,
+    activeDraftId: row.active_draft_id,
+    previewFormat: row.preview_format,
+    previewChannel: row.preview_channel,
+    selectedSceneRole: row.selected_scene_role,
+    revision: Number(row.revision),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function insertStudioStoryboardDraft(
+  db: DatabaseSync,
+  draft: StoryboardDraft,
+): { readonly draft: StoryboardDraft; readonly composerState: ComposerState } {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `INSERT INTO storyboard_drafts (
+         id, workspace_id, source_id, source_kind, source_title, name, tone,
+         value_propositions_json, channel_copies_json, captions_enabled,
+         brand_snapshot_json, revision, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      draft.id,
+      draft.workspaceId,
+      draft.sourceId,
+      draft.sourceKind,
+      draft.sourceTitle,
+      draft.name,
+      draft.tone,
+      JSON.stringify(draft.valuePropositions),
+      JSON.stringify(draft.channelCopies),
+      draft.captionsEnabled ? 1 : 0,
+      JSON.stringify(draft.brandSnapshot),
+      draft.revision,
+      draft.createdAt,
+      draft.updatedAt,
+    );
+    const insertScene = db.prepare(
+      `INSERT INTO storyboard_scenes (
+         draft_id, position, role, title, script, caption, duration_seconds
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const [position, scene] of draft.scenes.entries()) {
+      insertScene.run(
+        draft.id,
+        position,
+        scene.role,
+        scene.title,
+        scene.script,
+        scene.caption,
+        scene.durationSeconds,
+      );
+    }
+    const stateResult = db
+      .prepare(
+        `UPDATE composer_states
+         SET active_draft_id = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ?`,
+      )
+      .run(draft.id, draft.updatedAt, draft.workspaceId);
+    if (Number(stateResult.changes) !== 1) {
+      throw new Error(`Composer state for ${draft.workspaceId} was not found`);
+    }
+    const stored = getStudioStoryboardDraft(db, draft.workspaceId, draft.id);
+    if (stored === null) throw new Error(`Inserted storyboard draft ${draft.id} was not found`);
+    const composerState = getStudioComposerState(db, draft.workspaceId);
+    db.exec("COMMIT");
+    return { draft: stored, composerState };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export interface StudioStoryboardDraftUpdate {
+  readonly workspaceId: WorkspaceId;
+  readonly draftId: string;
+  readonly expectedRevision: number;
+  readonly name: string;
+  readonly tone: BrandKitInput["tone"];
+  readonly scenes: readonly StoryboardScene[];
+  readonly channelCopies: StoryboardChannelCopies;
+  readonly captionsEnabled: boolean;
+  readonly updatedAt: string;
+}
+
+export function updateStudioStoryboardDraft(
+  db: DatabaseSync,
+  update: StudioStoryboardDraftUpdate,
+): StoryboardDraft | null {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = db
+      .prepare(
+        `UPDATE storyboard_drafts
+         SET name = ?, tone = ?, channel_copies_json = ?, captions_enabled = ?,
+             revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND revision = ?`,
+      )
+      .run(
+        update.name,
+        update.tone,
+        JSON.stringify(update.channelCopies),
+        update.captionsEnabled ? 1 : 0,
+        update.updatedAt,
+        update.workspaceId,
+        update.draftId,
+        update.expectedRevision,
+      );
+    if (Number(result.changes) !== 1) {
+      db.exec("ROLLBACK");
+      return null;
+    }
+    db.prepare("DELETE FROM storyboard_scenes WHERE draft_id = ?").run(update.draftId);
+    const insertScene = db.prepare(
+      `INSERT INTO storyboard_scenes (
+         draft_id, position, role, title, script, caption, duration_seconds
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const [position, scene] of update.scenes.entries()) {
+      insertScene.run(
+        update.draftId,
+        position,
+        scene.role,
+        scene.title,
+        scene.script,
+        scene.caption,
+        scene.durationSeconds,
+      );
+    }
+    const stored = getStudioStoryboardDraft(db, update.workspaceId, update.draftId);
+    if (stored === null)
+      throw new Error(`Updated storyboard draft ${update.draftId} was not found`);
+    db.exec("COMMIT");
+    return stored;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export interface StudioStoryboardBrandReapply {
+  readonly workspaceId: WorkspaceId;
+  readonly draftId: string;
+  readonly expectedRevision: number;
+  readonly brandSnapshot: BrandSnapshot;
+  readonly updatedAt: string;
+}
+
+export function reapplyStudioStoryboardBrand(
+  db: DatabaseSync,
+  update: StudioStoryboardBrandReapply,
+): StoryboardDraft | null {
+  const result = db
+    .prepare(
+      `UPDATE storyboard_drafts
+       SET brand_snapshot_json = ?, revision = revision + 1, updated_at = ?
+       WHERE workspace_id = ? AND id = ? AND revision = ?`,
+    )
+    .run(
+      JSON.stringify(update.brandSnapshot),
+      update.updatedAt,
+      update.workspaceId,
+      update.draftId,
+      update.expectedRevision,
+    );
+  if (Number(result.changes) !== 1) return null;
+  return getStudioStoryboardDraft(db, update.workspaceId, update.draftId);
+}
+
+export interface StudioComposerStateUpdate {
+  readonly workspaceId: WorkspaceId;
+  readonly expectedRevision: number;
+  readonly activeDraftId: string | null;
+  readonly previewFormat: DeliveryFormat;
+  readonly previewChannel: ComposerState["previewChannel"];
+  readonly selectedSceneRole: ComposerState["selectedSceneRole"];
+  readonly updatedAt: string;
+}
+
+export function updateStudioComposerState(
+  db: DatabaseSync,
+  update: StudioComposerStateUpdate,
+): ComposerState | null {
+  const result = db
+    .prepare(
+      `UPDATE composer_states
+       SET active_draft_id = ?, preview_format = ?, preview_channel = ?,
+           selected_scene_role = ?, revision = revision + 1, updated_at = ?
+       WHERE workspace_id = ? AND revision = ?`,
+    )
+    .run(
+      update.activeDraftId,
+      update.previewFormat,
+      update.previewChannel,
+      update.selectedSceneRole,
+      update.updatedAt,
+      update.workspaceId,
+      update.expectedRevision,
+    );
+  if (Number(result.changes) !== 1) return null;
+  return getStudioComposerState(db, update.workspaceId);
 }

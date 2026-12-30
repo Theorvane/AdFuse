@@ -99,6 +99,24 @@ function createControlledClient(): ControlledClient {
       resets.push({ workspaceId, options, deferred });
       return deferred.promise;
     },
+    listDrafts() {
+      throw new Error("Storyboard methods are not used in config flow tests");
+    },
+    createDraft() {
+      throw new Error("Storyboard methods are not used in config flow tests");
+    },
+    saveDraft() {
+      throw new Error("Storyboard methods are not used in config flow tests");
+    },
+    reapplyDraftBrand() {
+      throw new Error("Storyboard methods are not used in config flow tests");
+    },
+    getComposerState() {
+      throw new Error("Composer state methods are not used in config flow tests");
+    },
+    saveComposerState() {
+      throw new Error("Composer state methods are not used in config flow tests");
+    },
   };
   return { client, brandGets, settingsGets, brandSaves, settingsSaves, resets };
 }

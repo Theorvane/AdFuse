@@ -2935,3 +2935,863 @@ textarea {
     grid-template-columns: 44px minmax(0, 1fr) auto;
   }
 }
+
+/* ---------- Composer / Storyboard ---------- */
+.composer-toolbar {
+  margin-bottom: 12px;
+  padding: 16px 18px;
+}
+
+.composer-toolbar .panel-head {
+  margin-bottom: 12px;
+}
+
+.composer-create {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.composer-create .tv-field,
+.composer-meta-fields .tv-field,
+.composer-scene-fields .tv-field,
+.composer-copy-card .tv-field {
+  margin: 0;
+  min-width: 0;
+}
+
+.composer-create .tv-input,
+.composer-editor .tv-input {
+  min-width: 0;
+}
+
+.composer-editor .tv-textarea,
+.composer-copy-card .tv-textarea {
+  width: 100%;
+  min-width: 0;
+}
+
+.composer-create .tv-button {
+  white-space: nowrap;
+}
+
+.composer-draft-picker {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--tv-border);
+}
+
+.composer-draft-picker-label {
+  display: block;
+  margin-bottom: 7px;
+  color: var(--tv-fg-muted);
+  font-family: var(--tv-font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.composer-draft-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.composer-draft-list .tv-button {
+  height: auto;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 6px 9px;
+  white-space: normal;
+  text-align: left;
+}
+
+.composer-draft-list .tv-button[aria-pressed="true"] {
+  border-color: var(--tv-fg);
+  background: var(--tv-fg);
+  color: var(--tv-bg);
+}
+
+.composer-draft-option-name {
+  overflow-wrap: anywhere;
+  font-weight: 700;
+}
+
+.composer-draft-option-meta {
+  margin-left: 7px;
+  font-family: var(--tv-font-mono);
+  font-size: 9px;
+  opacity: 0.78;
+  white-space: nowrap;
+}
+
+.composer-empty-panel {
+  padding: 24px 18px;
+}
+
+.composer-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(320px, 0.82fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.composer-editor,
+.composer-preview-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.composer-preview-col {
+  position: sticky;
+  top: 84px;
+}
+
+.composer-meta-panel,
+.composer-values-panel,
+.composer-scenes-panel,
+.composer-channel-copy-panel {
+  padding: 16px 18px;
+}
+
+.composer-meta-panel .panel-head,
+.composer-values-panel .panel-head,
+.composer-scenes-panel .panel-head,
+.composer-channel-copy-panel .panel-head,
+.composer-preview-panel .panel-head {
+  margin-bottom: 12px;
+}
+
+.composer-source-snapshot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin-bottom: 12px;
+  padding: 10px 11px;
+  border: 1px solid var(--tv-border);
+  border-radius: var(--tv-radius-sm);
+  background: var(--tv-bg);
+}
+
+.composer-source-snapshot strong {
+  color: var(--tv-fg);
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.composer-source-snapshot > span:last-child {
+  color: var(--tv-fg-muted);
+  font-family: var(--tv-font-mono);
+  font-size: 9.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.composer-meta-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.composer-snapshot-row {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  gap: 9px;
+  align-items: center;
+  min-width: 0;
+  margin-bottom: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--tv-border);
+  border-radius: var(--tv-radius-sm);
+  background: var(--tv-surface-elevated);
+}
+
+.composer-snapshot-mark {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  box-sizing: border-box;
+  width: 34px;
+  height: 34px;
+  padding: 6px;
+  border: 1px solid var(--bp-ink, var(--tv-border-strong));
+  border-radius: var(--tv-radius-sm);
+  background: var(--bp-paper, var(--tv-surface));
+}
+
+.composer-snapshot-mark .csm-accent,
+.composer-snapshot-mark .csm-ink {
+  display: block;
+  border-radius: 1px;
+}
+
+.composer-snapshot-mark .csm-accent {
+  background: var(--bp-accent, var(--tv-accent));
+}
+
+.composer-snapshot-mark .csm-ink {
+  background: var(--bp-ink, var(--tv-fg));
+}
+
+.composer-snapshot-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.composer-snapshot-copy strong {
+  color: var(--tv-fg);
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.composer-snapshot-row .composer-snapshot-copy span {
+  color: var(--tv-fg-muted);
+  font-family: var(--tv-font-mono);
+  font-size: 9px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.composer-swatch-row {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+
+.composer-swatch {
+  display: block;
+  box-sizing: border-box;
+  width: 13px;
+  height: 13px;
+  border: 1px solid var(--tv-border-strong);
+  border-radius: 2px;
+}
+
+.composer-captions-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 2px;
+}
+
+.composer-captions-row .tv-label {
+  color: var(--tv-fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.composer-draft-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  align-items: center;
+  margin-top: 12px;
+}
+
+.composer-draft-actions .tv-button {
+  white-space: nowrap;
+}
+
+.composer-value-list {
+  margin: 0;
+  border-top: 1px solid var(--tv-border);
+}
+
+.composer-value-item {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr);
+  gap: 9px;
+  align-items: start;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--tv-border);
+}
+
+.composer-value-item:last-child {
+  padding-bottom: 1px;
+  border-bottom: 0;
+}
+
+.composer-value-no {
+  color: var(--tv-accent);
+  font-family: var(--tv-font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.55;
+}
+
+.composer-value-item strong {
+  display: block;
+  color: var(--tv-fg);
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.composer-value-item p {
+  margin-top: 3px;
+  color: var(--tv-fg-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.composer-scene-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.composer-scene-card {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--tv-border);
+  border-left: 3px solid var(--tv-border);
+  border-radius: var(--tv-radius-sm);
+  background: var(--tv-bg);
+}
+
+.composer-scene-card.is-selected {
+  border-color: var(--tv-fg);
+  border-left-color: var(--tv-accent);
+  background: var(--tv-surface);
+}
+
+.composer-scene-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
+.composer-scene-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.composer-scene-code {
+  color: var(--tv-accent);
+  font-family: var(--tv-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1;
+}
+
+.composer-scene-role {
+  color: var(--tv-fg);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.2;
+}
+
+.composer-scene-time {
+  color: var(--tv-fg-muted);
+  font-family: var(--tv-font-mono);
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.composer-scene-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.composer-scene-actions .tv-button {
+  min-height: 26px;
+  padding: 0 7px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.composer-scene-actions .tv-button[aria-pressed="true"] {
+  border-color: var(--tv-fg);
+  background: var(--tv-fg);
+  color: var(--tv-bg);
+}
+
+.composer-scene-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 104px;
+  gap: 8px;
+  align-items: start;
+  min-width: 0;
+}
+
+.composer-scene-fields .tv-field:nth-child(n + 3) {
+  grid-column: 1 / -1;
+}
+
+.composer-scene-fields .tv-label,
+.composer-copy-card .tv-label {
+  font-size: 11px;
+}
+
+.composer-channel-copy-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.composer-copy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 11px;
+  border: 1px solid var(--tv-border);
+  border-radius: var(--tv-radius-sm);
+  background: var(--tv-bg);
+}
+
+.composer-copy-title {
+  color: var(--tv-fg);
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+}
+
+.composer-preview-panel {
+  padding: 16px;
+}
+
+.composer-format-tabs,
+.composer-channel-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.composer-format-tabs .tv-button,
+.composer-channel-tabs .tv-button {
+  min-height: 28px;
+  padding: 0 8px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.composer-format-tabs .tv-button[aria-pressed="true"],
+.composer-channel-tabs .tv-button[aria-pressed="true"] {
+  border-color: var(--tv-fg);
+  background: var(--tv-fg);
+  color: var(--tv-bg);
+}
+
+.composer-preview-canvas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  min-height: 310px;
+  padding: 12px;
+  overflow: hidden;
+  border: 1px solid var(--tv-border);
+  border-radius: var(--tv-radius-sm);
+  background: var(--tv-surface-elevated);
+}
+
+.composer-preview-frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--bp-ink);
+  border-radius: 2px;
+  background: var(--bp-paper);
+  color: var(--bp-ink);
+}
+
+.composer-preview-frame::before {
+  content: "";
+  display: block;
+  flex: none;
+  width: 100%;
+  height: 6px;
+  background: var(--bp-accent);
+}
+
+.composer-preview-frame.f-9x16 {
+  max-width: 210px;
+  aspect-ratio: 9 / 16;
+}
+
+.composer-preview-frame.f-16x9 {
+  max-width: 520px;
+  aspect-ratio: 16 / 9;
+}
+
+.composer-preview-frame.f-1x1 {
+  max-width: 260px;
+  aspect-ratio: 1 / 1;
+}
+
+.composer-preview-frame.f-4x5 {
+  max-width: 220px;
+  aspect-ratio: 4 / 5;
+}
+
+.composer-preview-inner {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  padding: 12px 11px 10px;
+  overflow: hidden;
+}
+
+.composer-preview-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  min-width: 0;
+}
+
+.composer-preview-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--bp-ink);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+
+.composer-preview-brand svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+
+.composer-preview-brand .cp-bp-ink {
+  fill: var(--bp-ink);
+}
+
+.composer-preview-brand .cp-bp-accent {
+  fill: var(--bp-accent);
+}
+
+.composer-preview-frame .composer-preview-brand > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-preview-time {
+  flex: none;
+  color: var(--bp-ink);
+  font-family: var(--tv-font-mono);
+  font-size: 8.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.composer-preview-mid {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  margin-top: 10px;
+  overflow: hidden;
+}
+
+.composer-preview-kicker {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-bottom: 6px;
+}
+
+.composer-preview-chip {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  min-width: 22px;
+  height: 17px;
+  padding: 0 4px;
+  background: var(--bp-ink);
+  color: var(--bp-paper);
+  font-family: var(--tv-font-mono);
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  line-height: 1;
+}
+
+.composer-preview-role {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--bp-ink);
+  font-family: var(--tv-font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.composer-preview-platform {
+  flex: none;
+  margin-left: auto;
+  color: var(--bp-ink);
+  font-family: var(--tv-font-mono);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.composer-preview-headline {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--bp-ink);
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.045em;
+  line-height: 1.16;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 5;
+}
+
+.composer-preview-script {
+  display: -webkit-box;
+  overflow: hidden;
+  margin-top: 6px;
+  color: var(--bp-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.42;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+.composer-preview-bottom {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  gap: 5px;
+  min-width: 0;
+  margin-top: auto;
+  padding-top: 8px;
+}
+
+.composer-preview-caption {
+  display: -webkit-box;
+  overflow: hidden;
+  padding: 4px 6px;
+  background: var(--bp-ink);
+  color: var(--bp-paper);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.composer-preview-channel-caption {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 0;
+  color: var(--bp-ink);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1.35;
+  opacity: 0.82;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.composer-preview-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  color: var(--bp-ink);
+  font-family: var(--tv-font-mono);
+  font-size: 7.5px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.composer-preview-scene-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-preview-cc {
+  flex: none;
+  padding: 2px 4px;
+  border: 1px solid var(--bp-ink);
+  font-size: 7px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.composer-preview-cc.is-off {
+  text-decoration: line-through;
+}
+
+.composer-preview-frame.f-16x9 .composer-preview-inner {
+  padding: 7px 10px 7px;
+}
+
+.composer-preview-frame.f-16x9 .composer-preview-mid {
+  margin-top: 4px;
+}
+
+.composer-preview-frame.f-16x9 .composer-preview-kicker {
+  margin-bottom: 3px;
+}
+
+.composer-preview-frame.f-16x9 .composer-preview-headline {
+  font-size: 16px;
+  line-height: 1.14;
+  -webkit-line-clamp: 2;
+}
+
+.composer-preview-frame.f-16x9 .composer-preview-script {
+  margin-top: 3px;
+  font-size: 9.5px;
+  line-height: 1.32;
+  -webkit-line-clamp: 2;
+}
+
+.composer-preview-frame.f-16x9 .composer-preview-bottom {
+  gap: 3px;
+  padding-top: 4px;
+}
+
+.composer-preview-frame.f-16x9 .composer-preview-caption {
+  padding: 2px 4px;
+  font-size: 8.5px;
+  -webkit-line-clamp: 1;
+}
+
+.composer-preview-frame.f-16x9 .composer-preview-channel-caption {
+  font-size: 8px;
+  -webkit-line-clamp: 1;
+}
+
+.composer-preview-frame.f-1x1 .composer-preview-mid {
+  margin-top: 12px;
+}
+
+.composer-preview-frame.f-1x1 .composer-preview-headline {
+  font-size: 19px;
+  -webkit-line-clamp: 4;
+}
+
+.composer-preview-frame.f-4x5 .composer-preview-mid {
+  margin-top: 10px;
+}
+
+.composer-preview-frame.f-4x5 .composer-preview-headline {
+  font-size: 18px;
+  -webkit-line-clamp: 4;
+}
+
+@media (max-width: 1020px) {
+  .composer-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .composer-preview-col {
+    position: static;
+  }
+}
+
+@media (max-width: 900px) {
+  .composer-channel-copy-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .composer-toolbar {
+    padding: 14px;
+  }
+
+  .composer-create,
+  .composer-meta-fields,
+  .composer-channel-copy-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .composer-snapshot-row {
+    grid-template-columns: 32px minmax(0, 1fr);
+  }
+
+  .composer-swatch-row {
+    grid-column: 2;
+  }
+
+  .composer-scene-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .composer-scene-fields .tv-field:nth-child(n + 3) {
+    grid-column: auto;
+  }
+
+  .composer-meta-panel,
+  .composer-values-panel,
+  .composer-scenes-panel,
+  .composer-channel-copy-panel,
+  .composer-preview-panel {
+    padding: 14px;
+  }
+
+  .composer-preview-canvas {
+    min-height: 280px;
+    padding: 10px;
+  }
+
+  .composer-preview-frame.f-16x9 {
+    max-width: 100%;
+  }
+}
