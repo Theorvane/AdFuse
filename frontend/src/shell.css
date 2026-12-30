@@ -2519,6 +2519,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
   padding: 12px;
   border: 1px solid var(--tv-border);
   border-radius: var(--tv-radius-md);
@@ -2548,6 +2549,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
   padding: 14px;
   border: 1px solid var(--bp-ink);
   border-radius: var(--tv-radius-sm);
@@ -2559,8 +2561,15 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   font-size: 12.5px;
   font-weight: 800;
+}
+
+.brand-live .brand-live-top > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .brand-live-top svg {
@@ -2625,6 +2634,8 @@ textarea {
   grid-template-columns: 48px minmax(0, 1fr) auto;
   gap: 10px;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
   padding: 8px;
   border: 1px solid var(--tv-border);
   border-radius: var(--tv-radius-sm);
@@ -2634,18 +2645,29 @@ textarea {
 .media-tile-art {
   display: grid;
   place-items: center;
-  width: 48px;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 48px;
+  min-width: 0;
   height: 40px;
+  overflow: hidden;
   border: 1px solid var(--bp-ink);
   background: var(--bp-paper);
   color: var(--bp-ink);
 }
 
 .media-ext {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   font-family: var(--tv-font-mono);
   font-size: 9px;
   font-weight: 800;
   letter-spacing: 0.04em;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .media-tile-info {

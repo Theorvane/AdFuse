@@ -16,6 +16,14 @@ export function isSourceProvenance(value: unknown): value is SourceProvenance {
   return typeof value === "string" && (SOURCE_PROVENANCES as readonly string[]).includes(value);
 }
 
+export function isPositiveSafeRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+export function isIncrementableRevision(value: unknown): value is number {
+  return isPositiveSafeRevision(value) && value < Number.MAX_SAFE_INTEGER;
+}
+
 /** Loopback hostnames allowed for the local Studio service and its dev proxy. */
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase();

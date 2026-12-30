@@ -12,6 +12,7 @@ import {
   isBrandTone,
   isDeliveryFormat,
   isHexColor,
+  isIncrementableRevision,
   isMediaAssetKind,
   isScheduleSlotMinutes,
   isWorkspaceId,
@@ -384,12 +385,8 @@ export function createStudioService(db: DatabaseSync): StudioService {
         }
       }
       if (record.expectedRevision !== undefined) {
-        if (
-          typeof record.expectedRevision !== "number" ||
-          !Number.isInteger(record.expectedRevision) ||
-          record.expectedRevision < 1
-        ) {
-          return invalid("expectedRevision must be a positive integer.");
+        if (!isIncrementableRevision(record.expectedRevision)) {
+          return invalid("expectedRevision must be a positive safe integer.");
         }
       }
       if (record.useSample !== undefined && typeof record.useSample !== "boolean") {
@@ -458,7 +455,7 @@ export function createStudioService(db: DatabaseSync): StudioService {
           ok: false,
           code: "conflict",
           message:
-            "Source was not found in this workspace or was changed by another revision. Reload and try again.",
+            "Source was not found in the target workspace or has a stale revision. Reload and try again.",
         };
       }
       return { ok: true, source, created: false };
@@ -477,12 +474,8 @@ export function createStudioService(db: DatabaseSync): StudioService {
       const record = payload as Record<string, unknown>;
       const issues: string[] = [];
       let expectedRevision = 0;
-      if (
-        typeof record.expectedRevision !== "number" ||
-        !Number.isInteger(record.expectedRevision) ||
-        record.expectedRevision < 1
-      ) {
-        issues.push("expectedRevision must be a positive integer.");
+      if (!isIncrementableRevision(record.expectedRevision)) {
+        issues.push("expectedRevision must be a positive safe integer.");
       } else {
         expectedRevision = record.expectedRevision;
       }
@@ -499,7 +492,9 @@ export function createStudioService(db: DatabaseSync): StudioService {
           updatedAt: new Date().toISOString(),
         });
         if (updated === null) {
-          return conflict("Brand kit was changed by another revision. Reload and try again.");
+          return conflict(
+            "Brand kit revision is stale for the target workspace. Reload and try again.",
+          );
         }
         return { ok: true, brandKit: updated };
       }
@@ -519,12 +514,8 @@ export function createStudioService(db: DatabaseSync): StudioService {
       const record = payload as Record<string, unknown>;
       const issues: string[] = [];
       let expectedRevision = 0;
-      if (
-        typeof record.expectedRevision !== "number" ||
-        !Number.isInteger(record.expectedRevision) ||
-        record.expectedRevision < 1
-      ) {
-        issues.push("expectedRevision must be a positive integer.");
+      if (!isIncrementableRevision(record.expectedRevision)) {
+        issues.push("expectedRevision must be a positive safe integer.");
       } else {
         expectedRevision = record.expectedRevision;
       }
@@ -539,7 +530,9 @@ export function createStudioService(db: DatabaseSync): StudioService {
           updatedAt: new Date().toISOString(),
         });
         if (updated === null) {
-          return conflict("Settings were changed by another revision. Reload and try again.");
+          return conflict(
+            "Settings revision is stale for the target workspace. Reload and try again.",
+          );
         }
         return { ok: true, settings: updated };
       }
@@ -555,21 +548,13 @@ export function createStudioService(db: DatabaseSync): StudioService {
       const issues: string[] = [];
       let expectedBrandRevision = 0;
       let expectedSettingsRevision = 0;
-      if (
-        typeof record.expectedBrandRevision !== "number" ||
-        !Number.isInteger(record.expectedBrandRevision) ||
-        record.expectedBrandRevision < 1
-      ) {
-        issues.push("expectedBrandRevision must be a positive integer.");
+      if (!isIncrementableRevision(record.expectedBrandRevision)) {
+        issues.push("expectedBrandRevision must be a positive safe integer.");
       } else {
         expectedBrandRevision = record.expectedBrandRevision;
       }
-      if (
-        typeof record.expectedSettingsRevision !== "number" ||
-        !Number.isInteger(record.expectedSettingsRevision) ||
-        record.expectedSettingsRevision < 1
-      ) {
-        issues.push("expectedSettingsRevision must be a positive integer.");
+      if (!isIncrementableRevision(record.expectedSettingsRevision)) {
+        issues.push("expectedSettingsRevision must be a positive safe integer.");
       } else {
         expectedSettingsRevision = record.expectedSettingsRevision;
       }
@@ -583,7 +568,7 @@ export function createStudioService(db: DatabaseSync): StudioService {
       });
       if (reset === null) {
         return conflict(
-          "Brand kit or settings was changed by another revision. Reload and try again.",
+          "Brand kit or settings revision is stale for the target workspace. Reload and try again.",
         );
       }
       return { ok: true, brandKit: reset.brandKit, settings: reset.settings };

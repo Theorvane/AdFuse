@@ -8,7 +8,9 @@ import {
   isBrandTone,
   isDeliveryFormat,
   isHexColor,
+  isIncrementableRevision,
   isMediaAssetKind,
+  isPositiveSafeRevision,
   isScheduleSlotMinutes,
   isSourceProvenance,
   isWorkspaceId,
@@ -121,7 +123,7 @@ function parseSource(value: unknown): Source | null {
   if (title !== null && typeof title !== "string") return null;
   if (typeof content !== "string" || content.length === 0) return null;
   if (!isSourceProvenance(provenance)) return null;
-  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 1) return null;
+  if (!isPositiveSafeRevision(revision)) return null;
   if (typeof createdAt !== "string" || typeof updatedAt !== "string") return null;
   return {
     id,
@@ -137,11 +139,34 @@ function parseSource(value: unknown): Source | null {
   };
 }
 
+function hasControlCharacter(value: string): boolean {
+  return Array.from(value).some((character) => {
+    const code = character.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+}
+
+function isCanonicalMediaText(value: unknown, maxLength: number): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= maxLength &&
+    value.trim() === value &&
+    !hasControlCharacter(value)
+  );
+}
+
+function isSafeLocalFilename(value: string): boolean {
+  return value !== "." && value !== ".." && !value.startsWith(".") && !/[/\\:?#]/.test(value);
+}
+
 function parseMediaAsset(value: unknown): MediaAsset | null {
   if (!isRecord(value)) return null;
   if (!isMediaAssetKind(value.kind)) return null;
-  if (typeof value.label !== "string" || value.label.length === 0) return null;
-  if (typeof value.filename !== "string" || value.filename.length === 0) return null;
+  if (!isCanonicalMediaText(value.label, 60)) return null;
+  if (!isCanonicalMediaText(value.filename, 120) || !isSafeLocalFilename(value.filename)) {
+    return null;
+  }
   return {
     kind: value.kind as MediaAssetKind,
     label: value.label,
@@ -169,14 +194,18 @@ function parseBrandKit(value: unknown): BrandKit | null {
   if (typeof name !== "string" || name.length === 0) return null;
   if (!isHexColor(accent) || !isHexColor(ink) || !isHexColor(paper)) return null;
   if (!isBrandTone(tone)) return null;
-  if (!Array.isArray(mediaAssets)) return null;
+  if (!Array.isArray(mediaAssets) || mediaAssets.length > 8) return null;
   const parsedAssets: MediaAsset[] = [];
+  const seenFilenames = new Set<string>();
   for (const candidate of mediaAssets) {
     const asset = parseMediaAsset(candidate);
     if (asset === null) return null;
+    const filenameKey = asset.filename.toLowerCase();
+    if (seenFilenames.has(filenameKey)) return null;
+    seenFilenames.add(filenameKey);
     parsedAssets.push(asset);
   }
-  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 1) return null;
+  if (!isPositiveSafeRevision(revision)) return null;
   if (typeof createdAt !== "string" || typeof updatedAt !== "string") return null;
   if (preset !== brandPresetFor(accent, ink, paper, tone)) return null;
   return {
@@ -241,7 +270,7 @@ function parseWorkspaceSettings(value: unknown): WorkspaceSettings | null {
     return null;
   }
   if (externalHosting !== false) return null;
-  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 1) return null;
+  if (!isPositiveSafeRevision(revision)) return null;
   if (typeof createdAt !== "string" || typeof updatedAt !== "string") return null;
   return {
     workspaceId,
@@ -371,7 +400,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         if (
           editedSourceId === undefined ||
           expectedRevision === undefined ||
-          !Number.isInteger(expectedRevision) ||
+          !isIncrementableRevision(expectedRevision) ||
           source.id !== editedSourceId ||
           source.revision !== expectedRevision + 1
         ) {
@@ -409,7 +438,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
       if (
         brandKit === null ||
         brandKit.workspaceId !== workspaceId ||
-        !Number.isInteger(saveOptions.expectedRevision) ||
+        !isIncrementableRevision(saveOptions.expectedRevision) ||
         brandKit.revision !== saveOptions.expectedRevision + 1
       ) {
         throw unexpectedResponse();
@@ -453,7 +482,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
       if (
         settings === null ||
         settings.workspaceId !== workspaceId ||
-        !Number.isInteger(saveOptions.expectedRevision) ||
+        !isIncrementableRevision(saveOptions.expectedRevision) ||
         settings.revision !== saveOptions.expectedRevision + 1
       ) {
         throw unexpectedResponse();
@@ -480,8 +509,8 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         settings === null ||
         brandKit.workspaceId !== workspaceId ||
         settings.workspaceId !== workspaceId ||
-        !Number.isInteger(resetOptions.expectedBrandRevision) ||
-        !Number.isInteger(resetOptions.expectedSettingsRevision) ||
+        !isIncrementableRevision(resetOptions.expectedBrandRevision) ||
+        !isIncrementableRevision(resetOptions.expectedSettingsRevision) ||
         brandKit.revision !== resetOptions.expectedBrandRevision + 1 ||
         settings.revision !== resetOptions.expectedSettingsRevision + 1
       ) {

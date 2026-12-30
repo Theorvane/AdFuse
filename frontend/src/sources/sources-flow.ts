@@ -149,9 +149,9 @@ function problemFromError(error: unknown): SourceProblem {
   if (error.code === "conflict") {
     return {
       code: "conflict",
-      title: "소스가 변경되었습니다.",
+      title: "현재 워크스페이스의 소스 revision이 오래되었거나 소스가 없습니다.",
       detail:
-        "다른 세션에서 먼저 수정되었거나 현재 워크스페이스에 없는 소스입니다. 최신 목록을 불러온 뒤 다시 편집해 주세요.",
+        "현재 워크스페이스에 없는 소스이거나 revision이 오래되었습니다. 최신 목록을 불러온 뒤 다시 편집해 주세요.",
       issues: [],
     };
   }

@@ -155,7 +155,64 @@ describe("StudioClient brand and settings contract", () => {
         }),
       },
       { brandKit: brandKit({ mediaAssets: [{ kind: "logo", label: "", filename: "x.svg" }] }) },
+      { brandKit: brandKit({ mediaAssets: [{ kind: "logo", label: "x", filename: "../x" }] }) },
+      { brandKit: brandKit({ mediaAssets: [{ kind: "logo", label: "x", filename: "/abs.svg" }] }) },
+      {
+        brandKit: brandKit({
+          mediaAssets: [{ kind: "logo", label: "x", filename: "https://example.com/a.svg" }],
+        }),
+      },
+      {
+        brandKit: brandKit({ mediaAssets: [{ kind: "logo", label: "x", filename: "C:logo.svg" }] }),
+      },
+      { brandKit: brandKit({ mediaAssets: [{ kind: "logo", label: "x", filename: ".env" }] }) },
+      {
+        brandKit: brandKit({
+          mediaAssets: [{ kind: "logo", label: "x", filename: "logo?.svg" }],
+        }),
+      },
+      {
+        brandKit: brandKit({
+          mediaAssets: [{ kind: "logo", label: "x", filename: "logo\u0001.svg" }],
+        }),
+      },
+      {
+        brandKit: brandKit({
+          mediaAssets: [{ kind: "logo", label: "x".repeat(61), filename: "logo.svg" }],
+        }),
+      },
+      {
+        brandKit: brandKit({
+          mediaAssets: [{ kind: "logo", label: "Logo", filename: `${"x".repeat(120)}.svg` }],
+        }),
+      },
+      {
+        brandKit: brandKit({
+          mediaAssets: [{ kind: "logo", label: " Logo", filename: "logo.svg" }],
+        }),
+      },
+      {
+        brandKit: brandKit({
+          mediaAssets: [
+            { kind: "logo", label: "Logo", filename: "Logo.SVG" },
+            { kind: "image", label: "Logo again", filename: "logo.svg" },
+          ],
+        }),
+      },
+      {
+        brandKit: brandKit({
+          mediaAssets: Array.from({ length: 9 }, (_, index) => ({
+            kind: "image" as const,
+            label: `Image ${index}`,
+            filename: `image-${index}.png`,
+          })),
+        }),
+      },
       { brandKit: brandKit({ revision: 0 }) },
+      { brandKit: brandKit({ revision: -1 }) },
+      { brandKit: brandKit({ revision: 1.5 }) },
+      { brandKit: brandKit({ revision: 2 ** 53 }) },
+      { brandKit: brandKit({ revision: Number.MAX_VALUE }) },
       { brandKit: brandKit({ createdAt: 42 as unknown as string }) },
     ];
     for (const payload of invalidBrandPayloads) {
@@ -258,6 +315,10 @@ describe("StudioClient brand and settings contract", () => {
       { settings: settings({ monthlyBudgetKrw: 1_000_000_001 }) },
       { settings: settings({ externalHosting: true as unknown as false }) },
       { settings: settings({ revision: 0 }) },
+      { settings: settings({ revision: -1 }) },
+      { settings: settings({ revision: 1.5 }) },
+      { settings: settings({ revision: 2 ** 53 }) },
+      { settings: settings({ revision: Number.MAX_VALUE }) },
       { settings: settings({ updatedAt: null as unknown as string }) },
     ];
     for (const payload of invalidSettingsPayloads) {
@@ -325,6 +386,14 @@ describe("StudioClient brand and settings contract", () => {
       { brandKit: brandKit({ revision: 2 }), settings: resetSettings },
       { brandKit: resetBrand, settings: settings({ revision: 2 }) },
       { brandKit: brandKit({ workspaceId: "launch", revision: 3 }), settings: resetSettings },
+      {
+        brandKit: brandKit({ revision: 2 ** 53 }),
+        settings: resetSettings,
+      },
+      {
+        brandKit: resetBrand,
+        settings: settings({ revision: 2 ** 53 }),
+      },
     ];
     for (const payload of invalidResetPayloads) {
       const stub = createFetchStub([jsonResponse(200, payload)]);
@@ -345,6 +414,88 @@ describe("StudioClient brand and settings contract", () => {
         },
       );
     }
+  });
+
+  it("rejects unsafe expected and returned revisions at write boundaries", async () => {
+    const unsafeExpectedBrand = createFetchStub([
+      jsonResponse(200, { brandKit: brandKit({ revision: 2 ** 53 }) }),
+    ]);
+    const unsafeExpectedBrandClient = createStudioClient({
+      fetch: unsafeExpectedBrand.fetchFn,
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    await assert.rejects(
+      async () =>
+        await unsafeExpectedBrandClient.saveBrandKit("growth", brandInput, {
+          expectedRevision: 2 ** 53,
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof StudioClientError);
+        assert.equal(error.code, "unavailable");
+        return true;
+      },
+    );
+
+    const unchangedSettingsRevision = createFetchStub([
+      jsonResponse(200, { settings: settings({ revision: 2 ** 53 }) }),
+    ]);
+    const unchangedSettingsClient = createStudioClient({
+      fetch: unchangedSettingsRevision.fetchFn,
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    await assert.rejects(
+      async () =>
+        await unchangedSettingsClient.saveSettings("growth", settingsInput, {
+          expectedRevision: 2 ** 53,
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof StudioClientError);
+        assert.equal(error.code, "unavailable");
+        return true;
+      },
+    );
+
+    const overflowSettings = createFetchStub([
+      jsonResponse(200, { settings: settings({ revision: Number.MAX_SAFE_INTEGER }) }),
+    ]);
+    const overflowSettingsClient = createStudioClient({
+      fetch: overflowSettings.fetchFn,
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    await assert.rejects(
+      async () =>
+        await overflowSettingsClient.saveSettings("growth", settingsInput, {
+          expectedRevision: Number.MAX_SAFE_INTEGER,
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof StudioClientError);
+        assert.equal(error.code, "unavailable");
+        return true;
+      },
+    );
+
+    const overflowReset = createFetchStub([
+      jsonResponse(200, {
+        brandKit: brandKit({ revision: Number.MAX_SAFE_INTEGER }),
+        settings: settings({ revision: 3 }),
+      }),
+    ]);
+    const overflowResetClient = createStudioClient({
+      fetch: overflowReset.fetchFn,
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    await assert.rejects(
+      async () =>
+        await overflowResetClient.resetWorkspaceConfig("growth", {
+          expectedBrandRevision: Number.MAX_SAFE_INTEGER,
+          expectedSettingsRevision: 2,
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof StudioClientError);
+        assert.equal(error.code, "unavailable");
+        return true;
+      },
+    );
   });
 
   it("maps conflict errors for brand, settings, and reset endpoints", async () => {

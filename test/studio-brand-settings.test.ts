@@ -299,6 +299,13 @@ describe("brand kit and workspace settings persistence", () => {
     assert.equal(badRevision.ok, false);
     if (!badRevision.ok) assert.equal(badRevision.code, "invalid");
 
+    const unsafeRevision = service.saveBrandKit("growth", {
+      expectedRevision: 2 ** 53,
+      input: baseInput,
+    });
+    assert.equal(unsafeRevision.ok, false);
+    if (!unsafeRevision.ok) assert.equal(unsafeRevision.code, "invalid");
+
     const stored = service.getBrandKit("growth");
     assert.equal(stored.ok, true);
     if (stored.ok) {

@@ -179,8 +179,9 @@ function configProblemFromError(error: unknown): ConfigProblem {
   if (error.code === "conflict") {
     return {
       code: "conflict",
-      title: "브랜드 또는 설정이 변경되었습니다.",
-      detail: "다른 세션에서 먼저 수정되었습니다. 최신 내용을 불러온 뒤 다시 시도해 주세요.",
+      title: "현재 워크스페이스의 revision이 오래되었습니다.",
+      detail:
+        "브랜드 또는 설정이 이 워크스페이스에서 먼저 갱신되었습니다. 최신 내용을 불러온 뒤 다시 시도해 주세요.",
       issues: [],
     };
   }

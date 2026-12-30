@@ -30,6 +30,7 @@ import {
   type WorkspaceId,
 } from "../../../src/studio.ts";
 import type { StudioClient } from "../sources/client.ts";
+import { createResetFocusRestorer } from "./reset-focus.ts";
 import { createWorkspaceConfigFlow } from "./workspace-config-flow.ts";
 
 interface SettingsProps {
@@ -66,6 +67,8 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
   const [flow] = useState(() => createWorkspaceConfigFlow(client, workspaceId));
   const snapshot = useSyncExternalStore(flow.subscribe, flow.getSnapshot);
   const settingsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const resetTriggerRef = useRef<HTMLButtonElement>(null);
+  const resetFocusRef = useRef(createResetFocusRestorer());
 
   useEffect(() => {
     flow.activate();
@@ -74,6 +77,18 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
       flow.dispose();
     };
   }, [flow]);
+
+  useEffect(() => {
+    resetFocusRef.current.settleIfReady(
+      {
+        activeElement: document.activeElement,
+        body: document.body,
+        documentElement: document.documentElement,
+      },
+      resetTriggerRef.current,
+      snapshot.resetting,
+    );
+  });
 
   const busy =
     snapshot.loading ||
@@ -130,6 +145,7 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
   }
 
   async function handleConfirmReset(): Promise<void> {
+    resetFocusRef.current.request();
     await flow.resetWorkspaceConfig();
   }
 
@@ -406,8 +422,8 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                   </Button>
                 </div>
                 <p className="source-form-note">
-                  저장 시 설정 revision이 증가하며, 다른 세션에서 먼저 수정한 경우 최신 내용을
-                  불러온 뒤 다시 저장해야 합니다.
+                  저장 시 설정 revision이 증가하며, 현재 워크스페이스의 revision이 오래된 경우 최신
+                  내용을 불러온 뒤 다시 저장해야 합니다.
                 </p>
               </section>
             </div>
@@ -507,7 +523,13 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
 
                 <AlertDialog>
                   <AlertDialogTrigger asChild>
-                    <Button disabled={busy} size="sm" type="button" variant="secondary">
+                    <Button
+                      disabled={busy}
+                      ref={resetTriggerRef}
+                      size="sm"
+                      type="button"
+                      variant="secondary"
+                    >
                       {snapshot.resetting ? "초기화 중…" : "브랜드·설정 초기화"}
                     </Button>
                   </AlertDialogTrigger>

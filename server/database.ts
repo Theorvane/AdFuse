@@ -30,16 +30,7 @@ export interface Migration {
 
 const SEED_TIMESTAMP = "2026-12-30T00:00:00.000Z";
 
-interface DefaultBrandDefinition {
-  readonly name: string;
-  readonly accent: string;
-  readonly ink: string;
-  readonly paper: string;
-  readonly tone: BrandKitInput["tone"];
-  readonly mediaAssets: readonly MediaAsset[];
-}
-
-const DEFAULT_BRANDS: Record<WorkspaceId, DefaultBrandDefinition> = {
+const DEFAULT_BRANDS: Record<WorkspaceId, BrandKitInput> = {
   growth: {
     name: "Theorvane",
     accent: BRAND_PRESETS.theorvane.accent,
@@ -77,25 +68,13 @@ function sqlText(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
-function defaultBrandInput(workspaceId: WorkspaceId): BrandKitInput {
-  const definition = DEFAULT_BRANDS[workspaceId];
-  return {
-    name: definition.name,
-    accent: definition.accent,
-    ink: definition.ink,
-    paper: definition.paper,
-    tone: definition.tone,
-    mediaAssets: definition.mediaAssets,
-  };
-}
-
 function defaultBrandPreset(input: BrandKitInput): BrandPresetId {
   return brandPresetFor(input.accent, input.ink, input.paper, input.tone);
 }
 
 function brandKitSeedSql(): string {
   const rows = (["growth", "launch"] as const).map((workspaceId) => {
-    const input = defaultBrandInput(workspaceId);
+    const input = DEFAULT_BRANDS[workspaceId];
     const values = [
       sqlText(workspaceId),
       sqlText(defaultBrandPreset(input)),
@@ -634,7 +613,7 @@ export function resetStudioWorkspaceConfig(
   db: DatabaseSync,
   reset: StudioConfigReset,
 ): { readonly brandKit: BrandKit; readonly settings: WorkspaceSettings } | null {
-  const brandInput = defaultBrandInput(reset.workspaceId);
+  const brandInput = DEFAULT_BRANDS[reset.workspaceId];
   const settingsInput = DEFAULT_SETTINGS_INPUT;
   db.exec("BEGIN IMMEDIATE");
   try {
