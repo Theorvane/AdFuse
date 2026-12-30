@@ -58,6 +58,7 @@ import {
   draftFormMatchesDraft,
   focusComposerTriggerOnClose,
   restoreComposerFocusIfUnclaimed,
+  shouldConfirmDraftSwitch,
 } from "./composer-flow.ts";
 
 interface ComposerProps {
@@ -129,6 +130,10 @@ export function Composer({ client, workspaceId }: ComposerProps) {
   const previewHeadingRef = useRef<HTMLHeadingElement>(null);
   const reapplyTriggerRef = useRef<HTMLButtonElement>(null);
   const reapplyFocusPendingRef = useRef(false);
+  const [pendingDraftId, setPendingDraftId] = useState<string | null>(null);
+  const draftRadioRefs = useRef(new Map<string, HTMLButtonElement>());
+  const draftSwitchTargetRef = useRef<string | null>(null);
+  const activeDraftId = snapshot.activeDraft?.id ?? null;
 
   useEffect(() => {
     flow.activate();
@@ -149,6 +154,14 @@ export function Composer({ client, workspaceId }: ComposerProps) {
     );
   });
 
+  useEffect(() => {
+    const target = draftSwitchTargetRef.current;
+    if (target === null || activeDraftId !== target) return;
+    draftSwitchTargetRef.current = null;
+    const item = draftRadioRefs.current.get(target);
+    if (item !== undefined && !item.disabled) item.focus({ preventScroll: true });
+  }, [activeDraftId]);
+
   const busy =
     snapshot.loading ||
     snapshot.creating ||
@@ -158,9 +171,42 @@ export function Composer({ client, workspaceId }: ComposerProps) {
     snapshot.draftReloading ||
     snapshot.stateReloading ||
     snapshot.loadProblem !== null;
+  const selectionBusy =
+    snapshot.loading ||
+    snapshot.creating ||
+    snapshot.savingDraft ||
+    snapshot.reapplyingBrand ||
+    snapshot.draftReloading ||
+    snapshot.stateReloading ||
+    snapshot.loadProblem !== null;
   const selectedSourceId = snapshot.sources.some((source) => source.id === sourceId)
     ? sourceId
     : (snapshot.sources[0]?.id ?? "");
+
+  function focusDraftRadio(draftId: string | null): void {
+    if (draftId === null) return;
+    const item = draftRadioRefs.current.get(draftId);
+    if (item !== undefined && !item.disabled) item.focus({ preventScroll: true });
+  }
+
+  function commitDraftSwitch(draftId: string): void {
+    draftSwitchTargetRef.current = draftId;
+    void flow.selectDraft(draftId).then((succeeded) => {
+      if (succeeded || draftSwitchTargetRef.current !== draftId) return;
+      draftSwitchTargetRef.current = null;
+      focusDraftRadio(snapshot.activeDraft?.id ?? null);
+    });
+  }
+
+  function requestDraftSelection(draftId: string): void {
+    if (draftId === activeDraftId) return;
+    if (!snapshot.drafts.some((draft) => draft.id === draftId)) return;
+    if (shouldConfirmDraftSwitch(snapshot.activeDraft, snapshot.draftForm, draftId)) {
+      setPendingDraftId(draftId);
+      return;
+    }
+    commitDraftSwitch(draftId);
+  }
 
   async function handleCreate(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -513,8 +559,9 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                       <div className="scene-actions">
                         <span className="scene-radio-choice">
                           <RadioGroupItem
+                            aria-label={`${roleLabel} 장면 미리보기`}
                             className="scene-radio"
-                            disabled={busy}
+                            disabled={selectionBusy}
                             id={`scene-preview-${scene.role}`}
                             value={scene.role}
                           />
@@ -717,7 +764,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                   >
                     <RadioGroupItem
                       className="choice-radio"
-                      disabled={busy}
+                      disabled={selectionBusy}
                       id={`composer-format-${format.replace(":", "-")}`}
                       value={format}
                     />
@@ -749,7 +796,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                   >
                     <RadioGroupItem
                       className="choice-radio"
-                      disabled={busy}
+                      disabled={selectionBusy}
                       id={`composer-channel-${channel}`}
                       value={channel}
                     />
@@ -1018,21 +1065,21 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                 <RadioGroup
                   aria-labelledby="composer-draft-picker-label"
                   className="draft-list"
-                  onValueChange={(value) => {
-                    if (snapshot.drafts.some((draft) => draft.id === value)) {
-                      void flow.selectDraft(value);
-                    }
-                  }}
-                  value={snapshot.activeDraft?.id ?? ""}
+                  onValueChange={requestDraftSelection}
+                  value={activeDraftId ?? ""}
                 >
                   {snapshot.drafts.map((draft) => {
-                    const active = snapshot.activeDraft?.id === draft.id;
+                    const active = activeDraftId === draft.id;
                     return (
                       <div className={`draft-option${active ? " is-selected" : ""}`} key={draft.id}>
                         <RadioGroupItem
                           className="choice-radio"
-                          disabled={busy}
+                          disabled={selectionBusy}
                           id={`composer-draft-${draft.id}`}
+                          ref={(node) => {
+                            if (node !== null) draftRadioRefs.current.set(draft.id, node);
+                            else draftRadioRefs.current.delete(draft.id);
+                          }}
                           value={draft.id}
                         />
                         <Label
@@ -1050,6 +1097,43 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                 </RadioGroup>
               </div>
             ) : null}
+            <AlertDialog
+              onOpenChange={(open) => {
+                if (!open) setPendingDraftId(null);
+              }}
+              open={pendingDraftId !== null}
+            >
+              <AlertDialogContent
+                className="dialog-panel"
+                onCloseAutoFocus={(event) => {
+                  event.preventDefault();
+                  if (draftSwitchTargetRef.current !== null) return;
+                  focusDraftRadio(activeDraftId);
+                }}
+              >
+                <AlertDialogTitle>저장되지 않은 변경이 있습니다.</AlertDialogTitle>
+                <AlertDialogDescription>
+                  다른 초안으로 전환하면 현재 편집 중인 캠페인 이름·장면·카피 변경이 사라집니다.
+                  전환할까요?
+                </AlertDialogDescription>
+                <div className="dialog-actions">
+                  <AlertDialogCancel className="ctl" type="button">
+                    취소
+                  </AlertDialogCancel>
+                  <AlertDialogAction
+                    className="ctl"
+                    onClick={() => {
+                      const target = pendingDraftId;
+                      setPendingDraftId(null);
+                      if (target !== null) commitDraftSwitch(target);
+                    }}
+                    type="button"
+                  >
+                    변경 버리고 전환
+                  </AlertDialogAction>
+                </div>
+              </AlertDialogContent>
+            </AlertDialog>
           </section>
 
           <Separator className="section-sep" />

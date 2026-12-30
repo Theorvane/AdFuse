@@ -289,6 +289,15 @@ export function draftFormMatchesDraft(draft: StoryboardDraft, form: StoryboardDr
   return JSON.stringify(normalized) === JSON.stringify(saved);
 }
 
+export function shouldConfirmDraftSwitch(
+  draft: StoryboardDraft | null,
+  form: StoryboardDraftInput | null,
+  targetDraftId: string,
+): boolean {
+  if (draft === null || form === null || draft.id === targetDraftId) return false;
+  return !draftFormMatchesDraft(draft, form);
+}
+
 function draftConflictProblem(): ComposerProblem {
   return {
     code: "conflict",

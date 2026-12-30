@@ -174,4 +174,16 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.equal(settings.includes("setting-rows"), false);
     assert.equal(settings.includes("panel-kicker"), false);
   });
+
+  it("keeps ledger event time tracks content-sized and scene radio names distinct", () => {
+    const css = source(SHELL_CSS);
+    assert.match(css, /\.event-item \{[^}]*grid-template-columns: max-content minmax\(0, 1fr\)/);
+    assert.equal(/\.event-item \{[^}]*78px/.test(css), false);
+
+    const composer = source(COMPOSER);
+    assert.match(composer, /aria-label=\{`\$\{roleLabel\} 장면 미리보기`\}/);
+    assert.match(composer, /disabled=\{selectionBusy\}/);
+    assert.match(composer, /shouldConfirmDraftSwitch/);
+    assert.match(composer, /변경 버리고 전환/);
+  });
 });

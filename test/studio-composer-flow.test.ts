@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createComposerFlow } from "../frontend/src/composer/composer-flow.ts";
+import {
+  createComposerFlow,
+  draftFormMatchesDraft,
+  shouldConfirmDraftSwitch,
+} from "../frontend/src/composer/composer-flow.ts";
 import { type StudioClient, StudioClientError } from "../frontend/src/sources/client.ts";
 import {
   BRAND_PRESETS,
@@ -971,5 +975,26 @@ describe("composer flow async coordination", () => {
     assert.equal(await channelSelection, true);
     assert.equal(returning.getSnapshot().composerState?.previewChannel, "instagram");
     assert.equal(controlled.stateSaves.length, 3);
+  });
+
+  it("confirms dirty draft switches while allowing clean switches", () => {
+    const saved = draft({ id: "drf_one", name: "Saved One" });
+    const cleanForm: StoryboardDraftInput = {
+      name: saved.name,
+      tone: saved.tone,
+      scenes: saved.scenes,
+      channelCopies: saved.channelCopies,
+      captionsEnabled: saved.captionsEnabled,
+    };
+    const dirtyForm: StoryboardDraftInput = { ...cleanForm, name: "Unsaved Edit" };
+
+    assert.equal(draftFormMatchesDraft(saved, cleanForm), true);
+    assert.equal(draftFormMatchesDraft(saved, dirtyForm), false);
+    assert.equal(shouldConfirmDraftSwitch(saved, cleanForm, "drf_two"), false);
+    assert.equal(shouldConfirmDraftSwitch(saved, cleanForm, saved.id), false);
+    assert.equal(shouldConfirmDraftSwitch(saved, dirtyForm, saved.id), false);
+    assert.equal(shouldConfirmDraftSwitch(saved, dirtyForm, "drf_two"), true);
+    assert.equal(shouldConfirmDraftSwitch(null, dirtyForm, "drf_two"), false);
+    assert.equal(shouldConfirmDraftSwitch(saved, null, "drf_two"), false);
   });
 });
