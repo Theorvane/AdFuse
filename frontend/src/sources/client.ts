@@ -8,6 +8,8 @@ import {
   type ComposerStateInput,
   type CreateStoryboardDraftRequest,
   type CreateStoryboardDraftResponse,
+  type CreateVideoRenderJobRequest,
+  type CreateVideoRenderJobResponse,
   type DeliveryFormat,
   isBrandPresetId,
   isBrandTone,
@@ -20,7 +22,13 @@ import {
   isSourceProvenance,
   isStoryboardSceneRole,
   isStoryChannel,
+  isVideoArtifactId,
+  isVideoArtifactKind,
+  isVideoArtifactMimeType,
+  isVideoJobId,
+  isVideoJobStatus,
   isWorkspaceId,
+  MAX_VIDEO_ARTIFACT_BYTES,
   type MediaAsset,
   type MediaAssetKind,
   type ReapplyBrandSnapshotRequest,
@@ -30,6 +38,9 @@ import {
   type SaveSourceOptions,
   type SaveSourceRequest,
   type SaveStoryboardDraftRequest,
+  type SaveVideoArtifactRequest,
+  type SaveVideoArtifactResponse,
+  type SaveVideoStudioStateRequest,
   type SaveWorkspaceSettingsRequest,
   SOURCE_KINDS,
   type Source,
@@ -46,6 +57,17 @@ import {
   type StoryChannelCopy,
   type StudioApiError,
   type StudioErrorCode,
+  type VideoArtifact,
+  type VideoArtifactInput,
+  type VideoArtifactKind,
+  type VideoArtifactMimeType,
+  type VideoJobSnapshot,
+  type VideoRenderJob,
+  type VideoStudioData,
+  type VideoStudioResponse,
+  type VideoStudioState,
+  type VideoStudioStateInput,
+  type VideoStudioStateResponse,
   type WorkspaceSettings,
   type WorkspaceSettingsInput,
 } from "../../../src/studio.ts";
@@ -101,6 +123,26 @@ export interface StudioClient {
     input: ComposerStateInput,
     options: { readonly expectedRevision: number },
   ): Promise<ComposerState>;
+  getVideoStudio(workspaceId: string): Promise<VideoStudioData>;
+  saveVideoStudioState(
+    workspaceId: string,
+    input: VideoStudioStateInput,
+    options: { readonly expectedRevision: number },
+  ): Promise<VideoStudioState>;
+  createVideoJob(
+    workspaceId: string,
+    input: CreateVideoRenderJobRequest,
+  ): Promise<CreateVideoRenderJobResponse>;
+  saveVideoArtifact(
+    workspaceId: string,
+    input: VideoArtifactInput,
+    options: { readonly jobId: string; readonly expectedJobRevision: number },
+  ): Promise<SaveVideoArtifactResponse>;
+  getVideoArtifactContent(
+    workspaceId: string,
+    artifactId: string,
+    expected?: { readonly byteSize: number; readonly sha256: string },
+  ): Promise<Uint8Array>;
 }
 
 export interface StudioClientOptions {
@@ -513,6 +555,186 @@ function parseComposerState(value: unknown): ComposerState | null {
   };
 }
 
+function parseVideoStudioState(value: unknown): VideoStudioState | null {
+  if (!isRecord(value)) return null;
+  const {
+    workspaceId,
+    activeDraftId,
+    activeJobId,
+    previewFormat,
+    previewChannel,
+    selectedSceneRole,
+    revision,
+    createdAt,
+    updatedAt,
+  } = value;
+  if (!isWorkspaceId(workspaceId)) return null;
+  if (activeDraftId !== null && !isResourceId(activeDraftId)) return null;
+  if (activeJobId !== null && !isVideoJobId(activeJobId)) return null;
+  if (!isDeliveryFormat(previewFormat)) return null;
+  if (!isStoryChannel(previewChannel) || !isStoryboardSceneRole(selectedSceneRole)) return null;
+  if (!isPositiveSafeRevision(revision)) return null;
+  if (typeof createdAt !== "string" || typeof updatedAt !== "string") return null;
+  return {
+    workspaceId,
+    activeDraftId,
+    activeJobId,
+    previewFormat,
+    previewChannel,
+    selectedSceneRole,
+    revision,
+    createdAt,
+    updatedAt,
+  };
+}
+
+function parseVideoJobSnapshot(value: unknown): VideoJobSnapshot | null {
+  if (!isRecord(value)) return null;
+  if (!isCanonicalText(value.name, 60) || !isCanonicalText(value.sourceTitle, 200)) return null;
+  if (!isBrandTone(value.tone)) return null;
+  if (!Array.isArray(value.scenes) || value.scenes.length !== STORYBOARD_SCENE_ROLES.length) {
+    return null;
+  }
+  const scenes: StoryboardScene[] = [];
+  const seenRoles = new Set<string>();
+  for (const candidate of value.scenes) {
+    const scene = parseStoryboardScene(candidate);
+    if (scene === null || seenRoles.has(scene.role)) return null;
+    seenRoles.add(scene.role);
+    scenes.push(scene);
+  }
+  if (seenRoles.size !== STORYBOARD_SCENE_ROLES.length) return null;
+  const channelCopies = parseStoryboardChannelCopies(value.channelCopies);
+  if (channelCopies === null || typeof value.captionsEnabled !== "boolean") return null;
+  const brandSnapshot = parseBrandSnapshot(value.brandSnapshot);
+  if (brandSnapshot === null) return null;
+  return {
+    name: value.name,
+    sourceTitle: value.sourceTitle,
+    tone: value.tone,
+    scenes,
+    channelCopies,
+    captionsEnabled: value.captionsEnabled,
+    brandSnapshot,
+  };
+}
+
+function parseVideoRenderJob(value: unknown): VideoRenderJob | null {
+  if (!isRecord(value)) return null;
+  const {
+    id,
+    workspaceId,
+    draftId,
+    draftRevision,
+    brandRevision,
+    format,
+    channel,
+    status,
+    snapshot,
+    brandSnapshotStale,
+    revision,
+    createdAt,
+    updatedAt,
+  } = value;
+  if (!isVideoJobId(id) || !isWorkspaceId(workspaceId) || !isResourceId(draftId)) return null;
+  if (!isPositiveSafeRevision(draftRevision) || !isPositiveSafeRevision(brandRevision)) {
+    return null;
+  }
+  if (!isDeliveryFormat(format) || !isStoryChannel(channel) || !isVideoJobStatus(status)) {
+    return null;
+  }
+  const parsedSnapshot = parseVideoJobSnapshot(snapshot);
+  if (parsedSnapshot === null) return null;
+  if (parsedSnapshot.brandSnapshot.brandRevision !== brandRevision) return null;
+  if (typeof brandSnapshotStale !== "boolean" || !isPositiveSafeRevision(revision)) return null;
+  if (typeof createdAt !== "string" || typeof updatedAt !== "string") return null;
+  return {
+    id,
+    workspaceId,
+    draftId,
+    draftRevision,
+    brandRevision,
+    format,
+    channel,
+    status,
+    snapshot: parsedSnapshot,
+    brandSnapshotStale,
+    revision,
+    createdAt,
+    updatedAt,
+  };
+}
+
+function isVideoArtifactFilename(
+  filename: string,
+  kind: VideoArtifactKind,
+  mimeType: VideoArtifactMimeType,
+): boolean {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(filename)) return false;
+  const lower = filename.toLowerCase();
+  if (kind === "preview-frame" || kind === "fallback-image") {
+    return mimeType === "image/png" && lower.endsWith(".png");
+  }
+  return (
+    (mimeType === "video/webm" && lower.endsWith(".webm")) ||
+    (mimeType === "video/mp4" && lower.endsWith(".mp4"))
+  );
+}
+
+function parseVideoArtifact(value: unknown): VideoArtifact | null {
+  if (!isRecord(value)) return null;
+  const {
+    id,
+    workspaceId,
+    jobId,
+    draftId,
+    draftRevision,
+    brandRevision,
+    brandSnapshot,
+    kind,
+    mimeType,
+    filename,
+    byteSize,
+    sha256,
+    createdAt,
+  } = value;
+  if (!isVideoArtifactId(id) || !isWorkspaceId(workspaceId) || !isVideoJobId(jobId)) return null;
+  if (!isResourceId(draftId)) return null;
+  if (!isPositiveSafeRevision(draftRevision) || !isPositiveSafeRevision(brandRevision)) {
+    return null;
+  }
+  if (!isVideoArtifactKind(kind) || !isVideoArtifactMimeType(mimeType)) return null;
+  if (typeof filename !== "string" || !isVideoArtifactFilename(filename, kind, mimeType))
+    return null;
+  if (
+    typeof byteSize !== "number" ||
+    !Number.isSafeInteger(byteSize) ||
+    byteSize < 1 ||
+    byteSize > MAX_VIDEO_ARTIFACT_BYTES
+  ) {
+    return null;
+  }
+  if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) return null;
+  if (typeof createdAt !== "string") return null;
+  const parsedSnapshot = parseBrandSnapshot(brandSnapshot);
+  if (parsedSnapshot === null || parsedSnapshot.brandRevision !== brandRevision) return null;
+  return {
+    id,
+    workspaceId,
+    jobId,
+    draftId,
+    draftRevision,
+    brandRevision,
+    brandSnapshot: parsedSnapshot,
+    kind,
+    mimeType,
+    filename,
+    byteSize,
+    sha256,
+    createdAt,
+  };
+}
+
 function parseApiError(value: unknown): StudioApiError | null {
   if (!isRecord(value) || !isRecord(value.error)) return null;
   const { code, message, issues } = value.error;
@@ -573,7 +795,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
 
   function workspaceResourceUrl(
     workspaceId: string,
-    resource: "sources" | "brand" | "settings" | "reset" | "drafts" | "composer",
+    resource: "sources" | "brand" | "settings" | "reset" | "drafts" | "composer" | "video",
   ): URL {
     return new URL(`workspaces/${encodeURIComponent(workspaceId)}/${resource}`, baseUrl);
   }
@@ -908,6 +1130,259 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         throw unexpectedResponse();
       }
       return composerState;
+    },
+
+    async getVideoStudio(workspaceId) {
+      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "video"), {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+      });
+      if (!isRecord(payload) || !Array.isArray(payload.jobs) || !Array.isArray(payload.artifacts)) {
+        throw unexpectedResponse();
+      }
+      const videoState = parseVideoStudioState(payload.videoState);
+      if (videoState === null || videoState.workspaceId !== workspaceId) {
+        throw unexpectedResponse();
+      }
+      const jobs: VideoRenderJob[] = [];
+      const jobById = new Map<string, VideoRenderJob>();
+      for (const candidate of payload.jobs) {
+        const job = parseVideoRenderJob(candidate);
+        if (job === null || job.workspaceId !== workspaceId || jobById.has(job.id)) {
+          throw unexpectedResponse();
+        }
+        jobs.push(job);
+        jobById.set(job.id, job);
+      }
+      const artifacts: VideoArtifact[] = [];
+      const seenArtifacts = new Set<string>();
+      for (const candidate of payload.artifacts) {
+        const artifact = parseVideoArtifact(candidate);
+        if (
+          artifact === null ||
+          artifact.workspaceId !== workspaceId ||
+          seenArtifacts.has(artifact.id)
+        ) {
+          throw unexpectedResponse();
+        }
+        const job = jobById.get(artifact.jobId);
+        if (
+          job === undefined ||
+          artifact.draftId !== job.draftId ||
+          artifact.draftRevision !== job.draftRevision ||
+          artifact.brandRevision !== job.brandRevision
+        ) {
+          throw unexpectedResponse();
+        }
+        seenArtifacts.add(artifact.id);
+        artifacts.push(artifact);
+      }
+      if (videoState.activeJobId !== null) {
+        const activeJob = jobById.get(videoState.activeJobId);
+        if (
+          activeJob === undefined ||
+          videoState.activeDraftId === null ||
+          activeJob.draftId !== videoState.activeDraftId
+        ) {
+          throw unexpectedResponse();
+        }
+      }
+      const response: VideoStudioResponse = { videoState, jobs, artifacts };
+      return response;
+    },
+
+    async saveVideoStudioState(workspaceId, input, saveOptions) {
+      const request: SaveVideoStudioStateRequest = {
+        expectedRevision: saveOptions.expectedRevision,
+        input,
+      };
+      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "video"), {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(request),
+      });
+      if (!isRecord(payload)) throw unexpectedResponse();
+      const videoState = parseVideoStudioState(payload.videoState);
+      if (
+        videoState === null ||
+        videoState.workspaceId !== workspaceId ||
+        !isIncrementableRevision(saveOptions.expectedRevision) ||
+        videoState.revision !== saveOptions.expectedRevision + 1 ||
+        videoState.activeDraftId !== input.activeDraftId ||
+        videoState.activeJobId !== input.activeJobId ||
+        videoState.previewFormat !== input.previewFormat ||
+        videoState.previewChannel !== input.previewChannel ||
+        videoState.selectedSceneRole !== input.selectedSceneRole
+      ) {
+        throw unexpectedResponse();
+      }
+      const response: VideoStudioStateResponse = { videoState };
+      return response.videoState;
+    },
+
+    async createVideoJob(workspaceId, input) {
+      const request: CreateVideoRenderJobRequest = {
+        draftId: input.draftId,
+        expectedDraftRevision: input.expectedDraftRevision,
+        expectedBrandRevision: input.expectedBrandRevision,
+        format: input.format,
+        channel: input.channel,
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/video/jobs`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      if (!isRecord(payload)) throw unexpectedResponse();
+      const job = parseVideoRenderJob(payload.job);
+      const videoState = parseVideoStudioState(payload.videoState);
+      if (
+        job === null ||
+        videoState === null ||
+        job.workspaceId !== workspaceId ||
+        job.draftId !== input.draftId ||
+        job.draftRevision !== input.expectedDraftRevision ||
+        job.brandRevision !== input.expectedBrandRevision ||
+        job.format !== input.format ||
+        job.channel !== input.channel ||
+        job.status !== "ready" ||
+        job.revision !== 1 ||
+        videoState.workspaceId !== workspaceId ||
+        videoState.activeDraftId !== job.draftId ||
+        videoState.activeJobId !== job.id ||
+        videoState.previewFormat !== job.format ||
+        videoState.previewChannel !== job.channel
+      ) {
+        throw unexpectedResponse();
+      }
+      const response: CreateVideoRenderJobResponse = { job, videoState };
+      return response;
+    },
+
+    async saveVideoArtifact(workspaceId, input, saveOptions) {
+      const request: SaveVideoArtifactRequest = {
+        jobId: saveOptions.jobId,
+        expectedJobRevision: saveOptions.expectedJobRevision,
+        kind: input.kind,
+        filename: input.filename,
+        mimeType: input.mimeType,
+        bytesBase64: input.bytesBase64,
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/video/artifacts`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      if (!isRecord(payload)) throw unexpectedResponse();
+      const artifact = parseVideoArtifact(payload.artifact);
+      const job = parseVideoRenderJob(payload.job);
+      if (
+        artifact === null ||
+        job === null ||
+        artifact.workspaceId !== workspaceId ||
+        job.workspaceId !== workspaceId ||
+        job.id !== saveOptions.jobId ||
+        !isIncrementableRevision(saveOptions.expectedJobRevision) ||
+        job.revision !== saveOptions.expectedJobRevision + 1 ||
+        artifact.jobId !== job.id ||
+        artifact.draftId !== job.draftId ||
+        artifact.draftRevision !== job.draftRevision ||
+        artifact.brandRevision !== job.brandRevision ||
+        artifact.kind !== input.kind ||
+        artifact.filename !== input.filename ||
+        artifact.mimeType !== input.mimeType ||
+        job.status !==
+          (input.kind === "preview-frame"
+            ? "preview"
+            : input.kind === "video-export"
+              ? "exported"
+              : "fallback")
+      ) {
+        throw unexpectedResponse();
+      }
+      const response: SaveVideoArtifactResponse = { artifact, job };
+      return response;
+    },
+
+    async getVideoArtifactContent(workspaceId, artifactId, expected) {
+      const url = new URL(
+        `workspaces/${encodeURIComponent(workspaceId)}/video/artifacts/${encodeURIComponent(artifactId)}/content`,
+        baseUrl,
+      );
+      let response: Response;
+      try {
+        response = await options.fetch(url.toString(), {
+          method: "GET",
+          headers: { Accept: "*/*" },
+          credentials: "same-origin",
+        });
+      } catch {
+        throw new StudioClientError("unavailable", "Unable to reach the local Studio service.");
+      }
+      if (!response.ok) {
+        let payload: unknown;
+        let parsed = false;
+        try {
+          const text = await response.text();
+          if (text.length > 0) {
+            payload = JSON.parse(text) as unknown;
+            parsed = true;
+          }
+        } catch {
+          parsed = false;
+        }
+        const apiError = parsed ? parseApiError(payload) : null;
+        if (apiError !== null) {
+          throw new StudioClientError(apiError.code, apiError.message, apiError.issues);
+        }
+        if (response.status === 409) {
+          throw new StudioClientError("conflict", "Revision conflict.");
+        }
+        if (response.status >= 400 && response.status < 500) {
+          throw new StudioClientError("invalid", "Local Studio service rejected the request.");
+        }
+        throw new StudioClientError("unavailable", "Local Studio service request failed.");
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await response.arrayBuffer());
+      } catch {
+        throw unexpectedResponse();
+      }
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_VIDEO_ARTIFACT_BYTES) {
+        throw unexpectedResponse();
+      }
+      if (expected !== undefined) {
+        if (bytes.byteLength !== expected.byteSize) throw unexpectedResponse();
+        const subtle = (
+          globalThis as {
+            readonly crypto?: {
+              readonly subtle?: {
+                digest(algorithm: string, data: Uint8Array): Promise<ArrayBuffer>;
+              };
+            };
+          }
+        ).crypto?.subtle;
+        if (subtle === undefined) throw unexpectedResponse();
+        const digest = await subtle.digest("SHA-256", bytes);
+        const hex = Array.from(new Uint8Array(digest))
+          .map((byte) => byte.toString(16).padStart(2, "0"))
+          .join("");
+        if (hex !== expected.sha256) throw unexpectedResponse();
+      }
+      return bytes;
     },
   };
 }

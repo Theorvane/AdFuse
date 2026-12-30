@@ -48,7 +48,9 @@ describe("Phase 4 storyboard drafts and composer state", () => {
     const dir = createTempDir(t);
     const dbPath = join(dir, "upgrade.sqlite");
     const priorMigrations = STUDIO_MIGRATIONS.filter(
-      (migration) => migration.id !== "004_storyboard_composer_schema",
+      (migration) =>
+        migration.id !== "004_storyboard_composer_schema" &&
+        migration.id !== "005_local_video_studio_schema",
     );
     const legacyDb = new DatabaseSync(dbPath);
     applyMigrations(legacyDb, priorMigrations);

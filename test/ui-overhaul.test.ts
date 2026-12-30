@@ -12,8 +12,9 @@ const SOURCES = "frontend/src/sources/Sources.tsx";
 const BRAND = "frontend/src/settings/BrandKit.tsx";
 const SETTINGS = "frontend/src/settings/Settings.tsx";
 const COMPOSER = "frontend/src/composer/Composer.tsx";
+const VIDEO = "frontend/src/video/VideoStudio.tsx";
 const SHELL_CSS = "frontend/src/shell.css";
-const ALL_VIEWS = [APP, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER];
+const ALL_VIEWS = [APP, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER, VIDEO];
 
 describe("UI overhaul: DS cascade and calm shell geometry", () => {
   it("loads design-system styles before shell.css and never selects DS classes in shell.css", () => {
@@ -115,6 +116,12 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(source(COMPOSER), /<IconButton/);
     assert.match(source(COMPOSER), /<Tooltip/);
     assert.match(source(SETTINGS), /<AlertDialog/);
+    assert.match(source(VIDEO), /<Slider/);
+    assert.match(source(VIDEO), /<RadioGroup/);
+    assert.match(source(VIDEO), /<AlertDialog/);
+    assert.match(source(VIDEO), /<Separator/);
+    assert.match(source(VIDEO), /<Tooltip/);
+    assert.match(source(VIDEO), /<IconButton/);
   });
 
   it("moves channel filters to Calendar and keeps cross-route filter state in App", () => {
@@ -185,5 +192,12 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.equal(composer.match(/disabled=\{selectionDisabled\(/g)?.length, 4);
     assert.match(composer, /shouldConfirmDraftSwitch/);
     assert.match(composer, /변경 버리고 전환/);
+    assert.match(source(VIDEO), /aria-label="타임라인 위치"/);
+    assert.match(source(VIDEO), /function jumpToSection/);
+    assert.match(source(VIDEO), /scrollIntoView\(\{ block: "nearest", inline: "nearest" \}\)/);
+    assert.match(source(VIDEO), /#view-video \[role="radio"\]\[aria-checked="false"\]/);
+    assert.match(source(VIDEO), /MediaRecorder를 사용할 수 없습니다\./);
+    assert.match(source(VIDEO), /selectedSceneStart/);
+    assert.match(source(VIDEO), /video-job-list/);
   });
 });

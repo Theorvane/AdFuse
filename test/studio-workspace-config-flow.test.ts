@@ -117,6 +117,21 @@ function createControlledClient(): ControlledClient {
     saveComposerState() {
       throw new Error("Composer state methods are not used in config flow tests");
     },
+    getVideoStudio() {
+      throw new Error("Video methods are not used in config flow tests");
+    },
+    saveVideoStudioState() {
+      throw new Error("Video methods are not used in config flow tests");
+    },
+    createVideoJob() {
+      throw new Error("Video methods are not used in config flow tests");
+    },
+    saveVideoArtifact() {
+      throw new Error("Video methods are not used in config flow tests");
+    },
+    getVideoArtifactContent() {
+      throw new Error("Video methods are not used in config flow tests");
+    },
   };
   return { client, brandGets, settingsGets, brandSaves, settingsSaves, resets };
 }

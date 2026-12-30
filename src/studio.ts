@@ -322,6 +322,162 @@ export interface ComposerStateResponse {
   readonly composerState: ComposerState;
 }
 
+export const VIDEO_JOB_STATUSES = ["ready", "preview", "exported", "fallback"] as const;
+export type VideoJobStatus = (typeof VIDEO_JOB_STATUSES)[number];
+
+export const VIDEO_ARTIFACT_KINDS = ["preview-frame", "video-export", "fallback-image"] as const;
+export type VideoArtifactKind = (typeof VIDEO_ARTIFACT_KINDS)[number];
+
+export const VIDEO_ARTIFACT_MIME_TYPES = ["image/png", "video/webm", "video/mp4"] as const;
+export type VideoArtifactMimeType = (typeof VIDEO_ARTIFACT_MIME_TYPES)[number];
+
+export const MAX_VIDEO_ARTIFACT_BYTES = 4 * 1024 * 1024;
+
+export function isVideoJobId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^job_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isVideoArtifactId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^art_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isVideoJobStatus(value: unknown): value is VideoJobStatus {
+  return typeof value === "string" && (VIDEO_JOB_STATUSES as readonly string[]).includes(value);
+}
+
+export function isVideoArtifactKind(value: unknown): value is VideoArtifactKind {
+  return typeof value === "string" && (VIDEO_ARTIFACT_KINDS as readonly string[]).includes(value);
+}
+
+export function isVideoArtifactMimeType(value: unknown): value is VideoArtifactMimeType {
+  return (
+    typeof value === "string" && (VIDEO_ARTIFACT_MIME_TYPES as readonly string[]).includes(value)
+  );
+}
+
+export interface VideoStudioState {
+  readonly workspaceId: WorkspaceId;
+  readonly activeDraftId: string | null;
+  readonly activeJobId: string | null;
+  readonly previewFormat: DeliveryFormat;
+  readonly previewChannel: StoryChannel;
+  readonly selectedSceneRole: StoryboardSceneRole;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface VideoStudioStateInput {
+  readonly activeDraftId: string | null;
+  readonly activeJobId: string | null;
+  readonly previewFormat: DeliveryFormat;
+  readonly previewChannel: StoryChannel;
+  readonly selectedSceneRole: StoryboardSceneRole;
+}
+
+export interface SaveVideoStudioStateRequest {
+  readonly expectedRevision: number;
+  readonly input: VideoStudioStateInput;
+}
+
+export interface VideoStudioStateResponse {
+  readonly videoState: VideoStudioState;
+}
+
+export interface VideoJobSnapshot {
+  readonly name: string;
+  readonly sourceTitle: string;
+  readonly tone: BrandTone;
+  readonly scenes: readonly StoryboardScene[];
+  readonly channelCopies: StoryboardChannelCopies;
+  readonly captionsEnabled: boolean;
+  readonly brandSnapshot: BrandSnapshot;
+}
+
+export interface VideoRenderJob {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly draftId: string;
+  readonly draftRevision: number;
+  readonly brandRevision: number;
+  readonly format: DeliveryFormat;
+  readonly channel: StoryChannel;
+  readonly status: VideoJobStatus;
+  readonly snapshot: VideoJobSnapshot;
+  readonly brandSnapshotStale: boolean;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface VideoArtifact {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly jobId: string;
+  readonly draftId: string;
+  readonly draftRevision: number;
+  readonly brandRevision: number;
+  readonly brandSnapshot: BrandSnapshot;
+  readonly kind: VideoArtifactKind;
+  readonly mimeType: VideoArtifactMimeType;
+  readonly filename: string;
+  readonly byteSize: number;
+  readonly sha256: string;
+  readonly createdAt: string;
+}
+
+export interface VideoStudioData {
+  readonly videoState: VideoStudioState;
+  readonly jobs: readonly VideoRenderJob[];
+  readonly artifacts: readonly VideoArtifact[];
+}
+
+export interface VideoStudioResponse {
+  readonly videoState: VideoStudioState;
+  readonly jobs: readonly VideoRenderJob[];
+  readonly artifacts: readonly VideoArtifact[];
+}
+
+export interface CreateVideoRenderJobRequest {
+  readonly draftId: string;
+  readonly expectedDraftRevision: number;
+  readonly expectedBrandRevision: number;
+  readonly format: DeliveryFormat;
+  readonly channel: StoryChannel;
+}
+
+export interface CreateVideoRenderJobResponse {
+  readonly job: VideoRenderJob;
+  readonly videoState: VideoStudioState;
+}
+
+export interface VideoArtifactInput {
+  readonly kind: VideoArtifactKind;
+  readonly filename: string;
+  readonly mimeType: VideoArtifactMimeType;
+  readonly bytesBase64: string;
+}
+
+export interface SaveVideoArtifactRequest {
+  readonly jobId: string;
+  readonly expectedJobRevision: number;
+  readonly kind: VideoArtifactKind;
+  readonly filename: string;
+  readonly mimeType: VideoArtifactMimeType;
+  readonly bytesBase64: string;
+}
+
+export interface SaveVideoArtifactResponse {
+  readonly artifact: VideoArtifact;
+  readonly job: VideoRenderJob;
+}
+
 export function isStoryboardSceneRole(value: unknown): value is StoryboardSceneRole {
   return typeof value === "string" && (STORYBOARD_SCENE_ROLES as readonly string[]).includes(value);
 }
