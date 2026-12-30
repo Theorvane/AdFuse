@@ -12,15 +12,22 @@ import {
   Checkbox,
   EmptyState,
   Field,
+  IconButton,
   Input,
   Label,
+  RadioGroup,
+  RadioGroupItem,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Separator,
   Spinner,
   Textarea,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
 } from "@theorvane/design-system";
 import {
   type CSSProperties,
@@ -59,13 +66,12 @@ interface ComposerProps {
   readonly workspaceName: string;
 }
 
-const SCENE_ROLE_LABELS: Record<StoryboardSceneRole, { readonly ko: string; readonly en: string }> =
-  {
-    hook: { ko: "훅", en: "HOOK" },
-    problem: { ko: "문제", en: "PROBLEM" },
-    demo: { ko: "데모", en: "DEMO" },
-    cta: { ko: "행동", en: "CTA" },
-  };
+const SCENE_ROLE_LABELS: Record<StoryboardSceneRole, string> = {
+  hook: "훅",
+  problem: "문제",
+  demo: "데모",
+  cta: "행동",
+};
 
 const FORMAT_LABELS: Record<DeliveryFormat, string> = {
   "9:16": "9:16 · 세로",
@@ -114,7 +120,7 @@ function sourceOptionLabel(source: Source): string {
   return `${title} · ${SOURCE_KIND_LABELS[source.kind]}`;
 }
 
-export function Composer({ client, workspaceId, workspaceName }: ComposerProps) {
+export function Composer({ client, workspaceId }: ComposerProps) {
   const [flow] = useState(() => createComposerFlow(client, workspaceId));
   const snapshot = useSyncExternalStore(flow.subscribe, flow.getSnapshot);
   const [sourceId, setSourceId] = useState("");
@@ -189,6 +195,13 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
     }
   }
 
+  function jumpToSection(id: string): void {
+    const heading = document.getElementById(id);
+    if (heading === null) return;
+    heading.scrollIntoView({ block: "start" });
+    heading.focus({ preventScroll: true });
+  }
+
   function renderActiveDraft(draft: StoryboardDraft, form: StoryboardDraftInput) {
     const composerState = snapshot.composerState;
     const previewFormat: DeliveryFormat = composerState?.previewFormat ?? "9:16";
@@ -213,44 +226,38 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
     return (
       <div className="composer-layout">
         <form className="composer-editor" noValidate onSubmit={handleSaveDraft}>
-          <section className="panel composer-meta-panel" aria-labelledby="composer-meta-title">
-            <div className="panel-head">
-              <div>
-                <span className="panel-kicker">02 · STORYBOARD DRAFT</span>
-                <h2
-                  className="panel-title"
-                  id="composer-meta-title"
-                  ref={metaHeadingRef}
-                  tabIndex={-1}
-                >
-                  스토리보드 설정
-                </h2>
-              </div>
-              <div className="config-head-badges">
+          <section className="composer-section" aria-labelledby="composer-meta-title">
+            <div className="composer-section-head">
+              <h2
+                className="form-heading"
+                id="composer-meta-title"
+                ref={metaHeadingRef}
+                tabIndex={-1}
+              >
+                스토리보드 설정
+              </h2>
+              <div className="composer-head-actions">
                 {brandDirty ? <Badge variant="warning">저장되지 않은 변경</Badge> : null}
-                <Badge variant="neutral">r{draft.revision}</Badge>
               </div>
             </div>
 
-            <div className="composer-source-snapshot">
-              <span className="panel-kicker">SOURCE SNAPSHOT</span>
-              <strong>{draft.sourceTitle}</strong>
-              <span>
-                {SOURCE_KIND_LABELS[draft.sourceKind]} · 소스 ID {draft.sourceId}
-              </span>
+            <div className="composer-source-row">
+              <strong className="source-title">{draft.sourceTitle}</strong>
+              <span className="source-kind">{SOURCE_KIND_LABELS[draft.sourceKind]}</span>
             </div>
 
             <div className="composer-meta-fields">
-              <Field id="composer-draft-name" label="캠페인 이름" required>
+              <Field className="form-field" id="composer-draft-name" label="캠페인 이름" required>
                 <Input
                   autoComplete="off"
+                  className="ctl-input"
                   disabled={busy}
                   maxLength={60}
                   onChange={(event) => flow.updateDraftName(event.target.value)}
                   value={form.name}
                 />
               </Field>
-              <Field id="composer-draft-tone" label="브랜드 톤">
+              <Field className="form-field" id="composer-draft-tone" label="브랜드 톤">
                 <Select
                   disabled={busy}
                   onValueChange={(value) => {
@@ -258,7 +265,7 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                   }}
                   value={form.tone}
                 >
-                  <SelectTrigger id="composer-draft-tone">
+                  <SelectTrigger className="ctl-input" id="composer-draft-tone">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -272,36 +279,46 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
               </Field>
             </div>
 
-            <div className="composer-snapshot-row">
-              <span aria-hidden="true" className="composer-snapshot-mark" style={previewStyle}>
+            <div className="composer-brand-row">
+              <span aria-hidden="true" className="composer-brand-mark" style={previewStyle}>
                 <span className="csm-accent" />
                 <span className="csm-ink" />
               </span>
-              <div className="composer-snapshot-copy">
+              <div className="composer-brand-copy">
                 <strong>{draft.brandSnapshot.name}</strong>
                 <span>
                   브랜드 스냅샷 r{draft.brandSnapshot.brandRevision} · {draft.brandSnapshot.preset}
                 </span>
               </div>
-              <span aria-hidden="true" className="composer-swatch-row">
-                {[
-                  ["액센트", draft.brandSnapshot.accent],
-                  ["잉크", draft.brandSnapshot.ink],
-                  ["페이퍼", draft.brandSnapshot.paper],
-                ].map(([label, color]) => (
-                  <span
-                    className="composer-swatch"
-                    key={label}
-                    style={{ background: color }}
-                    title={`${label} ${color}`}
-                  />
+              <span className="swatch-row">
+                {(
+                  [
+                    ["액센트", draft.brandSnapshot.accent],
+                    ["잉크", draft.brandSnapshot.ink],
+                    ["페이퍼", draft.brandSnapshot.paper],
+                  ] as const
+                ).map(([label, color]) => (
+                  <Tooltip key={label}>
+                    <TooltipTrigger asChild>
+                      <Button
+                        aria-label={`${label} ${color}`}
+                        className="swatch-button"
+                        size="sm"
+                        type="button"
+                        variant="ghost"
+                      >
+                        <span aria-hidden="true" className="swatch" style={{ background: color }} />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{`${label} ${color}`}</TooltipContent>
+                  </Tooltip>
                 ))}
               </span>
             </div>
 
             {draft.brandSnapshotStale ? (
               <Alert
-                className="source-alert"
+                className="alert-compact"
                 role="status"
                 title="브랜드 키트가 변경되었습니다."
                 variant="warning"
@@ -311,40 +328,39 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                   카피를 유지한 채 최신 브랜드로 반영하려면 명시적으로 재적용해 주세요.
                 </p>
               </Alert>
-            ) : (
-              <Alert className="source-alert" role="status" variant="neutral">
-                브랜드 스냅샷 r{draft.brandSnapshot.brandRevision} · 최신 브랜드와 일치
-              </Alert>
-            )}
+            ) : null}
 
-            <div className="composer-captions-row">
+            <div className="captions-row">
               <Checkbox
                 checked={form.captionsEnabled}
                 disabled={busy}
                 id="composer-captions-enabled"
                 onCheckedChange={(checked) => flow.updateCaptionsEnabled(checked === true)}
               />
-              <Label htmlFor="composer-captions-enabled">미리보기에서 장면 캡션 표시</Label>
+              <Label className="captions-label" htmlFor="composer-captions-enabled">
+                미리보기에서 장면 캡션 표시
+              </Label>
             </div>
 
             {snapshot.draftProblem !== null ? (
               <Alert
-                className="source-alert"
+                className="alert-compact"
                 role="alert"
                 title={snapshot.draftProblem.title}
                 variant={snapshot.draftProblem.code === "conflict" ? "warning" : "danger"}
               >
                 <p>{snapshot.draftProblem.detail}</p>
                 {snapshot.draftProblem.issues.length > 0 ? (
-                  <ul className="source-issues">
+                  <ul className="alert-issues">
                     {snapshot.draftProblem.issues.map((issue) => (
                       <li key={issue}>{issue}</li>
                     ))}
                   </ul>
                 ) : null}
                 {snapshot.draftProblem.code === "conflict" ? (
-                  <div className="source-alert-actions">
+                  <div className="alert-actions">
                     <Button
+                      className="ctl"
                       disabled={busy}
                       onClick={() => {
                         void handleReloadDraft();
@@ -362,7 +378,7 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
 
             {snapshot.draftReloadProblem !== null ? (
               <Alert
-                className="source-alert"
+                className="alert-compact"
                 role="alert"
                 title={snapshot.draftReloadProblem.title}
                 variant="danger"
@@ -372,18 +388,19 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
             ) : null}
 
             {snapshot.draftNotice !== null ? (
-              <Alert className="source-alert" role="status" variant="success">
+              <Alert className="alert-compact" role="status" variant="success">
                 {snapshot.draftNotice}
               </Alert>
             ) : null}
 
-            <div className="composer-draft-actions">
-              <Button disabled={busy} size="sm" type="submit" variant="primary">
+            <div className="composer-actions">
+              <Button className="ctl" disabled={busy} size="sm" type="submit" variant="primary">
                 {snapshot.savingDraft ? "저장 중…" : "스토리보드 저장"}
               </Button>
               <AlertDialog>
                 <AlertDialogTrigger asChild>
                   <Button
+                    className="ctl"
                     disabled={busy}
                     ref={reapplyTriggerRef}
                     size="sm"
@@ -394,7 +411,7 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                   </Button>
                 </AlertDialogTrigger>
                 <AlertDialogContent
-                  className="job-dialog"
+                  className="dialog-panel"
                   onCloseAutoFocus={(event) => {
                     event.preventDefault();
                     if (reapplyFocusPendingRef.current) return;
@@ -407,8 +424,11 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                     워크스페이스 브랜드 키트로 스냅샷을 갱신하며 장면과 채널 카피는 유지됩니다.
                   </AlertDialogDescription>
                   <div className="dialog-actions">
-                    <AlertDialogCancel type="button">취소</AlertDialogCancel>
+                    <AlertDialogCancel className="ctl" type="button">
+                      취소
+                    </AlertDialogCancel>
                     <AlertDialogAction
+                      className="ctl"
                       onClick={() => {
                         void handleConfirmReapply();
                       }}
@@ -420,26 +440,20 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                 </AlertDialogContent>
               </AlertDialog>
             </div>
-            <p className="source-form-note">
-              저장할 때마다 초안 revision이 증가합니다. 다른 세션에서 같은 워크스페이스의 초안을
-              먼저 수정한 경우 최신 스토리보드를 불러온 뒤 다시 저장해야 합니다.
-            </p>
           </section>
 
-          <section className="panel composer-values-panel" aria-labelledby="composer-values-title">
-            <div className="panel-head">
-              <div>
-                <span className="panel-kicker">VALUE PROPOSITIONS</span>
-                <h2 className="panel-title" id="composer-values-title">
-                  추출된 가치 제안
-                </h2>
-              </div>
-              <Badge variant="neutral">소스에서 추출 · {draft.valuePropositions.length}개</Badge>
+          <Separator className="section-sep" />
+
+          <section className="composer-section" aria-labelledby="composer-values-title">
+            <div className="composer-section-head">
+              <h2 className="form-heading" id="composer-values-title">
+                추출된 가치 제안
+              </h2>
             </div>
-            <ol className="composer-value-list">
+            <ol className="value-list">
               {draft.valuePropositions.map((prop, index) => (
-                <li className="composer-value-item" key={`${prop.title}-${prop.body}`}>
-                  <span className="composer-value-no">{String(index + 1).padStart(2, "0")}</span>
+                <li className="value-item" key={`${prop.title}-${prop.body}`}>
+                  <span className="value-no">{String(index + 1).padStart(2, "0")}</span>
                   <div>
                     <strong>{prop.title}</strong>
                     <p>{prop.body}</p>
@@ -449,81 +463,103 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
             </ol>
           </section>
 
-          <section className="panel composer-scenes-panel" aria-labelledby="composer-scenes-title">
-            <div className="panel-head">
-              <div>
-                <span className="panel-kicker">SCENE BOARD · 4 SCENES</span>
-                <h2 className="panel-title" id="composer-scenes-title">
-                  장면 스토리보드
-                </h2>
+          <Separator className="section-sep" />
+
+          <section className="composer-section" aria-labelledby="composer-scenes-title">
+            <div className="composer-section-head">
+              <h2 className="form-heading" id="composer-scenes-title" tabIndex={-1}>
+                장면 스토리보드
+              </h2>
+              <div className="composer-head-actions">
+                <span className="count-note">
+                  총 {formatTime(totalDuration)} · {form.scenes.length}장면
+                </span>
+                <Button
+                  aria-controls="composer-preview-title"
+                  className="ctl jump-link"
+                  onClick={() => jumpToSection("composer-preview-title")}
+                  size="sm"
+                  type="button"
+                  variant="ghost"
+                >
+                  미리보기로 <span aria-hidden="true">↓</span>
+                </Button>
               </div>
-              <Badge variant="neutral">
-                총 {formatTime(totalDuration)} · {form.scenes.length}장면
-              </Badge>
             </div>
-            <div className="composer-scene-list">
+            <RadioGroup
+              aria-label="미리보기 장면 선택"
+              className="scene-list"
+              onValueChange={(value) => {
+                if (form.scenes.some((scene) => scene.role === value)) {
+                  void flow.selectSceneRole(value as StoryboardSceneRole);
+                }
+              }}
+              value={selectedScene.role}
+            >
               {form.scenes.map((scene, index) => {
-                const roleLabels = SCENE_ROLE_LABELS[scene.role];
+                const roleLabel = SCENE_ROLE_LABELS[scene.role];
                 return (
                   <article
-                    className={`composer-scene-card${selectedScene.role === scene.role ? " is-selected" : ""}`}
+                    className={`scene-item${selectedScene.role === scene.role ? " is-selected" : ""}`}
                     data-scene-role={scene.role}
                     key={scene.role}
                   >
-                    <div className="composer-scene-head">
-                      <div className="composer-scene-title-group">
-                        <span className="composer-scene-code">
-                          SCENE {String(index + 1).padStart(2, "0")}
-                        </span>
-                        <span className="composer-scene-role">
-                          {roleLabels.ko} · {roleLabels.en}
-                        </span>
-                        <span className="composer-scene-time">
-                          {sceneTimeRange(form.scenes, index)}
-                        </span>
+                    <div className="scene-head">
+                      <div className="scene-title-group">
+                        <span className="scene-position">장면 {index + 1}</span>
+                        <span className="scene-role">{roleLabel}</span>
+                        <span className="scene-time">{sceneTimeRange(form.scenes, index)}</span>
                       </div>
-                      <div className="composer-scene-actions">
-                        <Button
-                          aria-pressed={selectedScene.role === scene.role}
-                          disabled={busy}
-                          id={`scene-preview-${scene.role}`}
-                          onClick={() => {
-                            void flow.selectSceneRole(scene.role);
-                          }}
-                          size="sm"
-                          type="button"
-                          variant="secondary"
-                        >
-                          {selectedScene.role === scene.role ? "미리보기 중" : "미리보기"}
-                        </Button>
-                        <Button
-                          aria-label={`${roleLabels.ko} 장면 위로 이동`}
+                      <div className="scene-actions">
+                        <span className="scene-radio-choice">
+                          <RadioGroupItem
+                            className="scene-radio"
+                            disabled={busy}
+                            id={`scene-preview-${scene.role}`}
+                            value={scene.role}
+                          />
+                          <Label
+                            className="scene-radio-label"
+                            htmlFor={`scene-preview-${scene.role}`}
+                          >
+                            미리보기
+                          </Label>
+                        </span>
+                        <IconButton
+                          aria-label={`${roleLabel} 장면 위로 이동`}
+                          className="ctl-icon"
                           disabled={busy || index === 0}
                           id={`scene-up-${scene.role}`}
                           onClick={() => flow.moveScene(scene.role, -1)}
                           size="sm"
                           type="button"
-                          variant="secondary"
+                          variant="outline"
                         >
                           ↑
-                        </Button>
-                        <Button
-                          aria-label={`${roleLabels.ko} 장면 아래로 이동`}
+                        </IconButton>
+                        <IconButton
+                          aria-label={`${roleLabel} 장면 아래로 이동`}
+                          className="ctl-icon"
                           disabled={busy || index === form.scenes.length - 1}
                           id={`scene-down-${scene.role}`}
                           onClick={() => flow.moveScene(scene.role, 1)}
                           size="sm"
                           type="button"
-                          variant="secondary"
+                          variant="outline"
                         >
                           ↓
-                        </Button>
+                        </IconButton>
                       </div>
                     </div>
-                    <div className="composer-scene-fields">
-                      <Field id={`scene-${scene.role}-title`} label="장면 제목">
+                    <div className="scene-fields">
+                      <Field
+                        className="form-field scene-field"
+                        id={`scene-${scene.role}-title`}
+                        label="장면 제목"
+                      >
                         <Input
                           autoComplete="off"
+                          className="ctl-input"
                           disabled={busy}
                           maxLength={60}
                           onChange={(event) =>
@@ -532,8 +568,13 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                           value={scene.title}
                         />
                       </Field>
-                      <Field id={`scene-${scene.role}-duration`} label="길이(초)">
+                      <Field
+                        className="form-field scene-field"
+                        id={`scene-${scene.role}-duration`}
+                        label="길이(초)"
+                      >
                         <Input
+                          className="ctl-input"
                           disabled={busy}
                           inputMode="numeric"
                           max={30}
@@ -550,8 +591,13 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                           }
                         />
                       </Field>
-                      <Field id={`scene-${scene.role}-script`} label="장면 스크립트">
+                      <Field
+                        className="form-field scene-field scene-field-wide"
+                        id={`scene-${scene.role}-script`}
+                        label="장면 스크립트"
+                      >
                         <Textarea
+                          className="ctl-textarea"
                           disabled={busy}
                           maxLength={240}
                           onChange={(event) =>
@@ -561,8 +607,13 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                           value={scene.script}
                         />
                       </Field>
-                      <Field id={`scene-${scene.role}-caption`} label="장면 캡션">
+                      <Field
+                        className="form-field scene-field scene-field-wide"
+                        id={`scene-${scene.role}-caption`}
+                        label="장면 캡션"
+                      >
                         <Textarea
+                          className="ctl-textarea"
                           disabled={busy}
                           maxLength={120}
                           onChange={(event) =>
@@ -576,29 +627,25 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                   </article>
                 );
               })}
-            </div>
+            </RadioGroup>
           </section>
 
-          <section
-            className="panel composer-channel-copy-panel"
-            aria-labelledby="composer-channel-copy-title"
-          >
-            <div className="panel-head">
-              <div>
-                <span className="panel-kicker">CHANNEL COPY</span>
-                <h2 className="panel-title" id="composer-channel-copy-title">
-                  채널별 카피
-                </h2>
-              </div>
-              <Badge variant="neutral">3개 채널</Badge>
+          <Separator className="section-sep" />
+
+          <section className="composer-section" aria-labelledby="composer-channel-copy-title">
+            <div className="composer-section-head">
+              <h2 className="form-heading" id="composer-channel-copy-title">
+                채널별 카피
+              </h2>
             </div>
-            <div className="composer-channel-copy-grid">
+            <div className="channel-copy-grid">
               {STORY_CHANNELS.map((channel) => (
-                <article className="composer-copy-card" key={channel}>
-                  <h3 className="composer-copy-title">{CHANNEL_LABELS[channel].label}</h3>
-                  <Field id={`copy-${channel}-title`} label="채널 제목">
+                <article className="copy-card" key={channel}>
+                  <h3 className="copy-title">{CHANNEL_LABELS[channel].label}</h3>
+                  <Field className="form-field" id={`copy-${channel}-title`} label="채널 제목">
                     <Input
                       autoComplete="off"
+                      className="ctl-input"
                       disabled={busy}
                       maxLength={60}
                       onChange={(event) =>
@@ -607,8 +654,9 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                       value={form.channelCopies[channel].title}
                     />
                   </Field>
-                  <Field id={`copy-${channel}-caption`} label="채널 캡션">
+                  <Field className="form-field" id={`copy-${channel}-caption`} label="채널 캡션">
                     <Textarea
+                      className="ctl-textarea"
                       disabled={busy}
                       maxLength={300}
                       onChange={(event) =>
@@ -626,80 +674,112 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
 
         <div className="composer-preview-col">
           <section
-            className="panel composer-preview-panel"
+            className="composer-section composer-preview-panel"
             aria-labelledby="composer-preview-title"
           >
-            <div className="panel-head">
-              <div>
-                <span className="panel-kicker">LIVE CHANNEL PREVIEW</span>
-                <h2
-                  className="panel-title"
-                  id="composer-preview-title"
-                  ref={previewHeadingRef}
-                  tabIndex={-1}
+            <div className="composer-section-head">
+              <h2
+                className="form-heading"
+                id="composer-preview-title"
+                ref={previewHeadingRef}
+                tabIndex={-1}
+              >
+                실시간 미리보기
+              </h2>
+              <div className="composer-head-actions">
+                <Button
+                  aria-controls="composer-scenes-title"
+                  className="ctl jump-link"
+                  onClick={() => jumpToSection("composer-scenes-title")}
+                  size="sm"
+                  type="button"
+                  variant="ghost"
                 >
-                  실시간 미리보기
-                </h2>
+                  <span aria-hidden="true">↑</span> 장면으로
+                </Button>
               </div>
-              <Badge variant="neutral">{FORMAT_LABELS[previewFormat]}</Badge>
             </div>
 
-            <fieldset aria-label="미리보기 비율" className="composer-format-tabs">
-              {DELIVERY_FORMATS.map((format) => (
-                <Button
-                  aria-pressed={previewFormat === format}
-                  disabled={busy}
-                  id={`composer-format-${format.replace(":", "-")}`}
-                  key={format}
-                  onClick={() => {
-                    void flow.selectPreviewFormat(format);
-                  }}
-                  size="sm"
-                  type="button"
-                  variant="secondary"
-                >
-                  {FORMAT_LABELS[format]}
-                </Button>
-              ))}
+            <fieldset aria-label="미리보기 비율" className="preview-fieldset">
+              <RadioGroup
+                className="choice-row"
+                onValueChange={(value) => {
+                  if (DELIVERY_FORMATS.includes(value as DeliveryFormat)) {
+                    void flow.selectPreviewFormat(value as DeliveryFormat);
+                  }
+                }}
+                value={previewFormat}
+              >
+                {DELIVERY_FORMATS.map((format) => (
+                  <div
+                    className={`radio-choice${previewFormat === format ? " is-selected" : ""}`}
+                    key={format}
+                  >
+                    <RadioGroupItem
+                      className="choice-radio"
+                      disabled={busy}
+                      id={`composer-format-${format.replace(":", "-")}`}
+                      value={format}
+                    />
+                    <Label
+                      className="radio-choice-label"
+                      htmlFor={`composer-format-${format.replace(":", "-")}`}
+                    >
+                      {FORMAT_LABELS[format]}
+                    </Label>
+                  </div>
+                ))}
+              </RadioGroup>
             </fieldset>
 
-            <fieldset aria-label="채널 미리보기 선택" className="composer-channel-tabs">
-              {STORY_CHANNELS.map((channel) => (
-                <Button
-                  aria-pressed={previewChannel === channel}
-                  disabled={busy}
-                  id={`composer-channel-${channel}`}
-                  key={channel}
-                  onClick={() => {
-                    void flow.selectPreviewChannel(channel);
-                  }}
-                  size="sm"
-                  type="button"
-                  variant="secondary"
-                >
-                  {CHANNEL_LABELS[channel].label}
-                </Button>
-              ))}
+            <fieldset aria-label="채널 미리보기 선택" className="preview-fieldset">
+              <RadioGroup
+                className="choice-row"
+                onValueChange={(value) => {
+                  if (STORY_CHANNELS.includes(value as StoryChannel)) {
+                    void flow.selectPreviewChannel(value as StoryChannel);
+                  }
+                }}
+                value={previewChannel}
+              >
+                {STORY_CHANNELS.map((channel) => (
+                  <div
+                    className={`radio-choice${previewChannel === channel ? " is-selected" : ""}`}
+                    key={channel}
+                  >
+                    <RadioGroupItem
+                      className="choice-radio"
+                      disabled={busy}
+                      id={`composer-channel-${channel}`}
+                      value={channel}
+                    />
+                    <Label className="radio-choice-label" htmlFor={`composer-channel-${channel}`}>
+                      {CHANNEL_LABELS[channel].label}
+                    </Label>
+                  </div>
+                ))}
+              </RadioGroup>
             </fieldset>
 
             {snapshot.stateProblem !== null ? (
               <Alert
-                className="source-alert"
+                className="alert-compact"
                 role="alert"
                 title={snapshot.stateProblem.title}
                 variant={snapshot.stateProblem.code === "conflict" ? "warning" : "danger"}
               >
                 <p>{snapshot.stateProblem.detail}</p>
                 {snapshot.stateProblem.issues.length > 0 ? (
-                  <ul className="source-issues">
+                  <ul className="alert-issues">
                     {snapshot.stateProblem.issues.map((issue) => (
                       <li key={issue}>{issue}</li>
                     ))}
                   </ul>
                 ) : null}
                 {snapshot.stateProblem.code === "conflict" ? (
-                  <div className="source-alert-actions">
+                  <div className="alert-actions">
                     <Button
+                      className="ctl"
                       disabled={busy}
                       onClick={() => {
                         void handleReloadState();
@@ -717,7 +797,7 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
 
             {snapshot.stateReloadProblem !== null ? (
               <Alert
-                className="source-alert"
+                className="alert-compact"
                 role="alert"
                 title={snapshot.stateReloadProblem.title}
                 variant="danger"
@@ -727,14 +807,14 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
             ) : null}
 
             {snapshot.stateNotice !== null ? (
-              <Alert className="source-alert" role="status" variant="success">
+              <Alert className="alert-compact" role="status" variant="success">
                 {snapshot.stateNotice}
               </Alert>
             ) : null}
 
             <div className="composer-preview-canvas">
               <div
-                aria-label={`${CHANNEL_LABELS[previewChannel].label} ${previewFormat} 미리보기 · ${SCENE_ROLE_LABELS[selectedScene.role].ko} 장면`}
+                aria-label={`${CHANNEL_LABELS[previewChannel].label} ${previewFormat} 미리보기 · ${SCENE_ROLE_LABELS[selectedScene.role]} 장면`}
                 className={`composer-preview-frame ${FORMAT_CLASSES[previewFormat]}`}
                 role="img"
                 style={previewStyle}
@@ -760,8 +840,7 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                         {String(selectedIndex + 1).padStart(2, "0")}
                       </span>
                       <span className="composer-preview-role">
-                        {SCENE_ROLE_LABELS[selectedScene.role].ko} ·{" "}
-                        {SCENE_ROLE_LABELS[selectedScene.role].en}
+                        {SCENE_ROLE_LABELS[selectedScene.role]}
                       </span>
                       <span className="composer-preview-platform">
                         {CHANNEL_LABELS[previewChannel].code} · {previewFormat}
@@ -788,8 +867,7 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
               </div>
             </div>
             <p className="preview-note">
-              오프라인 텍스트 미리보기입니다. 음성, 영상 렌더링, 결제, 외부 전송은 발생하지
-              않습니다.
+              오프라인 텍스트 미리보기 · 음성·렌더링·결제·외부 전송 없음
             </p>
           </section>
         </div>
@@ -801,7 +879,7 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
     if (snapshot.sources.length === 0) {
       return (
         <Alert
-          className="source-alert"
+          className="alert-compact"
           role="status"
           title="저장된 소스가 없습니다."
           variant="info"
@@ -809,8 +887,8 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
           <p>
             이 워크스페이스에는 아직 소스가 없습니다. 소스 라이브러리에서 먼저 소스를 추가해 주세요.
           </p>
-          <div className="source-alert-actions">
-            <Button asChild size="sm" variant="secondary">
+          <div className="alert-actions">
+            <Button asChild className="ctl" size="sm" variant="secondary">
               <a href="#/sources">소스 라이브러리로 이동</a>
             </Button>
           </div>
@@ -824,9 +902,9 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
         noValidate
         onSubmit={handleCreate}
       >
-        <Field id="composer-create-source" label="소스 선택">
+        <Field className="form-field" id="composer-create-source" label="소스 선택">
           <Select disabled={busy} onValueChange={setSourceId} value={selectedSourceId}>
-            <SelectTrigger id="composer-create-source">
+            <SelectTrigger className="ctl-input" id="composer-create-source">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -838,9 +916,10 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
             </SelectContent>
           </Select>
         </Field>
-        <Field id="composer-create-name" label="캠페인 이름 (선택)">
+        <Field className="form-field" id="composer-create-name" label="캠페인 이름 (선택)">
           <Input
             autoComplete="off"
+            className="ctl-input"
             disabled={busy}
             maxLength={60}
             onChange={(event) => setCampaignName(event.target.value)}
@@ -849,6 +928,7 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
           />
         </Field>
         <Button
+          className="ctl composer-create-button"
           disabled={busy || selectedSourceId.length === 0}
           size="sm"
           type="submit"
@@ -864,72 +944,65 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
     <section className="view" id="view-composer" aria-labelledby="composer-title">
       <header className="page-head">
         <div className="page-head-copy">
-          <div className="eyebrow">
-            <span className="eyebrow-num">02</span>
-            <span>Composer / Promo Studio</span>
-          </div>
           <h1 className="page-title" id="composer-title" tabIndex={-1}>
             컴포저
           </h1>
           <p className="page-lead">
-            소스에서 가치 제안과 네 장면 스토리보드를 만들고, 후킹·문제·데모·행동 스크립트와
-            길이·캡션·채널별 카피·미리보기를 편집합니다. 모든 생성과 미리보기는 오프라인입니다.
+            소스에서 가치 제안과 네 장면 스토리보드를 만들고, 장면 스크립트·길이·캡션·채널별 카피와
+            미리보기를 편집합니다.
           </p>
-        </div>
-        <div className="page-head-aside">
-          <Badge className="badge-demo" variant="neutral">
-            {workspaceName} ·{" "}
-            {snapshot.activeDraft === null ? "LOCAL" : `r${snapshot.activeDraft.revision}`}
-          </Badge>
         </div>
       </header>
 
       {snapshot.loading ? (
-        <div aria-busy="true" aria-live="polite" className="panel config-state" role="status">
+        <div aria-busy="true" aria-live="polite" className="state-box" role="status">
           <Spinner label="스토리보드와 컴포저 상태를 불러오는 중" />
           <p>스토리보드와 컴포저 상태를 불러오는 중…</p>
         </div>
       ) : snapshot.loadProblem !== null ? (
-        <div className="panel config-state">
-          <Alert role="alert" title={snapshot.loadProblem.title} variant="danger">
-            <p>{snapshot.loadProblem.detail}</p>
-            <div className="source-alert-actions">
-              <Button
-                onClick={() => {
-                  void flow.load();
-                }}
-                size="sm"
-                type="button"
-                variant="secondary"
-              >
-                다시 시도
-              </Button>
-            </div>
-          </Alert>
-        </div>
+        <Alert
+          className="alert-compact"
+          role="alert"
+          title={snapshot.loadProblem.title}
+          variant="danger"
+        >
+          <p>{snapshot.loadProblem.detail}</p>
+          <div className="alert-actions">
+            <Button
+              className="ctl"
+              onClick={() => {
+                void flow.load();
+              }}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              다시 시도
+            </Button>
+          </div>
+        </Alert>
       ) : (
         <>
-          <section className="panel composer-toolbar" aria-labelledby="composer-toolbar-title">
-            <div className="panel-head">
-              <div>
-                <span className="panel-kicker">01 · SOURCE TO STORYBOARD</span>
-                <h2 className="panel-title" id="composer-toolbar-title">
-                  새 스토리보드
-                </h2>
-              </div>
-              <Badge variant="neutral">{snapshot.drafts.length}개 초안</Badge>
+          <section
+            className="composer-section composer-toolbar"
+            aria-labelledby="composer-toolbar-title"
+          >
+            <div className="composer-section-head">
+              <h2 className="form-heading" id="composer-toolbar-title">
+                새 스토리보드
+              </h2>
             </div>
             {renderCreateForm()}
             {snapshot.draftProblem !== null && snapshot.activeDraft === null ? (
               <Alert
-                className="source-alert"
+                className="alert-compact"
                 role="alert"
                 title={snapshot.draftProblem.title}
                 variant="danger"
               >
                 <p>{snapshot.draftProblem.detail}</p>
                 {snapshot.draftProblem.issues.length > 0 ? (
-                  <ul className="source-issues">
+                  <ul className="alert-issues">
                     {snapshot.draftProblem.issues.map((issue) => (
                       <li key={issue}>{issue}</li>
                     ))}
@@ -938,51 +1011,58 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
               </Alert>
             ) : null}
             {snapshot.drafts.length > 0 ? (
-              <div className="composer-draft-picker">
-                <span className="composer-draft-picker-label">저장된 초안</span>
-                <fieldset aria-label="저장된 스토리보드 초안" className="composer-draft-list">
+              <div className="draft-picker">
+                <span className="draft-picker-label" id="composer-draft-picker-label">
+                  저장된 초안
+                </span>
+                <RadioGroup
+                  aria-labelledby="composer-draft-picker-label"
+                  className="draft-list"
+                  onValueChange={(value) => {
+                    if (snapshot.drafts.some((draft) => draft.id === value)) {
+                      void flow.selectDraft(value);
+                    }
+                  }}
+                  value={snapshot.activeDraft?.id ?? ""}
+                >
                   {snapshot.drafts.map((draft) => {
                     const active = snapshot.activeDraft?.id === draft.id;
                     return (
-                      <Button
-                        aria-pressed={active}
-                        disabled={busy}
-                        key={draft.id}
-                        onClick={() => {
-                          void flow.selectDraft(draft.id);
-                        }}
-                        size="sm"
-                        type="button"
-                        variant="secondary"
-                      >
-                        <span className="composer-draft-option-name">{draft.name}</span>
-                        <span className="composer-draft-option-meta">
-                          r{draft.revision} · {draft.scenes.length}장면
-                        </span>
-                      </Button>
+                      <div className={`draft-option${active ? " is-selected" : ""}`} key={draft.id}>
+                        <RadioGroupItem
+                          className="choice-radio"
+                          disabled={busy}
+                          id={`composer-draft-${draft.id}`}
+                          value={draft.id}
+                        />
+                        <Label
+                          className="draft-option-label"
+                          htmlFor={`composer-draft-${draft.id}`}
+                        >
+                          <span className="draft-option-name">{draft.name}</span>
+                          <span className="draft-option-meta">
+                            r{draft.revision} · {draft.scenes.length}장면
+                          </span>
+                        </Label>
+                      </div>
                     );
                   })}
-                </fieldset>
+                </RadioGroup>
               </div>
             ) : null}
           </section>
 
+          <Separator className="section-sep" />
+
           {snapshot.activeDraft === null || snapshot.draftForm === null ? (
-            <div className="panel composer-empty-panel">
-              <EmptyState
-                description={
-                  snapshot.sources.length === 0
-                    ? "이 워크스페이스에 소스를 추가하면 컴포저에서 네 장면 스토리보드를 만들 수 있습니다."
-                    : "위에서 소스를 선택해 새 스토리보드를 만들거나 저장된 초안을 선택하세요."
-                }
-                icon={
-                  <span aria-hidden="true" className="offline-mark">
-                    02
-                  </span>
-                }
-                title="선택된 스토리보드가 없습니다"
-              />
-            </div>
+            <EmptyState
+              description={
+                snapshot.sources.length === 0
+                  ? "이 워크스페이스에 소스를 추가하면 컴포저에서 네 장면 스토리보드를 만들 수 있습니다."
+                  : "위에서 소스를 선택해 새 스토리보드를 만들거나 저장된 초안을 선택하세요."
+              }
+              title="선택된 스토리보드가 없습니다"
+            />
           ) : (
             renderActiveDraft(snapshot.activeDraft, snapshot.draftForm)
           )}
