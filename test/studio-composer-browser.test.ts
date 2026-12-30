@@ -433,6 +433,7 @@ describe("composer Chromium keyboard regressions", () => {
           window.writes.push(String(url));
           const response = await originalFetch(url, init);
           if (String(url).endsWith("/composer")) {
+            window.selectionStatus = response.status;
             await new Promise(resolve => { window.releaseSelection = resolve; });
           }
           return response;
@@ -440,9 +441,10 @@ describe("composer Chromium keyboard regressions", () => {
       `,
     });
     let writes = 0;
-    async function waitForSelection(): Promise<void> {
+    async function waitForSelection(status = 200): Promise<void> {
       await waitFor('typeof window.releaseSelection === "function"', "held selection response");
       assert.equal(await evaluate("window.writes.length"), ++writes);
+      assert.equal(await evaluate("window.selectionStatus"), status);
     }
     async function settleSelection(): Promise<void> {
       await evaluate("window.releaseSelection(); delete window.releaseSelection");
@@ -607,11 +609,11 @@ describe("composer Chromium keyboard regressions", () => {
       }
     }
 
-    async function tabOutOfDrafts(): Promise<void> {
+    async function tabOutOfGroup(selector: string): Promise<void> {
       await key("Tab");
       assert.equal(
         await evaluate(
-          `document.activeElement !== document.body && !document.activeElement.closest(".draft-list")`,
+          `document.activeElement !== document.body && !document.activeElement.closest(${q(selector)})`,
         ),
         true,
       );
@@ -620,10 +622,15 @@ describe("composer Chromium keyboard regressions", () => {
     await focusRadio(otherRadioId);
     await key("ArrowRight");
     await waitForSelection();
-    await tabOutOfDrafts();
+    await tabOutOfGroup(".draft-list");
     await settleSelection();
     assert.equal(await checkedId("composer-draft-"), activeRadioId);
     assert.equal(await evaluate("document.activeElement === window.tabTarget"), true);
+
+    // Start the conflict cases with the first scene selected.
+    await evaluate('document.getElementById("scene-preview-hook").click()');
+    await waitForSelection();
+    await settleSelection();
 
     // A competing client advances the revision. The rejected choice should roll
     // back with its focus, unless Tab has already moved focus out of the group.
@@ -642,14 +649,59 @@ describe("composer Chromium keyboard regressions", () => {
     for (const tabAway of [false, true]) {
       await focusRadio(activeRadioId);
       await key("ArrowRight");
-      await waitForSelection();
+      await waitForSelection(409);
       assert.equal(await checkedId("composer-draft-"), otherRadioId);
-      if (tabAway) await tabOutOfDrafts();
+      if (tabAway) await tabOutOfGroup(".draft-list");
       await settleSelection();
       assert.equal(await checkedId("composer-draft-"), activeRadioId);
       if (tabAway)
         assert.equal(await evaluate("document.activeElement === window.tabTarget"), true);
       else await waitFor(`document.activeElement?.id === ${q(activeRadioId)}`, "rollback focus");
+    }
+
+    // Wrapping from the first scene to the last scrolls the first out of view.
+    // On conflict, restore it below the sticky header only while it owns focus.
+    for (const [width, height] of [
+      [390, 844],
+      [768, 1024],
+      [1024, 768],
+      [1440, 900],
+    ] as const) {
+      await viewport(width, height);
+      for (const tabAway of [false, true]) {
+        await focusRadio("scene-preview-hook");
+        await key("ArrowLeft");
+        await waitForSelection(409);
+        assert.equal(await activeElementId(), "scene-preview-cta");
+        assert.equal(await checkedId("scene-preview-"), "scene-preview-cta");
+        assert.equal(
+          await evaluate(
+            'document.getElementById("scene-preview-hook").getBoundingClientRect().bottom < 0',
+          ),
+          true,
+          `wrap scrolls the first scene out of view at ${width}px`,
+        );
+        if (tabAway) await tabOutOfGroup(".scene-list");
+        const scrollBefore = await evaluate("scrollY");
+        await settleSelection();
+        assert.equal(await checkedId("scene-preview-"), "scene-preview-hook");
+        if (tabAway) {
+          assert.equal(await evaluate("document.activeElement === window.tabTarget"), true);
+          assert.equal(await evaluate("scrollY"), scrollBefore, `Tab keeps scroll at ${width}px`);
+          continue;
+        }
+        await waitFor('document.activeElement.id === "scene-preview-hook"', "scene rollback focus");
+        assert.equal(
+          await evaluate(`(() => {
+            const rect = document.activeElement.getBoundingClientRect();
+            const header = document.querySelector(".topbar").getBoundingClientRect();
+            return rect.top >= header.bottom && rect.bottom <= innerHeight &&
+              rect.left >= 0 && rect.right <= innerWidth;
+          })()`),
+          true,
+          `restored scene is visible below the sticky header at ${width}px`,
+        );
+      }
     }
 
     // Scene preview radios expose four distinct accessible names in Chromium's accessibility tree.

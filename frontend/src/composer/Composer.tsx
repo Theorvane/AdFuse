@@ -163,10 +163,12 @@ export function Composer({ client, workspaceId }: ComposerProps) {
     if (!snapshot.stateProblem) return;
     const focused = document.activeElement;
     if (!focused?.matches('#view-composer [role="radio"][aria-checked="false"]')) return;
-    focused
+    const checked = focused
       .closest('[role="radiogroup"]')
-      ?.querySelector<HTMLButtonElement>('[role="radio"][aria-checked="true"]')
-      ?.focus({ preventScroll: true });
+      ?.querySelector<HTMLButtonElement>('[role="radio"][aria-checked="true"]');
+    if (!checked) return;
+    checked.focus({ preventScroll: true });
+    checked.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [snapshot.stateProblem]);
 
   // Keep each checked item in the tab order while the single write is in flight.
