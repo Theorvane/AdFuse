@@ -20,6 +20,7 @@ import {
   CHANNEL_MAP,
   calendarRangeLabel,
   countJobsByStatus,
+  eventAccessibleContext,
   filterJobs,
   filtersAllOff,
   formatDateLong,
@@ -131,10 +132,6 @@ export function Calendar({
     onAnchorChange(shiftCalendarAnchor(anchor, view, delta));
   }
 
-  function resetToday(): void {
-    onToday();
-  }
-
   function changeStatusFilter(next: StatusFilter): void {
     setStatusFilter(next);
     setFocusRequest(null);
@@ -224,9 +221,6 @@ export function Calendar({
                   {events.length > 0 ? (
                     events.map((entry) => (
                       <button
-                        aria-label={`${formatKstDateTime(entry.ms)} · ${
-                          STATUS_LABELS[entry.job.status]
-                        } · ${entry.job.title}`}
                         className={`cal-event is-${entry.job.status}`}
                         key={`${entry.job.id}-${entry.ms}`}
                         onClick={(event) => openJob(entry.job.id, event.currentTarget)}
@@ -239,6 +233,10 @@ export function Calendar({
                           </span>
                         </span>
                         <span className="cal-event-title">{entry.job.title}</span>
+                        <span className="tv-sr-only">{` · ${eventAccessibleContext(
+                          entry.ms,
+                          entry.job.status,
+                        )}`}</span>
                       </button>
                     ))
                   ) : (
@@ -280,9 +278,6 @@ export function Calendar({
                     <div className="cal-month-events">
                       {events.slice(0, 3).map((entry) => (
                         <button
-                          aria-label={`${formatKstDateTime(entry.ms)} · ${
-                            STATUS_LABELS[entry.job.status]
-                          } · ${entry.job.title}`}
                           className={`cal-month-chip is-${entry.job.status}`}
                           key={`${entry.job.id}-${entry.ms}`}
                           onClick={(event) => openJob(entry.job.id, event.currentTarget)}
@@ -290,6 +285,10 @@ export function Calendar({
                         >
                           <span className="cal-chip-time">{formatHourMinute(entry.ms)}</span>
                           <span className="cal-month-chip-text">{entry.job.title}</span>
+                          <span className="tv-sr-only">{` · ${eventAccessibleContext(
+                            entry.ms,
+                            entry.job.status,
+                          )}`}</span>
                         </button>
                       ))}
                       {events.length > 3 ? (
@@ -361,7 +360,7 @@ export function Calendar({
                   →
                 </IconButton>
               </div>
-              <Button onClick={resetToday} size="sm" variant="secondary">
+              <Button onClick={onToday} size="sm" variant="secondary">
                 오늘
               </Button>
               <span className="calendar-range-label">{rangeLabel}</span>

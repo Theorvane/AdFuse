@@ -6,6 +6,7 @@ import {
   CHANNELS,
   calendarRangeLabel,
   countJobsByStatus,
+  eventAccessibleContext,
   filterJobs,
   filtersAllOff,
   formatDateLong,
@@ -36,7 +37,7 @@ function filters(overrides: Partial<PlatformFilters>): PlatformFilters {
 }
 
 describe("KST date helpers", () => {
-  it("rolls over the KST calendar day at 15:00 UTC", () => {
+  it("rolls over the KST calendar day at 15:00 UTC and formats event context", () => {
     const beforeMidnight = Date.UTC(2026, 11, 30, 14, 59, 59); // 2026-12-30 23:59:59 KST
     const atMidnight = Date.UTC(2026, 11, 30, 15, 0, 0); // 2026-12-31 00:00:00 KST
 
@@ -47,6 +48,14 @@ describe("KST date helpers", () => {
     assert.equal(kstDayStart(atMidnight), atMidnight);
     assert.equal(kstDayStart(beforeMidnight) + 24 * 60 * 60 * 1000, atMidnight);
     assert.equal(formatDateLong(atMidnight), "2026. 12. 31. (목)");
+    assert.equal(
+      eventAccessibleContext(atMidnight, "published"),
+      "2026. 12. 31. (목) 00:00 KST · 게시됨",
+    );
+    assert.equal(
+      eventAccessibleContext(Date.UTC(2026, 11, 31, 1, 30, 0), "scheduled"),
+      "2026. 12. 31. (목) 10:30 KST · 예약됨",
+    );
   });
 
   it("starts weeks on Monday and rolls over a year boundary", () => {

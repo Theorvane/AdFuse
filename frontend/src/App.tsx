@@ -374,19 +374,16 @@ export function App() {
       timeoutId = window.setTimeout(scheduleNextMidnight, msUntilNextKstMidnight(observed) + 50);
     };
     scheduleNextMidnight();
-    const refreshOnResume = () => {
-      scheduleNextMidnight();
-    };
     const refreshOnVisibility = () => {
       if (document.visibilityState === "visible") scheduleNextMidnight();
     };
-    window.addEventListener("focus", refreshOnResume);
-    window.addEventListener("pageshow", refreshOnResume);
+    window.addEventListener("focus", scheduleNextMidnight);
+    window.addEventListener("pageshow", scheduleNextMidnight);
     document.addEventListener("visibilitychange", refreshOnVisibility);
     return () => {
       window.clearTimeout(timeoutId);
-      window.removeEventListener("focus", refreshOnResume);
-      window.removeEventListener("pageshow", refreshOnResume);
+      window.removeEventListener("focus", scheduleNextMidnight);
+      window.removeEventListener("pageshow", scheduleNextMidnight);
       document.removeEventListener("visibilitychange", refreshOnVisibility);
     };
   }, []);

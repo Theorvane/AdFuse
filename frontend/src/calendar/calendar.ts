@@ -232,6 +232,11 @@ export function formatKstDateTime(ms: number): string {
   return `${formatDateLong(ms)} ${pad2(parts.hour)}:${pad2(parts.minute)} KST`;
 }
 
+/** Full KST context appended after an event's visible label for assistive technology. */
+export function eventAccessibleContext(ms: number, status: JobStatus): string {
+  return `${formatKstDateTime(ms)} · ${STATUS_LABELS[status]}`;
+}
+
 export function formatKstShort(ms: number): string {
   const parts = kstParts(ms);
   return `${pad2(parts.month)}. ${pad2(parts.day)}. ${pad2(parts.hour)}:${pad2(parts.minute)}`;

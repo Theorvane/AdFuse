@@ -1174,7 +1174,6 @@ textarea {
 
 .cal-month-cell.is-outside .cal-month-day {
   color: var(--tv-fg-muted);
-  opacity: 0.65;
 }
 
 .cal-month-cell.is-today {
