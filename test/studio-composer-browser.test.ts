@@ -125,6 +125,8 @@ async function launchBrowser(chromePath: string, profileDir: string): Promise<Br
     "--disable-dev-shm-usage",
     "--disable-background-networking",
     "--disable-extensions",
+    "--no-first-run",
+    "--no-default-browser-check",
     "--mute-audio",
     "--no-proxy-server",
     "--proxy-bypass-list=*",
@@ -136,8 +138,9 @@ async function launchBrowser(chromePath: string, profileDir: string): Promise<Br
   }
   args.push("about:blank");
   const proc = spawn(chromePath, args, { stdio: "ignore" });
+  const closed = new Promise<void>((resolve) => proc.once("close", () => resolve()));
   let target: { readonly webSocketDebuggerUrl?: string } | null = null;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  for (let attempt = 0; attempt < 200 && proc.exitCode === null; attempt += 1) {
     await sleep(100);
     try {
       const response = await fetch(`http://127.0.0.1:${port}/json/list`);
@@ -156,6 +159,7 @@ async function launchBrowser(chromePath: string, profileDir: string): Promise<Br
   }
   if (target?.webSocketDebuggerUrl === undefined) {
     proc.kill("SIGKILL");
+    await closed;
     throw new Error("Chromium DevTools target did not start");
   }
   const ws = new WebSocket(target.webSocketDebuggerUrl);
@@ -254,7 +258,11 @@ async function launchBrowser(chromePath: string, profileDir: string): Promise<Br
     } catch {
       // Socket is already closed.
     }
-    proc.kill("SIGKILL");
+    // Browser.close acknowledges the request before Chrome finishes writing
+    // its profile. Wait for exit before the test removes the temporary directory.
+    const forceClose = setTimeout(() => proc.kill("SIGKILL"), 2000);
+    await closed;
+    clearTimeout(forceClose);
   }
   return { send, evaluate, key, viewport, navigate, close, events };
 }
@@ -298,7 +306,7 @@ describe("composer Chromium keyboard regressions", () => {
       await vite?.close();
       await apiServer?.close();
       db?.close();
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
     });
 
     db = openStudioDatabase(join(dir, "studio.sqlite"));
