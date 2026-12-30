@@ -57,6 +57,7 @@ import {
   createComposerFlow,
   draftFormMatchesDraft,
   focusComposerTriggerOnClose,
+  isComposerBusy,
   restoreComposerFocusIfUnclaimed,
   shouldConfirmDraftSwitch,
 } from "./composer-flow.ts";
@@ -131,9 +132,11 @@ export function Composer({ client, workspaceId }: ComposerProps) {
   const reapplyTriggerRef = useRef<HTMLButtonElement>(null);
   const reapplyFocusPendingRef = useRef(false);
   const [pendingDraftId, setPendingDraftId] = useState<string | null>(null);
-  const draftRadioRefs = useRef(new Map<string, HTMLButtonElement>());
-  const draftSwitchTargetRef = useRef<string | null>(null);
+  const checkedDraftRef = useRef<HTMLButtonElement>(null);
+  const selection = snapshot.pendingSelection ?? snapshot.composerState;
   const activeDraftId = snapshot.activeDraft?.id ?? null;
+  const checkedDraftId = selection?.activeDraftId ?? activeDraftId;
+  const busy = isComposerBusy(snapshot);
 
   useEffect(() => {
     flow.activate();
@@ -154,58 +157,35 @@ export function Composer({ client, workspaceId }: ComposerProps) {
     );
   });
 
+  // A rejected write rolls the checked value back. Only follow that rollback
+  // if focus is still on the rejected radio, never after the user has left.
   useEffect(() => {
-    const target = draftSwitchTargetRef.current;
-    if (target === null || activeDraftId !== target) return;
-    draftSwitchTargetRef.current = null;
-    const item = draftRadioRefs.current.get(target);
-    if (item !== undefined && !item.disabled) item.focus({ preventScroll: true });
-  }, [activeDraftId]);
+    if (!snapshot.stateProblem) return;
+    const focused = document.activeElement;
+    if (!focused?.matches('#view-composer [role="radio"][aria-checked="false"]')) return;
+    focused
+      .closest('[role="radiogroup"]')
+      ?.querySelector<HTMLButtonElement>('[role="radio"][aria-checked="true"]')
+      ?.focus({ preventScroll: true });
+  }, [snapshot.stateProblem]);
 
-  const busy =
-    snapshot.loading ||
-    snapshot.creating ||
-    snapshot.savingDraft ||
-    snapshot.reapplyingBrand ||
-    snapshot.savingState ||
-    snapshot.draftReloading ||
-    snapshot.stateReloading ||
-    snapshot.loadProblem !== null;
-  const selectionBusy =
-    snapshot.loading ||
-    snapshot.creating ||
-    snapshot.savingDraft ||
-    snapshot.reapplyingBrand ||
-    snapshot.draftReloading ||
-    snapshot.stateReloading ||
-    snapshot.loadProblem !== null;
+  // Keep each checked item in the tab order while the single write is in flight.
+  function selectionDisabled(checked: boolean): boolean {
+    return busy && !(snapshot.pendingSelection !== null && checked);
+  }
+
   const selectedSourceId = snapshot.sources.some((source) => source.id === sourceId)
     ? sourceId
     : (snapshot.sources[0]?.id ?? "");
 
-  function focusDraftRadio(draftId: string | null): void {
-    if (draftId === null) return;
-    const item = draftRadioRefs.current.get(draftId);
-    if (item !== undefined && !item.disabled) item.focus({ preventScroll: true });
-  }
-
-  function commitDraftSwitch(draftId: string): void {
-    draftSwitchTargetRef.current = draftId;
-    void flow.selectDraft(draftId).then((succeeded) => {
-      if (succeeded || draftSwitchTargetRef.current !== draftId) return;
-      draftSwitchTargetRef.current = null;
-      focusDraftRadio(snapshot.activeDraft?.id ?? null);
-    });
-  }
-
   function requestDraftSelection(draftId: string): void {
-    if (draftId === activeDraftId) return;
+    if (isComposerBusy(flow.getSnapshot()) || draftId === activeDraftId) return;
     if (!snapshot.drafts.some((draft) => draft.id === draftId)) return;
     if (shouldConfirmDraftSwitch(snapshot.activeDraft, snapshot.draftForm, draftId)) {
       setPendingDraftId(draftId);
       return;
     }
-    commitDraftSwitch(draftId);
+    void flow.selectDraft(draftId);
   }
 
   async function handleCreate(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -249,10 +229,9 @@ export function Composer({ client, workspaceId }: ComposerProps) {
   }
 
   function renderActiveDraft(draft: StoryboardDraft, form: StoryboardDraftInput) {
-    const composerState = snapshot.composerState;
-    const previewFormat: DeliveryFormat = composerState?.previewFormat ?? "9:16";
-    const previewChannel: StoryChannel = composerState?.previewChannel ?? "youtube";
-    const selectedRole: StoryboardSceneRole = composerState?.selectedSceneRole ?? "hook";
+    const previewFormat: DeliveryFormat = selection?.previewFormat ?? "9:16";
+    const previewChannel: StoryChannel = selection?.previewChannel ?? "youtube";
+    const selectedRole: StoryboardSceneRole = selection?.selectedSceneRole ?? "hook";
     const selectedScene =
       form.scenes.find((scene) => scene.role === selectedRole) ?? form.scenes[0];
     if (selectedScene === undefined) return null;
@@ -561,7 +540,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                           <RadioGroupItem
                             aria-label={`${roleLabel} 장면 미리보기`}
                             className="scene-radio"
-                            disabled={selectionBusy}
+                            disabled={selectionDisabled(selectedScene.role === scene.role)}
                             id={`scene-preview-${scene.role}`}
                             value={scene.role}
                           />
@@ -764,7 +743,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                   >
                     <RadioGroupItem
                       className="choice-radio"
-                      disabled={selectionBusy}
+                      disabled={selectionDisabled(previewFormat === format)}
                       id={`composer-format-${format.replace(":", "-")}`}
                       value={format}
                     />
@@ -796,7 +775,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                   >
                     <RadioGroupItem
                       className="choice-radio"
-                      disabled={selectionBusy}
+                      disabled={selectionDisabled(previewChannel === channel)}
                       id={`composer-channel-${channel}`}
                       value={channel}
                     />
@@ -1066,20 +1045,17 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                   aria-labelledby="composer-draft-picker-label"
                   className="draft-list"
                   onValueChange={requestDraftSelection}
-                  value={activeDraftId ?? ""}
+                  value={checkedDraftId ?? ""}
                 >
                   {snapshot.drafts.map((draft) => {
-                    const active = activeDraftId === draft.id;
+                    const active = checkedDraftId === draft.id;
                     return (
                       <div className={`draft-option${active ? " is-selected" : ""}`} key={draft.id}>
                         <RadioGroupItem
                           className="choice-radio"
-                          disabled={selectionBusy}
+                          disabled={selectionDisabled(active)}
                           id={`composer-draft-${draft.id}`}
-                          ref={(node) => {
-                            if (node !== null) draftRadioRefs.current.set(draft.id, node);
-                            else draftRadioRefs.current.delete(draft.id);
-                          }}
+                          ref={active ? checkedDraftRef : null}
                           value={draft.id}
                         />
                         <Label
@@ -1107,8 +1083,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                 className="dialog-panel"
                 onCloseAutoFocus={(event) => {
                   event.preventDefault();
-                  if (draftSwitchTargetRef.current !== null) return;
-                  focusDraftRadio(activeDraftId);
+                  checkedDraftRef.current?.focus({ preventScroll: true });
                 }}
               >
                 <AlertDialogTitle>저장되지 않은 변경이 있습니다.</AlertDialogTitle>
@@ -1125,7 +1100,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                     onClick={() => {
                       const target = pendingDraftId;
                       setPendingDraftId(null);
-                      if (target !== null) commitDraftSwitch(target);
+                      if (target !== null) void flow.selectDraft(target);
                     }}
                     type="button"
                   >

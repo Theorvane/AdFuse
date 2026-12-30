@@ -182,7 +182,7 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
 
     const composer = source(COMPOSER);
     assert.match(composer, /aria-label=\{`\$\{roleLabel\} 장면 미리보기`\}/);
-    assert.match(composer, /disabled=\{selectionBusy\}/);
+    assert.equal(composer.match(/disabled=\{selectionDisabled\(/g)?.length, 4);
     assert.match(composer, /shouldConfirmDraftSwitch/);
     assert.match(composer, /변경 버리고 전환/);
   });

@@ -211,8 +211,8 @@ async function launchBrowser(chromePath: string, profileDir: string): Promise<Br
     return (result.result as { readonly value?: unknown } | undefined)?.value;
   }
   async function key(name: string): Promise<void> {
-    const code =
-      name === "ArrowRight" ? 39 : name === "ArrowLeft" ? 37 : name === "Escape" ? 27 : 0;
+    const codes: Record<string, number> = { ArrowRight: 39, ArrowLeft: 37, Escape: 27, Tab: 9 };
+    const code = codes[name] ?? 0;
     await send("Input.dispatchKeyEvent", {
       type: "keyDown",
       key: name,
@@ -423,6 +423,36 @@ describe("composer Chromium keyboard regressions", () => {
       await waitFor(`document.readyState === "complete"`, "document ready");
     }
 
+    // Hold actual POST responses until the test has exercised the in-flight UI.
+    await send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `
+        const originalFetch = window.fetch.bind(window);
+        window.writes = [];
+        window.fetch = async (url, init) => {
+          if (init?.method !== "POST") return originalFetch(url, init);
+          window.writes.push(String(url));
+          const response = await originalFetch(url, init);
+          if (String(url).endsWith("/composer")) {
+            await new Promise(resolve => { window.releaseSelection = resolve; });
+          }
+          return response;
+        };
+      `,
+    });
+    let writes = 0;
+    async function waitForSelection(): Promise<void> {
+      await waitFor('typeof window.releaseSelection === "function"', "held selection response");
+      assert.equal(await evaluate("window.writes.length"), ++writes);
+    }
+    async function settleSelection(): Promise<void> {
+      await evaluate("window.releaseSelection(); delete window.releaseSelection");
+      await waitFor(
+        'document.getElementById("composer-draft-name")?.disabled === false',
+        "selection settled",
+      );
+      assert.equal(await evaluate("window.writes.length"), writes);
+    }
+
     await go("#/composer");
     await waitFor(
       `document.getElementById(${q(`composer-draft-${activeDraft.id}`)}) !== null && document.getElementById(${q(`composer-draft-${otherDraft.id}`)}) !== null && !!document.getElementById("composer-draft-name")`,
@@ -436,6 +466,8 @@ describe("composer Chromium keyboard regressions", () => {
       `document.body.textContent?.includes("저장되지 않은 변경") === true`,
       "dirty indicator",
     );
+    await setInput("scene-hook-title", "Unsaved scene");
+    await setInput("copy-youtube-title", "Unsaved channel copy");
     const stateBeforeConfirm = await api<{ readonly composerState: ComposerStateSummary }>(
       "/api/workspaces/growth/composer",
     );
@@ -455,13 +487,22 @@ describe("composer Chromium keyboard regressions", () => {
       if (cancelWith === "Escape") await key("Escape");
       else await clickDialogButton(cancelWith);
       await waitFor(`document.querySelector('[role="alertdialog"]') === null`, "dialog closed");
-      await sleep(100);
+      await waitFor(`document.activeElement?.id === ${q(activeRadioId)}`, "cancel focus");
       assert.equal(await checkedId("composer-draft-"), activeRadioId);
       assert.equal(await activeElementId(), activeRadioId);
       assert.equal(
         await evaluate(`document.getElementById("composer-draft-name")?.value`),
         "Unsaved Regression Draft",
       );
+      assert.equal(
+        await evaluate('document.getElementById("scene-hook-title").value'),
+        "Unsaved scene",
+      );
+      assert.equal(
+        await evaluate('document.getElementById("copy-youtube-title").value'),
+        "Unsaved channel copy",
+      );
+      assert.equal(await evaluate("window.writes.length"), 0);
       const afterCancel = await api<{ readonly composerState: ComposerStateSummary }>(
         "/api/workspaces/growth/composer",
       );
@@ -472,7 +513,19 @@ describe("composer Chromium keyboard regressions", () => {
       assert.equal(afterCancel.composerState.revision, stateBeforeConfirm.composerState.revision);
     }
 
-    // Explicit confirmation switches drafts and keeps focus on the selected draft radio.
+    // A pending preview change must not offer a confirmation that the write lock will reject.
+    const otherRadioId = `composer-draft-${otherDraft.id}`;
+    await focusRadio("composer-format-9-16");
+    await key("ArrowRight");
+    await waitForSelection();
+    await focusRadio(activeRadioId);
+    await key("ArrowRight");
+    await evaluate(`document.getElementById(${q(otherRadioId)}).click()`);
+    assert.equal(await evaluate('document.querySelector("[role=alertdialog]") === null'), true);
+    assert.equal(await activeElementId(), activeRadioId);
+    await settleSelection();
+
+    // Confirmation moves focus when the dialog closes, before the switch settles.
     await focusRadio(activeRadioId);
     await key("ArrowRight");
     await waitFor(
@@ -480,7 +533,11 @@ describe("composer Chromium keyboard regressions", () => {
       "dirty draft dialog confirm",
     );
     await clickDialogButton("변경 버리고 전환");
-    const otherRadioId = `composer-draft-${otherDraft.id}`;
+    await waitForSelection();
+    await waitFor('document.querySelector("[role=alertdialog]") === null', "confirmation closed");
+    await waitFor(`document.activeElement?.id === ${q(otherRadioId)}`, "pending switch focus");
+    assert.equal(await checkedId("composer-draft-"), otherRadioId);
+    await settleSelection();
     await waitFor(
       `Array.from(document.querySelectorAll('[id^="composer-draft-"]')).find((el) => el.getAttribute('aria-checked') === 'true')?.id === ${q(otherRadioId)} && document.activeElement?.id === ${q(otherRadioId)}`,
       "confirmed draft focus",
@@ -490,23 +547,15 @@ describe("composer Chromium keyboard regressions", () => {
       otherDraft.name,
     );
 
-    // Clean drafts switch on consecutive arrows with focus retained.
-    for (let step = 0; step < 2; step += 1) {
-      const before = await checkedId("composer-draft-");
-      assert.ok(before !== null);
-      if (before === null) return;
-      const expected = before === otherRadioId ? activeRadioId : otherRadioId;
-      await focusRadio(before);
-      await key("ArrowRight");
-      await waitFor(
-        `Array.from(document.querySelectorAll('[id^="composer-draft-"]')).find((el) => el.getAttribute('aria-checked') === 'true')?.id === ${q(expected)} && document.activeElement?.id === ${q(expected)}`,
-        "clean draft arrow focus",
-      );
-      assert.equal(await activeElementId(), expected);
-    }
+    const switched = await api<{ readonly composerState: ComposerStateSummary }>(
+      "/api/workspaces/growth/composer",
+    );
+    assert.equal(switched.composerState.activeDraftId, otherDraft.id);
+    assert.equal(switched.composerState.revision, stateBeforeConfirm.composerState.revision + 2);
+    assert.deepEqual(await api("/api/workspaces/growth/drafts"), draftsBody);
 
-    // Format, channel and scene radio selections keep focus across consecutive arrows.
     const groups = [
+      { prefix: "composer-draft-", label: "draft", ids: [activeRadioId, otherRadioId] },
       {
         prefix: "composer-format-",
         label: "format",
@@ -543,14 +592,64 @@ describe("composer Chromium keyboard regressions", () => {
         const expected = ids[(index + 1) % ids.length];
         assert.ok(expected !== undefined);
         if (expected === undefined) return;
-        await focusRadio(before);
+        if (step === 0) await focusRadio(before);
         await key("ArrowRight");
+        await waitForSelection();
+        await key("ArrowRight");
+        assert.equal(await activeElementId(), expected, `${group.label} pending focus`);
+        assert.equal(await checkedId(group.prefix), expected, `${group.label} pending selection`);
+        await settleSelection();
         await waitFor(
           `Array.from(document.querySelectorAll('[id^=${q(group.prefix)}]')).find((el) => el.getAttribute('aria-checked') === 'true')?.id === ${q(expected)} && document.activeElement?.id === ${q(expected)}`,
           `${group.label} arrow ${step + 1}`,
         );
         assert.equal(await activeElementId(), expected, `${group.label} focus retained`);
       }
+    }
+
+    async function tabOutOfDrafts(): Promise<void> {
+      await key("Tab");
+      assert.equal(
+        await evaluate(
+          `document.activeElement !== document.body && !document.activeElement.closest(".draft-list")`,
+        ),
+        true,
+      );
+      await evaluate("window.tabTarget = document.activeElement; void 0");
+    }
+    await focusRadio(otherRadioId);
+    await key("ArrowRight");
+    await waitForSelection();
+    await tabOutOfDrafts();
+    await settleSelection();
+    assert.equal(await checkedId("composer-draft-"), activeRadioId);
+    assert.equal(await evaluate("document.activeElement === window.tabTarget"), true);
+
+    // A competing client advances the revision. The rejected choice should roll
+    // back with its focus, unless Tab has already moved focus out of the group.
+    await api("/api/workspaces/growth/composer", {
+      method: "POST",
+      body: JSON.stringify({
+        expectedRevision: stateBeforeConfirm.composerState.revision + writes,
+        input: {
+          activeDraftId: activeDraft.id,
+          previewFormat: "9:16",
+          previewChannel: "youtube",
+          selectedSceneRole: "hook",
+        },
+      }),
+    });
+    for (const tabAway of [false, true]) {
+      await focusRadio(activeRadioId);
+      await key("ArrowRight");
+      await waitForSelection();
+      assert.equal(await checkedId("composer-draft-"), otherRadioId);
+      if (tabAway) await tabOutOfDrafts();
+      await settleSelection();
+      assert.equal(await checkedId("composer-draft-"), activeRadioId);
+      if (tabAway)
+        assert.equal(await evaluate("document.activeElement === window.tabTarget"), true);
+      else await waitFor(`document.activeElement?.id === ${q(activeRadioId)}`, "rollback focus");
     }
 
     // Scene preview radios expose four distinct accessible names in Chromium's accessibility tree.

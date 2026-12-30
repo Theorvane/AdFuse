@@ -373,7 +373,7 @@ describe("composer flow async coordination", () => {
     assert.equal(flow.getSnapshot().draftNotice, "최신 브랜드 스냅샷을 재적용했습니다.");
 
     const selectingFormat = flow.selectPreviewFormat("4:5");
-    assert.equal(flow.getSnapshot().savingState, true);
+    assert.equal(flow.getSnapshot().pendingSelection?.previewFormat, "4:5");
     assert.deepEqual(controlled.stateSaves[0]?.input, {
       activeDraftId: createdDraft.id,
       previewFormat: "4:5",
@@ -466,6 +466,32 @@ describe("composer flow async coordination", () => {
     assert.equal(recovered.draftNotice, "최신 스토리보드를 불러왔습니다. 다시 편집해 주세요.");
   });
 
+  it("locks competing choices and keeps edits until a draft switch commits", async () => {
+    const active = draft();
+    const other = draft({ id: "other-draft", name: "Other draft" });
+    const initial = composerState({ activeDraftId: active.id });
+    const { controlled, flow } = await loadedFlow({ drafts: [active, other], state: initial });
+    flow.updateDraftName("Local edit");
+    const preview = flow.selectPreviewFormat("16:9");
+    assert.equal(await flow.selectDraft(other.id), false);
+    assert.equal(await flow.selectSceneRole("demo"), false);
+    assert.equal(await flow.selectPreviewChannel("instagram"), false);
+    assert.equal(controlled.stateSaves.length, 1);
+    const saved = { ...initial, previewFormat: "16:9" as const, revision: 2 };
+    controlled.stateSaves[0]?.deferred.resolve(saved);
+    assert.equal(await preview, true);
+    const switching = flow.selectDraft(other.id);
+    assert.equal(controlled.stateSaves[1]?.expectedRevision, 2);
+    assert.equal(flow.getSnapshot().pendingSelection?.activeDraftId, other.id);
+    assert.equal(flow.getSnapshot().draftForm?.name, "Local edit");
+    assert.equal(flow.getSnapshot().draftFormBaseRevision, active.revision);
+    controlled.stateSaves[1]?.deferred.resolve({ ...saved, activeDraftId: other.id, revision: 3 });
+    assert.equal(await switching, true);
+    assert.equal(flow.getSnapshot().pendingSelection, null);
+    assert.equal(flow.getSnapshot().draftForm?.name, other.name);
+    assert.equal(flow.getSnapshot().composerState?.previewFormat, "16:9");
+  });
+
   it("keeps selection state conflict feedback until composer state reload succeeds", async () => {
     const active = draft();
     const { controlled, flow } = await loadedFlow({
@@ -477,6 +503,7 @@ describe("composer flow async coordination", () => {
       new StudioClientError("conflict", "Composer state changed elsewhere"),
     );
     assert.equal(await selecting, false);
+    assert.equal(flow.getSnapshot().pendingSelection, null);
     assert.equal(flow.getSnapshot().stateProblem?.code, "conflict");
     assert.equal(flow.getSnapshot().composerState?.previewFormat, "9:16");
 
@@ -941,7 +968,7 @@ describe("composer flow async coordination", () => {
     const format: DeliveryFormat = "4:5";
     const channel: StoryChannel = "instagram";
     const formatSelection = returning.selectPreviewFormat(format);
-    assert.equal(returning.getSnapshot().savingState, true);
+    assert.equal(returning.getSnapshot().pendingSelection?.previewFormat, format);
     assert.deepEqual(controlled.stateSaves[1]?.input, {
       activeDraftId: active.id,
       previewFormat: "4:5",
