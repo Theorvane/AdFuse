@@ -114,8 +114,8 @@ export function createStudioService(db: DatabaseSync): StudioService {
 
       const values = {
         kind: input.kind,
-        url: input.url ?? null,
-        title: input.title ?? null,
+        url: input.url === undefined ? null : input.url,
+        title: input.title === undefined ? null : input.title,
         content,
         provenance,
       };

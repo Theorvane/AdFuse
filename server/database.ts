@@ -205,10 +205,16 @@ export interface StudioSourceUpdate {
 }
 
 export function updateStudioSource(db: DatabaseSync, update: StudioSourceUpdate): Source | null {
+  // Revision-checked metadata edits keep the previous provenance while the
+  // normalized content is unchanged; replacing content applies the new origin.
   const result = db
     .prepare(
       `UPDATE sources
-       SET kind = ?, url = ?, title = ?, content = ?, provenance = ?, revision = revision + 1, updated_at = ?
+       SET kind = ?, url = ?, title = ?,
+           provenance = CASE WHEN content = ? THEN provenance ELSE ? END,
+           content = ?,
+           revision = revision + 1,
+           updated_at = ?
        WHERE id = ? AND workspace_id = ? AND revision = ?`,
     )
     .run(
@@ -217,6 +223,7 @@ export function updateStudioSource(db: DatabaseSync, update: StudioSourceUpdate)
       update.title,
       update.content,
       update.provenance,
+      update.content,
       update.updatedAt,
       update.sourceId,
       update.workspaceId,

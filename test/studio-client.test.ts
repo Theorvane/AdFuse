@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createStudioClient, StudioClientError } from "../frontend/src/sources/client.ts";
-import type { Source } from "../src/studio.ts";
+import type { SaveSourceOptions, Source } from "../src/studio.ts";
 
 interface RecordedCall {
   readonly url: string;
@@ -220,6 +220,67 @@ describe("StudioClient contract", () => {
         assert.equal(error.code, "unavailable");
         return true;
       },
+    );
+  });
+
+  it("rejects edit responses with mismatched ids or unexpected revisions", async () => {
+    const input = { kind: "manual" as const, content: "Facts" };
+    const invalidEdits: Array<{ readonly payload: unknown; readonly options: SaveSourceOptions }> =
+      [
+        {
+          payload: { source: source({ id: "src_other", revision: 2 }) },
+          options: { sourceId: "src_edited", expectedRevision: 1 },
+        },
+        {
+          payload: { source: source({ id: "src_edited", revision: 1 }) },
+          options: { sourceId: "src_edited", expectedRevision: 1 },
+        },
+        {
+          payload: { source: source({ id: "src_edited", revision: 3 }) },
+          options: { sourceId: "src_edited", expectedRevision: 1 },
+        },
+        {
+          payload: { source: source({ id: "src_edited", revision: 2 }) },
+          options: { sourceId: "src_edited" },
+        },
+        {
+          payload: { source: source({ id: "src_edited", revision: 2 }) },
+          options: { expectedRevision: 1 },
+        },
+        {
+          payload: { source: source({ id: "src_edited", workspaceId: "launch", revision: 2 }) },
+          options: { sourceId: "src_edited", expectedRevision: 1 },
+        },
+      ];
+
+    for (const invalid of invalidEdits) {
+      const stub = createFetchStub([jsonResponse(200, invalid.payload)]);
+      const client = createStudioClient({
+        fetch: stub.fetchFn,
+        documentBase: "http://127.0.0.1:4173/",
+      });
+      await assert.rejects(
+        async () => await client.saveSource("growth", input, invalid.options),
+        (error: unknown) => {
+          assert.ok(error instanceof StudioClientError);
+          assert.equal(error.code, "unavailable");
+          return true;
+        },
+      );
+    }
+
+    const edited = source({ id: "src_edited", revision: 2, title: "Edited" });
+    const validStub = createFetchStub([jsonResponse(200, { source: edited })]);
+    const validClient = createStudioClient({
+      fetch: validStub.fetchFn,
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    assert.deepEqual(
+      await validClient.saveSource("growth", input, {
+        sourceId: "src_edited",
+        expectedRevision: 1,
+      }),
+      edited,
     );
   });
 

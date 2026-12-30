@@ -223,6 +223,123 @@ describe("studio source service", () => {
     }
   });
 
+  it("preserves sample and demo provenance on metadata edits and updates it for content replacement", (t) => {
+    const db = openStudioDatabase(createTempDatabasePath(t));
+    t.after(() => db.close());
+    const service = createStudioService(db);
+
+    const sample = service.saveSource("launch", {
+      input: {
+        kind: "webpage",
+        url: "https://example.com/sample",
+        title: "Sample Start",
+      },
+      useSample: true,
+    });
+    assert.equal(sample.ok, true);
+    if (!sample.ok) return;
+    assert.equal(sample.source.provenance, "explicit-sample");
+    assert.match(sample.source.content, /Explicit sample for webpage: Sample Start/);
+
+    const renamedSample = service.saveSource("launch", {
+      sourceId: sample.source.id,
+      expectedRevision: 1,
+      input: {
+        kind: "webpage",
+        url: sample.source.url,
+        title: "Sample Renamed",
+        content: `  ${sample.source.content}  `,
+      },
+    });
+    assert.equal(renamedSample.ok, true);
+    if (!renamedSample.ok) return;
+    assert.equal(renamedSample.source.revision, 2);
+    assert.equal(renamedSample.source.title, "Sample Renamed");
+    assert.equal(renamedSample.source.content, sample.source.content);
+    assert.equal(renamedSample.source.provenance, "explicit-sample");
+
+    const staleSample = service.saveSource("launch", {
+      sourceId: sample.source.id,
+      expectedRevision: 1,
+      input: {
+        kind: "webpage",
+        url: sample.source.url,
+        title: "Stale Rename",
+        content: "Stale overwrite must be rejected",
+      },
+    });
+    assert.equal(staleSample.ok, false);
+    if (!staleSample.ok) assert.equal(staleSample.code, "conflict");
+    const launchAfterStale = service.listSources("launch");
+    assert.equal(launchAfterStale.ok, true);
+    if (launchAfterStale.ok) {
+      const stored = launchAfterStale.sources.find((item) => item.id === sample.source.id);
+      assert.equal(stored?.revision, 2);
+      assert.equal(stored?.title, "Sample Renamed");
+      assert.equal(stored?.content, sample.source.content);
+      assert.equal(stored?.provenance, "explicit-sample");
+    }
+
+    const replacedSample = service.saveSource("launch", {
+      sourceId: sample.source.id,
+      expectedRevision: 2,
+      input: {
+        kind: "webpage",
+        url: sample.source.url,
+        title: "Sample Flattened",
+        content: "User replaced the sample facts",
+      },
+    });
+    assert.equal(replacedSample.ok, true);
+    if (!replacedSample.ok) return;
+    assert.equal(replacedSample.source.revision, 3);
+    assert.equal(replacedSample.source.provenance, "pasted");
+    assert.equal(replacedSample.source.content, "User replaced the sample facts");
+
+    const growthList = service.listSources("growth");
+    assert.equal(growthList.ok, true);
+    if (!growthList.ok) return;
+    const seed = growthList.sources.find((item) => item.id === "seed-growth-manual");
+    assert.ok(seed);
+    if (seed === undefined) return;
+    assert.equal(seed.provenance, "demo-seed");
+
+    const renamedSeed = service.saveSource("growth", {
+      sourceId: seed.id,
+      expectedRevision: 1,
+      input: { kind: "manual", title: "Renamed Demo Seed", content: seed.content },
+    });
+    assert.equal(renamedSeed.ok, true);
+    if (!renamedSeed.ok) return;
+    assert.equal(renamedSeed.source.revision, 2);
+    assert.equal(renamedSeed.source.title, "Renamed Demo Seed");
+    assert.equal(renamedSeed.source.content, seed.content);
+    assert.equal(renamedSeed.source.provenance, "demo-seed");
+
+    const replacedSeed = service.saveSource("growth", {
+      sourceId: seed.id,
+      expectedRevision: 2,
+      input: {
+        kind: "manual",
+        title: "Renamed Demo Seed",
+        content: "Replaced demo facts supplied by the user",
+      },
+    });
+    assert.equal(replacedSeed.ok, true);
+    if (!replacedSeed.ok) return;
+    assert.equal(replacedSeed.source.revision, 3);
+    assert.equal(replacedSeed.source.provenance, "pasted");
+    assert.equal(replacedSeed.source.content, "Replaced demo facts supplied by the user");
+
+    const staleSeed = service.saveSource("growth", {
+      sourceId: seed.id,
+      expectedRevision: 2,
+      input: { kind: "manual", title: "Stale Seed Edit", content: "Stale text" },
+    });
+    assert.equal(staleSeed.ok, false);
+    if (!staleSeed.ok) assert.equal(staleSeed.code, "conflict");
+  });
+
   it("isolates workspaces for reads, creates, and cross-workspace edits", (t) => {
     const db = openStudioDatabase(createTempDatabasePath(t));
     t.after(() => db.close());

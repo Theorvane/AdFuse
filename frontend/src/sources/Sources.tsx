@@ -15,30 +15,16 @@ import {
   Spinner,
   Textarea,
 } from "@theorvane/design-system";
-import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import type {
-  SaveSourceOptions,
-  Source,
-  SourceInput,
-  SourceKind,
-  SourceProvenance,
-  StudioErrorCode,
-  WorkspaceId,
-} from "../../../src/studio.ts";
+import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { Source, SourceKind, SourceProvenance, WorkspaceId } from "../../../src/studio.ts";
 import { formatKstDateTime } from "../calendar/calendar.ts";
-import { type StudioClient, StudioClientError } from "./client.ts";
+import type { StudioClient } from "./client.ts";
+import { createSourcesFlow } from "./sources-flow.ts";
 
 interface SourcesProps {
   readonly client: StudioClient;
   readonly workspaceId: WorkspaceId;
   readonly workspaceName: string;
-}
-
-interface Problem {
-  readonly code: StudioErrorCode;
-  readonly title: string;
-  readonly detail: string;
-  readonly issues: readonly string[];
 }
 
 const KIND_LABELS: Record<SourceKind, string> = {
@@ -53,184 +39,58 @@ const PROVENANCE_LABELS: Record<SourceProvenance, string> = {
   "demo-seed": "데모 시드",
 };
 
-function toProblem(error: unknown): Problem {
-  if (!(error instanceof StudioClientError)) {
-    return {
-      code: "unavailable",
-      title: "로컬 소스 서비스에 연결할 수 없습니다.",
-      detail: "서버가 실행 중인지 확인한 뒤 다시 시도해 주세요.",
-      issues: [],
-    };
-  }
-  if (error.code === "invalid") {
-    return {
-      code: "invalid",
-      title: "입력 내용을 확인해 주세요.",
-      detail: "서버 유효성 검사를 통과하지 못했습니다.",
-      issues: error.issues ?? [error.message],
-    };
-  }
-  if (error.code === "conflict") {
-    return {
-      code: "conflict",
-      title: "소스가 변경되었습니다.",
-      detail:
-        "다른 세션에서 먼저 수정되었거나 현재 워크스페이스에 없는 소스입니다. 최신 목록을 불러온 뒤 다시 편집해 주세요.",
-      issues: [],
-    };
-  }
-  return {
-    code: "unavailable",
-    title: "로컬 소스 서비스에 연결할 수 없습니다.",
-    detail: "서버가 실행 중인지 확인한 뒤 다시 시도해 주세요.",
-    issues: [],
-  };
-}
-
 function formatSourceTime(iso: string): string {
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? formatKstDateTime(ms) : iso;
 }
 
-function sortSources(sources: readonly Source[]): Source[] {
-  return [...sources].sort(
-    (left, right) =>
-      right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id),
-  );
-}
-
 export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
-  const [sources, setSources] = useState<Source[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadProblem, setLoadProblem] = useState<Problem | null>(null);
-  const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
-  const [expectedRevision, setExpectedRevision] = useState<number | null>(null);
-  const [kind, setKind] = useState<SourceKind>("webpage");
-  const [title, setTitle] = useState("");
-  const [url, setUrl] = useState("");
-  const [content, setContent] = useState("");
-  const [useSample, setUseSample] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [formProblem, setFormProblem] = useState<Problem | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [flow] = useState(() => createSourcesFlow(client, workspaceId));
+  const snapshot = useSyncExternalStore(flow.subscribe, flow.getSnapshot);
   const formHeadingRef = useRef<HTMLHeadingElement>(null);
-  const loadGenerationRef = useRef(0);
-
-  const loadSources = useCallback(async (): Promise<void> => {
-    loadGenerationRef.current += 1;
-    const generation = loadGenerationRef.current;
-    setLoading(true);
-    setLoadProblem(null);
-    try {
-      const list = await client.listSources(workspaceId);
-      if (loadGenerationRef.current !== generation) return;
-      setSources(sortSources(list));
-    } catch (error) {
-      if (loadGenerationRef.current !== generation) return;
-      setSources([]);
-      setLoadProblem(toProblem(error));
-    } finally {
-      if (loadGenerationRef.current === generation) setLoading(false);
-    }
-  }, [client, workspaceId]);
 
   useEffect(() => {
-    void loadSources();
+    flow.activate();
+    void flow.load();
     return () => {
-      loadGenerationRef.current += 1;
+      flow.dispose();
     };
-  }, [loadSources]);
+  }, [flow]);
 
-  function clearForm(): void {
-    setEditingSourceId(null);
-    setExpectedRevision(null);
-    setKind("webpage");
-    setTitle("");
-    setUrl("");
-    setContent("");
-    setUseSample(false);
-    setFormProblem(null);
-  }
+  const busy =
+    snapshot.loading ||
+    snapshot.submitting ||
+    snapshot.conflictReloading ||
+    snapshot.loadProblem !== null;
+  const conflictReloadBusy = snapshot.submitting || snapshot.conflictReloading;
+  const formTitle = snapshot.editing === null ? "새 소스 추가" : "소스 편집";
 
   function focusForm(): void {
     formHeadingRef.current?.scrollIntoView({ block: "start" });
     formHeadingRef.current?.focus({ preventScroll: true });
   }
 
-  function startCreate(): void {
-    clearForm();
-    setNotice(null);
-    focusForm();
+  function handleCreate(): void {
+    if (flow.startCreate()) focusForm();
   }
 
-  function startEdit(source: Source): void {
-    setEditingSourceId(source.id);
-    setExpectedRevision(source.revision);
-    setKind(source.kind);
-    setTitle(source.title ?? "");
-    setUrl(source.url ?? "");
-    setContent(source.content);
-    setUseSample(false);
-    setFormProblem(null);
-    setNotice(null);
-    focusForm();
+  function handleEdit(source: Source): void {
+    if (flow.startEdit(source)) focusForm();
   }
 
-  function cancelEdit(): void {
-    clearForm();
-    setNotice(null);
-    focusForm();
+  function handleCancel(): void {
+    if (flow.cancelEdit()) focusForm();
   }
 
-  function reloadAfterConflict(): void {
-    clearForm();
-    setNotice("최신 목록을 불러왔습니다. 다시 편집해 주세요.");
-    void loadSources();
-    focusForm();
+  async function handleConflictReload(): Promise<void> {
+    const succeeded = await flow.reloadAfterConflict();
+    if (succeeded) focusForm();
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (submitting) return;
-    setSubmitting(true);
-    setFormProblem(null);
-    setNotice(null);
-
-    const trimmedTitle = title.trim();
-    const trimmedUrl = url.trim();
-    const input: SourceInput = {
-      kind,
-      ...(trimmedTitle.length > 0 ? { title: trimmedTitle } : {}),
-      ...(trimmedUrl.length > 0 ? { url: trimmedUrl } : {}),
-      ...(content.trim().length > 0 ? { content } : {}),
-    };
-    const options: SaveSourceOptions = {
-      ...(editingSourceId === null || expectedRevision === null
-        ? {}
-        : { sourceId: editingSourceId, expectedRevision }),
-      ...(useSample ? { useSample: true } : {}),
-    };
-    const wasEditing = editingSourceId !== null;
-
-    try {
-      const saved = await client.saveSource(workspaceId, input, options);
-      setSources((current) =>
-        sortSources(
-          wasEditing
-            ? current.map((source) => (source.id === saved.id ? saved : source))
-            : [saved, ...current.filter((source) => source.id !== saved.id)],
-        ),
-      );
-      clearForm();
-      setNotice(wasEditing ? "소스를 수정했습니다." : "소스를 저장했습니다.");
-    } catch (error) {
-      setFormProblem(toProblem(error));
-    } finally {
-      setSubmitting(false);
-    }
+    await flow.submit();
   }
-
-  const formTitle = editingSourceId === null ? "새 소스 추가" : "소스 편집";
 
   return (
     <section className="view" id="view-sources" aria-labelledby="sources-title">
@@ -253,7 +113,7 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
           <Badge className="badge-demo" variant="neutral">
             {workspaceName} · LOCAL SQLITE
           </Badge>
-          <Button onClick={startCreate} size="sm" variant="secondary">
+          <Button disabled={busy} onClick={handleCreate} size="sm" variant="secondary">
             <span aria-hidden="true">+</span> 새 소스 추가
           </Button>
         </div>
@@ -261,19 +121,19 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
 
       <div className="sources-grid">
         <div className="sources-main">
-          {loading ? (
+          {snapshot.loading ? (
             <div aria-live="polite" aria-busy="true" className="panel source-state" role="status">
               <Spinner label="소스를 불러오는 중" />
               <p>소스를 불러오는 중…</p>
             </div>
-          ) : loadProblem !== null ? (
+          ) : snapshot.loadProblem !== null ? (
             <div className="panel source-state">
-              <Alert role="alert" title={loadProblem.title} variant="danger">
-                <p>{loadProblem.detail}</p>
+              <Alert role="alert" title={snapshot.loadProblem.title} variant="danger">
+                <p>{snapshot.loadProblem.detail}</p>
                 <div className="source-alert-actions">
                   <Button
                     onClick={() => {
-                      void loadSources();
+                      void flow.load();
                     }}
                     size="sm"
                     type="button"
@@ -284,11 +144,11 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
                 </div>
               </Alert>
             </div>
-          ) : sources.length === 0 ? (
+          ) : snapshot.sources.length === 0 ? (
             <div className="panel offline-panel">
               <EmptyState
                 action={
-                  <Button onClick={startCreate} size="sm" variant="primary">
+                  <Button disabled={busy} onClick={handleCreate} size="sm" variant="primary">
                     첫 소스 추가
                   </Button>
                 }
@@ -299,7 +159,7 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
             </div>
           ) : (
             <div className="source-list">
-              {sources.map((source) => (
+              {snapshot.sources.map((source) => (
                 <article className="panel source-card" key={source.id}>
                   <div className="source-card-head">
                     <div className="source-card-copy">
@@ -319,7 +179,8 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
                     </div>
                     <Button
                       aria-label={`소스 편집: ${source.title ?? KIND_LABELS[source.kind]}`}
-                      onClick={() => startEdit(source)}
+                      disabled={busy}
+                      onClick={() => handleEdit(source)}
                       size="sm"
                       type="button"
                       variant="secondary"
@@ -349,27 +210,27 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
           <div className="panel-head">
             <div>
               <span className="panel-kicker">
-                {editingSourceId === null ? "ADD SOURCE" : "EDIT SOURCE"}
+                {snapshot.editing === null ? "ADD SOURCE" : "EDIT SOURCE"}
               </span>
               <h2 className="panel-title" id="source-form-title" ref={formHeadingRef} tabIndex={-1}>
                 {formTitle}
               </h2>
             </div>
-            {editingSourceId !== null ? (
-              <Badge variant="neutral">r{expectedRevision ?? 0}</Badge>
+            {snapshot.editing !== null ? (
+              <Badge variant="neutral">r{snapshot.editing.expectedRevision}</Badge>
             ) : null}
           </div>
 
           <form className="source-form" noValidate onSubmit={handleSubmit}>
             <Field id="source-kind" label="소스 유형" required>
               <Select
-                disabled={submitting}
+                disabled={busy}
                 onValueChange={(value) => {
                   if (value === "webpage" || value === "app" || value === "manual") {
-                    setKind(value);
+                    flow.updateDraft("kind", value);
                   }
                 }}
-                value={kind}
+                value={snapshot.draft.kind}
               >
                 <SelectTrigger id="source-kind">
                   <SelectValue />
@@ -385,11 +246,11 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
             <Field id="source-title" label="제목 (선택)">
               <Input
                 autoComplete="off"
-                disabled={submitting}
+                disabled={busy}
                 maxLength={200}
-                onChange={(event) => setTitle(event.target.value)}
+                onChange={(event) => flow.updateDraft("title", event.target.value)}
                 placeholder="예: Theorvane 랜딩 페이지"
-                value={title}
+                value={snapshot.draft.title}
               />
             </Field>
 
@@ -400,12 +261,12 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
             >
               <Input
                 autoComplete="off"
-                disabled={submitting}
+                disabled={busy}
                 inputMode="url"
                 maxLength={2048}
-                onChange={(event) => setUrl(event.target.value)}
+                onChange={(event) => flow.updateDraft("url", event.target.value)}
                 placeholder="https://example.com/product"
-                value={url}
+                value={snapshot.draft.url}
               />
             </Field>
 
@@ -415,70 +276,87 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
               label="붙여넣은 텍스트 · 사실"
             >
               <Textarea
-                disabled={submitting}
+                disabled={busy}
                 maxLength={200000}
-                onChange={(event) => setContent(event.target.value)}
+                onChange={(event) => flow.updateDraft("content", event.target.value)}
                 placeholder="제품 특징, 가격, 대상 고객, CTA 등 검증된 사실을 붙여넣으세요."
                 rows={7}
-                value={content}
+                value={snapshot.draft.content}
               />
             </Field>
 
             <div className="source-check-row">
               <Checkbox
-                checked={useSample}
-                disabled={submitting}
+                checked={snapshot.draft.useSample}
+                disabled={busy}
                 id="source-use-sample"
-                onCheckedChange={(checked) => setUseSample(checked === true)}
+                onCheckedChange={(checked) => flow.updateDraft("useSample", checked === true)}
               />
               <Label htmlFor="source-use-sample">URL만 입력한 경우 명시적 샘플 텍스트 사용</Label>
             </div>
 
-            {formProblem !== null ? (
+            {snapshot.formProblem !== null ? (
               <Alert
                 className="source-alert"
                 role="alert"
-                title={formProblem.title}
-                variant={formProblem.code === "conflict" ? "warning" : "danger"}
+                title={snapshot.formProblem.title}
+                variant={snapshot.formProblem.code === "conflict" ? "warning" : "danger"}
               >
-                <p>{formProblem.detail}</p>
-                {formProblem.issues.length > 0 ? (
+                <p>{snapshot.formProblem.detail}</p>
+                {snapshot.formProblem.issues.length > 0 ? (
                   <ul className="source-issues">
-                    {formProblem.issues.map((issue) => (
+                    {snapshot.formProblem.issues.map((issue) => (
                       <li key={issue}>{issue}</li>
                     ))}
                   </ul>
                 ) : null}
-                {formProblem.code === "conflict" ? (
+                {snapshot.formProblem.code === "conflict" ? (
                   <div className="source-alert-actions">
                     <Button
-                      disabled={submitting}
-                      onClick={reloadAfterConflict}
+                      disabled={conflictReloadBusy}
+                      onClick={() => {
+                        void handleConflictReload();
+                      }}
                       size="sm"
                       type="button"
                       variant="secondary"
                     >
-                      최신 목록 불러오기
+                      {snapshot.conflictReloading ? "불러오는 중…" : "최신 목록 불러오기"}
                     </Button>
                   </div>
                 ) : null}
               </Alert>
             ) : null}
 
-            {notice !== null ? (
+            {snapshot.conflictReloadProblem !== null ? (
+              <Alert
+                className="source-alert"
+                role="alert"
+                title={snapshot.conflictReloadProblem.title}
+                variant="danger"
+              >
+                <p>{snapshot.conflictReloadProblem.detail}</p>
+              </Alert>
+            ) : null}
+
+            {snapshot.notice !== null ? (
               <Alert className="source-alert" role="status" variant="success">
-                {notice}
+                {snapshot.notice}
               </Alert>
             ) : null}
 
             <div className="source-form-actions">
-              <Button disabled={submitting} size="sm" type="submit" variant="primary">
-                {submitting ? "저장 중…" : editingSourceId === null ? "소스 저장" : "수정 저장"}
+              <Button disabled={busy} size="sm" type="submit" variant="primary">
+                {snapshot.submitting
+                  ? "저장 중…"
+                  : snapshot.editing === null
+                    ? "소스 저장"
+                    : "수정 저장"}
               </Button>
-              {editingSourceId !== null ? (
+              {snapshot.editing !== null ? (
                 <Button
-                  disabled={submitting}
-                  onClick={cancelEdit}
+                  disabled={busy}
+                  onClick={handleCancel}
                   size="sm"
                   type="button"
                   variant="secondary"

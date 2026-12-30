@@ -1,10 +1,8 @@
 import {
   isSourceProvenance,
   isWorkspaceId,
-  type ListSourcesResponse,
   type SaveSourceOptions,
   type SaveSourceRequest,
-  type SaveSourceResponse,
   SOURCE_KINDS,
   type Source,
   type SourceInput,
@@ -181,8 +179,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         if (source === null || source.workspaceId !== workspaceId) throw unexpectedResponse();
         sources.push(source);
       }
-      const response: ListSourcesResponse = { sources };
-      return [...response.sources];
+      return sources;
     },
 
     async saveSource(workspaceId, input, saveOptions) {
@@ -203,8 +200,20 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
       if (!isRecord(payload)) throw unexpectedResponse();
       const source = parseSource(payload.source);
       if (source === null || source.workspaceId !== workspaceId) throw unexpectedResponse();
-      const response: SaveSourceResponse = { source };
-      return response.source;
+      const editedSourceId = saveOptions?.sourceId;
+      const expectedRevision = saveOptions?.expectedRevision;
+      if (editedSourceId !== undefined || expectedRevision !== undefined) {
+        if (
+          editedSourceId === undefined ||
+          expectedRevision === undefined ||
+          !Number.isInteger(expectedRevision) ||
+          source.id !== editedSourceId ||
+          source.revision !== expectedRevision + 1
+        ) {
+          throw unexpectedResponse();
+        }
+      }
+      return source;
     },
   };
 }
