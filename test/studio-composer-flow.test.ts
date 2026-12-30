@@ -569,6 +569,134 @@ describe("composer flow async coordination", () => {
     assert.equal(recovered.composerState?.selectedSceneRole, "cta");
   });
 
+  it("pairs a refreshed clean form with the fresh revision after a selection 409 on the same draft id", async () => {
+    const original = draft({ name: "Shared Draft", revision: 1 });
+    const { controlled, flow } = await loadedFlow({
+      drafts: [original],
+      state: composerState({ activeDraftId: original.id, revision: 2 }),
+    });
+    const selecting = flow.selectPreviewFormat("16:9");
+    controlled.stateSaves[0]?.deferred.reject(
+      new StudioClientError("conflict", "Composer state changed elsewhere"),
+    );
+    assert.equal(await selecting, false);
+    assert.equal(flow.getSnapshot().stateProblem?.code, "conflict");
+
+    const fresh = draft({
+      id: original.id,
+      name: "Shared Draft",
+      revision: 2,
+      scenes: original.scenes.map((scene) =>
+        scene.role === "demo" ? { ...scene, title: "THEIR EDIT" } : scene,
+      ),
+    });
+    const reload = flow.reloadStateAfterConflict();
+    controlled.draftLists[1]?.deferred.resolve([fresh]);
+    controlled.stateGets[1]?.deferred.resolve(
+      composerState({
+        activeDraftId: fresh.id,
+        previewFormat: "4:5",
+        previewChannel: "youtube",
+        selectedSceneRole: "hook",
+        revision: 3,
+      }),
+    );
+    assert.equal(await reload, true);
+    const refreshed = flow.getSnapshot();
+    assert.equal(refreshed.activeDraft?.revision, 2);
+    assert.equal(refreshed.draftFormBaseRevision, 2);
+    assert.equal(
+      refreshed.draftForm?.scenes.find((scene) => scene.role === "demo")?.title,
+      "THEIR EDIT",
+    );
+    assert.equal(refreshed.draftProblem, null);
+    assert.equal(refreshed.stateProblem, null);
+
+    assert.equal(flow.updateDraftName("Only Name Changed"), true);
+    const saving = flow.saveDraft();
+    assert.equal(controlled.draftSaves[0]?.expectedRevision, 2);
+    const sent = controlled.draftSaves[0]?.input;
+    assert.ok(sent);
+    if (sent === undefined) return;
+    assert.equal(sent.name, "Only Name Changed");
+    assert.equal(sent.scenes.find((scene) => scene.role === "demo")?.title, "THEIR EDIT");
+    controlled.draftSaves[0]?.deferred.resolve(draft({ ...sent, id: original.id, revision: 3 }));
+    assert.equal(await saving, true);
+    assert.equal(flow.getSnapshot().activeDraft?.revision, 3);
+    assert.equal(flow.getSnapshot().draftFormBaseRevision, 3);
+  });
+
+  it("keeps dirty form values paired with their original revision after a selection 409 and surfaces conflict before overwrite", async () => {
+    const original = draft({ name: "Shared Draft", revision: 1 });
+    const { controlled, flow } = await loadedFlow({
+      drafts: [original],
+      state: composerState({ activeDraftId: original.id, revision: 2 }),
+    });
+    assert.equal(flow.updateDraftName("Local Dirty Name"), true);
+    const selecting = flow.selectPreviewFormat("16:9");
+    controlled.stateSaves[0]?.deferred.reject(
+      new StudioClientError("conflict", "Composer state changed elsewhere"),
+    );
+    assert.equal(await selecting, false);
+    assert.equal(flow.getSnapshot().stateProblem?.code, "conflict");
+
+    const fresh = draft({
+      id: original.id,
+      name: "Shared Draft",
+      revision: 2,
+      scenes: original.scenes.map((scene) =>
+        scene.role === "demo" ? { ...scene, title: "THEIR EDIT" } : scene,
+      ),
+    });
+    const reload = flow.reloadStateAfterConflict();
+    controlled.draftLists[1]?.deferred.resolve([fresh]);
+    controlled.stateGets[1]?.deferred.resolve(
+      composerState({
+        activeDraftId: fresh.id,
+        previewFormat: "4:5",
+        previewChannel: "youtube",
+        selectedSceneRole: "hook",
+        revision: 3,
+      }),
+    );
+    assert.equal(await reload, true);
+    const reconciled = flow.getSnapshot();
+    assert.equal(reconciled.stateProblem, null);
+    assert.equal(reconciled.drafts[0]?.revision, 2);
+    assert.equal(reconciled.activeDraft?.revision, 1);
+    assert.equal(reconciled.draftFormBaseRevision, 1);
+    assert.equal(reconciled.draftForm?.name, "Local Dirty Name");
+    assert.equal(reconciled.draftProblem?.code, "conflict");
+    assert.ok(reconciled.draftProblem?.detail.includes("이전 revision"));
+
+    const saving = flow.saveDraft();
+    assert.equal(controlled.draftSaves[0]?.expectedRevision, 1);
+    const sent = controlled.draftSaves[0]?.input;
+    assert.ok(sent);
+    if (sent === undefined) return;
+    assert.equal(sent.name, "Local Dirty Name");
+    assert.equal(sent.scenes.find((scene) => scene.role === "demo")?.title, "Demo");
+    controlled.draftSaves[0]?.deferred.reject(
+      new StudioClientError("conflict", "Draft changed elsewhere"),
+    );
+    assert.equal(await saving, false);
+    assert.equal(flow.getSnapshot().draftProblem?.code, "conflict");
+    assert.equal(flow.getSnapshot().draftForm?.name, "Local Dirty Name");
+
+    const draftReload = flow.reloadDraftAfterConflict();
+    controlled.draftLists[2]?.deferred.resolve([fresh]);
+    assert.equal(await draftReload, true);
+    const finalState = flow.getSnapshot();
+    assert.equal(finalState.draftProblem, null);
+    assert.equal(finalState.activeDraft?.revision, 2);
+    assert.equal(finalState.draftFormBaseRevision, 2);
+    assert.equal(finalState.draftForm?.name, "Shared Draft");
+    assert.equal(
+      finalState.draftForm?.scenes.find((scene) => scene.role === "demo")?.title,
+      "THEIR EDIT",
+    );
+  });
+
   it("loads empty Launch state and reports create/load failures for retry", async () => {
     const controlled = createControlledClient();
     const flow = createComposerFlow(controlled.client, "launch");

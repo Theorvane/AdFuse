@@ -46,7 +46,12 @@ import {
   type WorkspaceId,
 } from "../../../src/studio.ts";
 import type { StudioClient } from "../sources/client.ts";
-import { createComposerFlow } from "./composer-flow.ts";
+import {
+  createComposerFlow,
+  draftFormMatchesDraft,
+  focusComposerTriggerOnClose,
+  restoreComposerFocusIfUnclaimed,
+} from "./composer-flow.ts";
 
 interface ComposerProps {
   readonly client: StudioClient;
@@ -109,43 +114,6 @@ function sourceOptionLabel(source: Source): string {
   return `${title} · ${SOURCE_KIND_LABELS[source.kind]}`;
 }
 
-function draftFormMatchesDraft(draft: StoryboardDraft, form: StoryboardDraftInput): boolean {
-  const normalized: StoryboardDraftInput = {
-    name: form.name.trim(),
-    tone: form.tone,
-    scenes: form.scenes.map((scene) => ({
-      role: scene.role,
-      title: scene.title.trim(),
-      script: scene.script.trim(),
-      caption: scene.caption.trim(),
-      durationSeconds: scene.durationSeconds,
-    })),
-    channelCopies: {
-      youtube: {
-        title: form.channelCopies.youtube.title.trim(),
-        caption: form.channelCopies.youtube.caption.trim(),
-      },
-      instagram: {
-        title: form.channelCopies.instagram.title.trim(),
-        caption: form.channelCopies.instagram.caption.trim(),
-      },
-      tiktok: {
-        title: form.channelCopies.tiktok.title.trim(),
-        caption: form.channelCopies.tiktok.caption.trim(),
-      },
-    },
-    captionsEnabled: form.captionsEnabled,
-  };
-  const saved: StoryboardDraftInput = {
-    name: draft.name,
-    tone: draft.tone,
-    scenes: draft.scenes,
-    channelCopies: draft.channelCopies,
-    captionsEnabled: draft.captionsEnabled,
-  };
-  return JSON.stringify(normalized) === JSON.stringify(saved);
-}
-
 export function Composer({ client, workspaceId, workspaceName }: ComposerProps) {
   const [flow] = useState(() => createComposerFlow(client, workspaceId));
   const snapshot = useSyncExternalStore(flow.subscribe, flow.getSnapshot);
@@ -167,13 +135,12 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
   useEffect(() => {
     if (!reapplyFocusPendingRef.current || snapshot.reapplyingBrand) return;
     reapplyFocusPendingRef.current = false;
-    const trigger = reapplyTriggerRef.current;
-    if (trigger === null || trigger.disabled) return;
-    const active = document.activeElement;
-    if (active === null || active === document.body || active === document.documentElement) {
-      trigger.focus({ preventScroll: false });
-      trigger.scrollIntoView({ block: "nearest", inline: "nearest" });
-    }
+    restoreComposerFocusIfUnclaimed(
+      document.activeElement,
+      document.body,
+      document.documentElement,
+      reapplyTriggerRef.current,
+    );
   });
 
   const busy =
@@ -426,7 +393,14 @@ export function Composer({ client, workspaceId, workspaceName }: ComposerProps) 
                     {snapshot.reapplyingBrand ? "재적용 중…" : "브랜드 스냅샷 재적용"}
                   </Button>
                 </AlertDialogTrigger>
-                <AlertDialogContent className="job-dialog">
+                <AlertDialogContent
+                  className="job-dialog"
+                  onCloseAutoFocus={(event) => {
+                    event.preventDefault();
+                    if (reapplyFocusPendingRef.current) return;
+                    focusComposerTriggerOnClose(reapplyTriggerRef.current);
+                  }}
+                >
                   <AlertDialogTitle>브랜드 스냅샷을 최신 브랜드로 재적용할까요?</AlertDialogTitle>
                   <AlertDialogDescription>
                     현재 초안의 브랜드 스냅샷은 r{draft.brandSnapshot.brandRevision}입니다. 최신

@@ -15,6 +15,35 @@ import { configWriteSnapshot } from "../settings/workspace-config-flow.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
 import { sourceWriteSnapshot } from "../sources/sources-flow.ts";
 
+export interface ComposerFocusTarget {
+  readonly disabled: boolean;
+  focus(options?: { readonly preventScroll?: boolean }): void;
+  scrollIntoView(options?: {
+    readonly block?: "start" | "center" | "end" | "nearest";
+    readonly inline?: "start" | "center" | "end" | "nearest";
+  }): void;
+}
+
+export function focusComposerTriggerOnClose(trigger: ComposerFocusTarget | null): boolean {
+  if (trigger === null || trigger.disabled) return false;
+  trigger.focus({ preventScroll: false });
+  trigger.scrollIntoView({ block: "nearest", inline: "nearest" });
+  return true;
+}
+
+export function restoreComposerFocusIfUnclaimed(
+  activeElement: unknown,
+  body: unknown,
+  documentElement: unknown,
+  trigger: ComposerFocusTarget | null,
+): boolean {
+  if (trigger === null || trigger.disabled) return false;
+  const focusUnclaimed =
+    activeElement === null || activeElement === body || activeElement === documentElement;
+  if (!focusUnclaimed) return false;
+  return focusComposerTriggerOnClose(trigger);
+}
+
 export interface ComposerProblem {
   readonly code: StudioErrorCode;
   readonly title: string;
@@ -28,6 +57,7 @@ export interface ComposerSnapshot {
   readonly composerState: ComposerState | null;
   readonly activeDraft: StoryboardDraft | null;
   readonly draftForm: StoryboardDraftInput | null;
+  readonly draftFormBaseRevision: number | null;
   readonly loading: boolean;
   readonly loadProblem: ComposerProblem | null;
   readonly creating: boolean;
@@ -247,6 +277,28 @@ function draftInputFromForm(form: StoryboardDraftInput): StoryboardDraftInput {
   };
 }
 
+export function draftFormMatchesDraft(draft: StoryboardDraft, form: StoryboardDraftInput): boolean {
+  const normalized = draftInputFromForm(form);
+  const saved: StoryboardDraftInput = {
+    name: draft.name,
+    tone: draft.tone,
+    scenes: draft.scenes,
+    channelCopies: draft.channelCopies,
+    captionsEnabled: draft.captionsEnabled,
+  };
+  return JSON.stringify(normalized) === JSON.stringify(saved);
+}
+
+function draftConflictProblem(): ComposerProblem {
+  return {
+    code: "conflict",
+    title: "스토리보드가 다른 세션에서 갱신되었습니다.",
+    detail:
+      "현재 편집 중인 값은 이전 revision 기준입니다. 최신 스토리보드를 불러온 뒤 다시 시도해 주세요.",
+    issues: [],
+  };
+}
+
 function composerStateInput(state: ComposerState): ComposerStateInput {
   return {
     activeDraftId: state.activeDraftId,
@@ -285,6 +337,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
     composerState: null,
     activeDraft: null,
     draftForm: null,
+    draftFormBaseRevision: null,
     loading: true,
     loadProblem: null,
     creating: false,
@@ -362,6 +415,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
           composerState,
           activeDraft,
           draftForm: activeDraft === null ? null : draftFormFromDraft(activeDraft),
+          draftFormBaseRevision: activeDraft === null ? null : activeDraft.revision,
           loading: false,
           loadProblem: null,
           draftProblem: null,
@@ -416,6 +470,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
           composerState,
           activeDraft: draft,
           draftForm: draftFormFromDraft(draft),
+          draftFormBaseRevision: draft.revision,
           creating: false,
           draftProblem: null,
           draftNotice: "스토리보드를 만들었습니다.",
@@ -531,7 +586,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
       return Promise.resolve(false);
     }
     const draftId = state.activeDraft.id;
-    const expectedRevision = state.activeDraft.revision;
+    const expectedRevision = state.draftFormBaseRevision ?? state.activeDraft.revision;
     const input = draftInputFromForm(state.draftForm);
     setState({
       ...state,
@@ -555,6 +610,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
           drafts: nextDrafts,
           activeDraft: draft,
           draftForm: draftFormFromDraft(draft),
+          draftFormBaseRevision: draft.revision,
           savingDraft: false,
           draftProblem: null,
           draftNotice: "스토리보드를 저장했습니다.",
@@ -585,7 +641,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
       return Promise.resolve(false);
     }
     const draftId = state.activeDraft.id;
-    const expectedRevision = state.activeDraft.revision;
+    const expectedRevision = state.draftFormBaseRevision ?? state.activeDraft.revision;
     setState({
       ...state,
       reapplyingBrand: true,
@@ -612,6 +668,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
           ...state,
           drafts: nextDrafts,
           activeDraft: draft,
+          draftFormBaseRevision: draft.revision,
           reapplyingBrand: false,
           draftProblem: null,
           draftNotice: "최신 브랜드 스냅샷을 재적용했습니다.",
@@ -662,6 +719,7 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
           drafts: sortedDrafts,
           activeDraft,
           draftForm: activeDraft === null ? null : draftFormFromDraft(activeDraft),
+          draftFormBaseRevision: activeDraft === null ? null : activeDraft.revision,
           draftReloading: false,
           draftProblem: null,
           draftReloadProblem: null,
@@ -707,11 +765,12 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
     return operation.then(
       (composerState) => {
         if (disposed) return false;
-        const activeDraft =
-          composerState.activeDraftId === null
-            ? null
-            : (state.drafts.find((draft) => draft.id === composerState.activeDraftId) ?? null);
         const activeChanged = composerState.activeDraftId !== state.activeDraft?.id;
+        const activeDraft = activeChanged
+          ? composerState.activeDraftId === null
+            ? null
+            : (state.drafts.find((draft) => draft.id === composerState.activeDraftId) ?? null)
+          : state.activeDraft;
         setState({
           ...state,
           composerState,
@@ -721,6 +780,11 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
               ? null
               : draftFormFromDraft(activeDraft)
             : state.draftForm,
+          draftFormBaseRevision: activeChanged
+            ? activeDraft === null
+              ? null
+              : activeDraft.revision
+            : state.draftFormBaseRevision,
           savingState: false,
           stateProblem: null,
           stateNotice: "컴포저 선택 상태를 저장했습니다.",
@@ -823,28 +887,88 @@ export function createComposerFlow(client: StudioClient, workspaceId: string): C
       ([drafts, composerState]) => {
         if (drafts === null || composerState === null || isCancelled()) return false;
         const sortedDrafts = sortDrafts(drafts);
-        const activeDraft =
+        const freshActive =
           composerState.activeDraftId === null
             ? null
             : (sortedDrafts.find((draft) => draft.id === composerState.activeDraftId) ?? null);
-        const activeChanged = composerState.activeDraftId !== state.activeDraft?.id;
+        const oldActive = state.activeDraft;
+        const activeChanged =
+          composerState.activeDraftId !== oldActive?.id ||
+          (composerState.activeDraftId !== null && freshActive === null);
+        if (activeChanged) {
+          setState({
+            ...state,
+            drafts: sortedDrafts,
+            composerState,
+            activeDraft: freshActive,
+            draftForm: freshActive === null ? null : draftFormFromDraft(freshActive),
+            draftFormBaseRevision: freshActive === null ? null : freshActive.revision,
+            stateReloading: false,
+            stateProblem: null,
+            stateReloadProblem: null,
+            stateNotice: "최신 컴포저 상태를 불러왔습니다. 다시 선택해 주세요.",
+            draftProblem: null,
+            draftNotice: null,
+            draftReloadProblem: null,
+          });
+          return true;
+        }
+        if (freshActive === null || oldActive === null) {
+          setState({
+            ...state,
+            drafts: sortedDrafts,
+            composerState,
+            activeDraft: freshActive,
+            draftForm: freshActive === null ? null : draftFormFromDraft(freshActive),
+            draftFormBaseRevision: freshActive === null ? null : freshActive.revision,
+            stateReloading: false,
+            stateProblem: null,
+            stateReloadProblem: null,
+            stateNotice: "최신 컴포저 상태를 불러왔습니다. 다시 선택해 주세요.",
+          });
+          return true;
+        }
+        const baseRevision = state.draftFormBaseRevision ?? oldActive.revision;
+        const formClean =
+          state.draftForm === null || draftFormMatchesDraft(oldActive, state.draftForm);
+        const revisionChanged =
+          freshActive.revision !== oldActive.revision || freshActive.revision !== baseRevision;
+        if (formClean) {
+          setState({
+            ...state,
+            drafts: sortedDrafts,
+            composerState,
+            activeDraft: freshActive,
+            draftForm: draftFormFromDraft(freshActive),
+            draftFormBaseRevision: freshActive.revision,
+            stateReloading: false,
+            stateProblem: null,
+            stateReloadProblem: null,
+            stateNotice: "최신 컴포저 상태를 불러왔습니다. 다시 선택해 주세요.",
+            ...(revisionChanged
+              ? {
+                  draftProblem: null,
+                  draftNotice: null,
+                  draftReloadProblem: null,
+                }
+              : {}),
+          });
+          return true;
+        }
         setState({
           ...state,
           drafts: sortedDrafts,
           composerState,
-          activeDraft,
-          draftForm: activeChanged
-            ? activeDraft === null
-              ? null
-              : draftFormFromDraft(activeDraft)
-            : state.draftForm,
+          activeDraft: oldActive,
+          draftForm: state.draftForm,
+          draftFormBaseRevision: baseRevision,
           stateReloading: false,
           stateProblem: null,
           stateReloadProblem: null,
           stateNotice: "최신 컴포저 상태를 불러왔습니다. 다시 선택해 주세요.",
-          ...(activeChanged
+          ...(revisionChanged
             ? {
-                draftProblem: null,
+                draftProblem: draftConflictProblem(),
                 draftNotice: null,
                 draftReloadProblem: null,
               }
