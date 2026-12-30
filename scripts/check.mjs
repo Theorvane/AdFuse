@@ -9,17 +9,19 @@
  *   4. Typecheck, lint, and tests (via npm scripts)
  *
  * `--diff-only` runs only the diff whitespace check.
+ * `--secret-only` runs only the secret scan (used by isolated tests).
  *
  * Uses only Node.js built-ins so it works offline after `npm ci`.
  */
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const DIFF_ONLY = process.argv.includes("--diff-only");
+const SECRET_ONLY = process.argv.includes("--secret-only");
 
 const REQUIRED_FILES = [
   "README.md",
@@ -88,6 +90,18 @@ function resolveBaseRef() {
   return null;
 }
 
+function formatDiffCheckOutput(stdout) {
+  const issues = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    if (rawLine.length === 0 || /^[+\- ]/.test(rawLine)) continue;
+    const match = /^(.*):(\d+): (.+)$/.exec(rawLine);
+    if (match !== null) {
+      issues.push(`${match[1]}:${match[2]}: ${match[3]}`);
+    }
+  }
+  return issues;
+}
+
 function checkDiffWhitespace() {
   if (!isGitRepo()) {
     console.log("[diff-check] skipped: not a git repository");
@@ -107,12 +121,22 @@ function checkDiffWhitespace() {
 
   for (const [label, args] of targets) {
     const result = git(args, { allowFailure: true });
-    if (result === null || result.status !== 0) {
-      const detail =
-        result === null
-          ? "git failed"
-          : result.stdout.trim() || result.stderr.trim() || "whitespace errors";
-      reportFailure("diff-check", `${label}: ${detail}`);
+    if (result === null) {
+      reportFailure("diff-check", `${label}: git failed`);
+      continue;
+    }
+    if (result.status !== 0) {
+      const issues = formatDiffCheckOutput(result.stdout);
+      if (issues.length === 0) {
+        reportFailure(
+          "diff-check",
+          `${label}: git diff --check failed with status ${result.status}`,
+        );
+      } else {
+        for (const issue of issues) {
+          reportFailure("diff-check", `${label}: ${issue}`);
+        }
+      }
     }
   }
 
@@ -178,6 +202,34 @@ function listScannableFiles() {
   return [...files].sort();
 }
 
+function isScannableText(buffer) {
+  return buffer.length > 0 && buffer.length <= 1024 * 1024 && !buffer.includes(0);
+}
+
+function readStagedBlob(file) {
+  const result = spawnSync("git", ["show", `:${file}`], {
+    cwd: ROOT,
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  if (result.error || result.status !== 0) return null;
+  return result.stdout;
+}
+
+function scanTextForSecrets(text, file, scope, secretPatterns) {
+  let hits = 0;
+  const lines = text.split("\n");
+  for (const [label, pattern] of secretPatterns) {
+    lines.forEach((line, index) => {
+      if (pattern.test(line)) {
+        const suffix = scope === "staged" ? " (staged)" : "";
+        reportFailure("secret-scan", `${file}:${index + 1}: looks like a ${label}${suffix}`);
+        hits += 1;
+      }
+    });
+  }
+  return hits;
+}
+
 function checkSecrets() {
   if (!isGitRepo()) {
     console.log("[secret-scan] skipped: not a git repository");
@@ -207,29 +259,26 @@ function checkSecrets() {
       hits += 1;
       continue;
     }
+
     const fullPath = join(ROOT, file);
-    if (!existsSync(fullPath) || !statSync(fullPath).isFile()) continue;
-    const stat = statSync(fullPath);
-    if (stat.size === 0 || stat.size > 1024 * 1024) continue;
+    let workingBuffer = null;
+    if (existsSync(fullPath) && statSync(fullPath).isFile()) {
+      const buffer = readFileSync(fullPath);
+      if (isScannableText(buffer)) workingBuffer = buffer;
+    }
+    if (workingBuffer !== null) {
+      scanned += 1;
+      hits += scanTextForSecrets(workingBuffer.toString("utf8"), file, "working", secretPatterns);
+    }
 
-    const buffer = readFileSync(fullPath);
-    if (buffer.includes(0)) continue; // binary file
-    const text = buffer.toString("utf8");
-    scanned += 1;
-
-    const lines = text.split("\n");
-    for (const [label, pattern] of secretPatterns) {
-      const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
-      const globalPattern = new RegExp(pattern.source, flags);
-      lines.forEach((line, index) => {
-        if (globalPattern.test(line)) {
-          reportFailure(
-            "secret-scan",
-            `${relative(".", file)}:${index + 1}: looks like a ${label}`,
-          );
-          hits += 1;
-        }
-      });
+    const stagedBuffer = readStagedBlob(file);
+    if (
+      stagedBuffer !== null &&
+      isScannableText(stagedBuffer) &&
+      (workingBuffer === null || !stagedBuffer.equals(workingBuffer))
+    ) {
+      scanned += 1;
+      hits += scanTextForSecrets(stagedBuffer.toString("utf8"), file, "staged", secretPatterns);
     }
   }
 
@@ -254,9 +303,12 @@ function runNpmScript(script) {
   }
 }
 
-checkDiffWhitespace();
-
-if (!DIFF_ONLY) {
+if (DIFF_ONLY) {
+  checkDiffWhitespace();
+} else if (SECRET_ONLY) {
+  checkSecrets();
+} else {
+  checkDiffWhitespace();
   checkRequiredFiles();
   checkSecrets();
   for (const script of ["typecheck", "lint", "test"]) {
@@ -274,6 +326,8 @@ if (failures.length > 0) {
 
 if (DIFF_ONLY) {
   console.log("Diff check passed.");
+} else if (SECRET_ONLY) {
+  console.log("Secret check passed.");
 } else {
   console.log("\nAll repository checks passed.");
 }

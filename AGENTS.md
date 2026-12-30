@@ -14,14 +14,14 @@ AdFuse is a public Apache-2.0 project that turns a brand webpage, app, or produc
 
 ## Verification
 
-Requires Node.js 22 or newer.
+Requires Node.js 22.18.0 or newer (native TypeScript type stripping).
 
 ```bash
 npm ci
 npm run check
 ```
 
-Run `npm run check` before pushing. It validates whitespace in the diff, required repository files, tracked-file secret patterns, typecheck, lint, and tests. Do not bypass or weaken these checks.
+Run `npm run check` before pushing. It validates whitespace in the diff, required repository files, working-tree and staged-file secret patterns, typecheck, lint, and tests. Do not bypass or weaken these checks.
 
 ## Security and approval rules
 

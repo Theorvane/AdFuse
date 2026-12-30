@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-AdFuse is in early bootstrap. Security fixes are applied to the `main` branch until versioned releases begin.
+AdFuse is in early bootstrap. Security fixes are integrated through the default integration branch `dev` via pull request, and reach release-only `main` through a promotion PR from `dev`. Security fixes are applied until versioned releases begin.
 
 ## Reporting a vulnerability
 

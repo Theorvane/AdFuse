@@ -34,7 +34,7 @@ Input (webpage / app / manual)
 
 ## Local harness
 
-Requirements: Node.js 22 or newer and npm.
+Requirements: Node.js 22.18.0 or newer (native TypeScript type stripping) and npm.
 
 ```bash
 npm ci
@@ -50,7 +50,7 @@ npm test            # node:test offline tests
 npm run diff-check  # whitespace check on the working diff
 ```
 
-`npm run check` runs the full harness: diff whitespace, required repository files, tracked-file secret scan, typecheck, lint, and tests. It needs no network access.
+`npm run check` runs the full harness: diff whitespace, required repository files, working-tree and staged-file secret scan, typecheck, lint, and tests. It needs no network access.
 
 ## Security and approval model
 

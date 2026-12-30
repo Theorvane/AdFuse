@@ -11,7 +11,7 @@ Thanks for your interest in AdFuse. This project is in early bootstrap, so docum
 
 ## Development setup
 
-Requirements: Node.js 22 or newer and npm.
+Requirements: Node.js 22.18.0 or newer (native TypeScript type stripping) and npm.
 
 ```bash
 npm ci
@@ -43,6 +43,7 @@ npm run diff-check
 
 - Use the bug report or feature request templates.
 - Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
+- Security fixes follow the normal branch flow: they merge into `dev` through a PR and reach release-only `main` through a promotion PR from `dev`.
 
 ## Code conventions
 
