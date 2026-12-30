@@ -48,6 +48,21 @@ function createControlledClient(): ControlledClient {
       saveRequests.push({ workspaceId, input, options, deferred });
       return deferred.promise;
     },
+    getBrandKit() {
+      throw new Error("Brand kit methods are not used in source flow tests");
+    },
+    saveBrandKit() {
+      throw new Error("Brand kit methods are not used in source flow tests");
+    },
+    getSettings() {
+      throw new Error("Settings methods are not used in source flow tests");
+    },
+    saveSettings() {
+      throw new Error("Settings methods are not used in source flow tests");
+    },
+    resetWorkspaceConfig() {
+      throw new Error("Reset methods are not used in source flow tests");
+    },
   };
   return { client, listRequests, saveRequests };
 }

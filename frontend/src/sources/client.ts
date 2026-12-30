@@ -1,14 +1,32 @@
 import {
+  type BrandKit,
+  type BrandKitInput,
+  brandPresetFor,
+  type ChannelConnections,
+  type DeliveryFormat,
+  isBrandPresetId,
+  isBrandTone,
+  isDeliveryFormat,
+  isHexColor,
+  isMediaAssetKind,
+  isScheduleSlotMinutes,
   isSourceProvenance,
   isWorkspaceId,
+  type MediaAsset,
+  type MediaAssetKind,
+  type ResetWorkspaceConfigRequest,
+  type SaveBrandKitRequest,
   type SaveSourceOptions,
   type SaveSourceRequest,
+  type SaveWorkspaceSettingsRequest,
   SOURCE_KINDS,
   type Source,
   type SourceInput,
   type SourceKind,
   type StudioApiError,
   type StudioErrorCode,
+  type WorkspaceSettings,
+  type WorkspaceSettingsInput,
 } from "../../../src/studio.ts";
 
 export class StudioClientError extends Error {
@@ -26,6 +44,22 @@ export class StudioClientError extends Error {
 export interface StudioClient {
   listSources(workspaceId: string): Promise<Source[]>;
   saveSource(workspaceId: string, input: SourceInput, options?: SaveSourceOptions): Promise<Source>;
+  getBrandKit(workspaceId: string): Promise<BrandKit>;
+  saveBrandKit(
+    workspaceId: string,
+    input: BrandKitInput,
+    options: { readonly expectedRevision: number },
+  ): Promise<BrandKit>;
+  getSettings(workspaceId: string): Promise<WorkspaceSettings>;
+  saveSettings(
+    workspaceId: string,
+    input: WorkspaceSettingsInput,
+    options: { readonly expectedRevision: number },
+  ): Promise<WorkspaceSettings>;
+  resetWorkspaceConfig(
+    workspaceId: string,
+    options: { readonly expectedBrandRevision: number; readonly expectedSettingsRevision: number },
+  ): Promise<{ readonly brandKit: BrandKit; readonly settings: WorkspaceSettings }>;
 }
 
 export interface StudioClientOptions {
@@ -103,6 +137,126 @@ function parseSource(value: unknown): Source | null {
   };
 }
 
+function parseMediaAsset(value: unknown): MediaAsset | null {
+  if (!isRecord(value)) return null;
+  if (!isMediaAssetKind(value.kind)) return null;
+  if (typeof value.label !== "string" || value.label.length === 0) return null;
+  if (typeof value.filename !== "string" || value.filename.length === 0) return null;
+  return {
+    kind: value.kind as MediaAssetKind,
+    label: value.label,
+    filename: value.filename,
+  };
+}
+
+function parseBrandKit(value: unknown): BrandKit | null {
+  if (!isRecord(value)) return null;
+  const {
+    workspaceId,
+    preset,
+    name,
+    accent,
+    ink,
+    paper,
+    tone,
+    mediaAssets,
+    revision,
+    createdAt,
+    updatedAt,
+  } = value;
+  if (!isWorkspaceId(workspaceId)) return null;
+  if (!isBrandPresetId(preset)) return null;
+  if (typeof name !== "string" || name.length === 0) return null;
+  if (!isHexColor(accent) || !isHexColor(ink) || !isHexColor(paper)) return null;
+  if (!isBrandTone(tone)) return null;
+  if (!Array.isArray(mediaAssets)) return null;
+  const parsedAssets: MediaAsset[] = [];
+  for (const candidate of mediaAssets) {
+    const asset = parseMediaAsset(candidate);
+    if (asset === null) return null;
+    parsedAssets.push(asset);
+  }
+  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 1) return null;
+  if (typeof createdAt !== "string" || typeof updatedAt !== "string") return null;
+  if (preset !== brandPresetFor(accent, ink, paper, tone)) return null;
+  return {
+    workspaceId,
+    preset,
+    name,
+    accent,
+    ink,
+    paper,
+    tone,
+    mediaAssets: parsedAssets,
+    revision,
+    createdAt,
+    updatedAt,
+  };
+}
+
+function parseConnections(value: unknown): ChannelConnections | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.youtube !== "boolean" ||
+    typeof value.instagram !== "boolean" ||
+    typeof value.tiktok !== "boolean"
+  ) {
+    return null;
+  }
+  return { youtube: value.youtube, instagram: value.instagram, tiktok: value.tiktok };
+}
+
+function parseWorkspaceSettings(value: unknown): WorkspaceSettings | null {
+  if (!isRecord(value)) return null;
+  const {
+    workspaceId,
+    defaultFormats,
+    scheduleTimezone,
+    scheduleSlotMinutes,
+    connections,
+    monthlyBudgetKrw,
+    externalHosting,
+    revision,
+    createdAt,
+    updatedAt,
+  } = value;
+  if (!isWorkspaceId(workspaceId)) return null;
+  if (!Array.isArray(defaultFormats) || defaultFormats.length === 0) return null;
+  const parsedFormats: DeliveryFormat[] = [];
+  for (const candidate of defaultFormats) {
+    if (!isDeliveryFormat(candidate)) return null;
+    parsedFormats.push(candidate);
+  }
+  if (new Set(parsedFormats).size !== parsedFormats.length) return null;
+  if (scheduleTimezone !== "Asia/Seoul") return null;
+  if (!isScheduleSlotMinutes(scheduleSlotMinutes)) return null;
+  const parsedConnections = parseConnections(connections);
+  if (parsedConnections === null) return null;
+  if (
+    typeof monthlyBudgetKrw !== "number" ||
+    !Number.isInteger(monthlyBudgetKrw) ||
+    monthlyBudgetKrw < 0 ||
+    monthlyBudgetKrw > 1_000_000_000
+  ) {
+    return null;
+  }
+  if (externalHosting !== false) return null;
+  if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 1) return null;
+  if (typeof createdAt !== "string" || typeof updatedAt !== "string") return null;
+  return {
+    workspaceId,
+    defaultFormats: parsedFormats,
+    scheduleTimezone,
+    scheduleSlotMinutes,
+    connections: parsedConnections,
+    monthlyBudgetKrw,
+    externalHosting: false,
+    revision,
+    createdAt,
+    updatedAt,
+  };
+}
+
 function parseApiError(value: unknown): StudioApiError | null {
   if (!isRecord(value) || !isRecord(value.error)) return null;
   const { code, message, issues } = value.error;
@@ -147,7 +301,7 @@ async function requestJson(fetchFn: typeof fetch, url: URL, init: RequestInit): 
       throw new StudioClientError(apiError.code, apiError.message, apiError.issues);
     }
     if (response.status === 409) {
-      throw new StudioClientError("conflict", "Source revision conflict.");
+      throw new StudioClientError("conflict", "Revision conflict.");
     }
     if (response.status >= 400 && response.status < 500) {
       throw new StudioClientError("invalid", "Local Studio service rejected the request.");
@@ -161,17 +315,24 @@ async function requestJson(fetchFn: typeof fetch, url: URL, init: RequestInit): 
 export function createStudioClient(options: StudioClientOptions): StudioClient {
   const baseUrl = normalizeApiBase(options.apiBase, options.documentBase);
 
-  function sourcesUrl(workspaceId: string): URL {
-    return new URL(`workspaces/${encodeURIComponent(workspaceId)}/sources`, baseUrl);
+  function workspaceResourceUrl(
+    workspaceId: string,
+    resource: "sources" | "brand" | "settings" | "reset",
+  ): URL {
+    return new URL(`workspaces/${encodeURIComponent(workspaceId)}/${resource}`, baseUrl);
   }
 
   return {
     async listSources(workspaceId) {
-      const payload = await requestJson(options.fetch, sourcesUrl(workspaceId), {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        credentials: "same-origin",
-      });
+      const payload = await requestJson(
+        options.fetch,
+        workspaceResourceUrl(workspaceId, "sources"),
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          credentials: "same-origin",
+        },
+      );
       if (!isRecord(payload) || !Array.isArray(payload.sources)) throw unexpectedResponse();
       const sources: Source[] = [];
       for (const candidate of payload.sources) {
@@ -191,12 +352,16 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
           : { expectedRevision: saveOptions.expectedRevision }),
         ...(saveOptions?.useSample === undefined ? {} : { useSample: saveOptions.useSample }),
       };
-      const payload = await requestJson(options.fetch, sourcesUrl(workspaceId), {
-        method: "POST",
-        headers: { Accept: "application/json", "Content-Type": "application/json" },
-        credentials: "same-origin",
-        body: JSON.stringify(request),
-      });
+      const payload = await requestJson(
+        options.fetch,
+        workspaceResourceUrl(workspaceId, "sources"),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
       if (!isRecord(payload)) throw unexpectedResponse();
       const source = parseSource(payload.source);
       if (source === null || source.workspaceId !== workspaceId) throw unexpectedResponse();
@@ -214,6 +379,115 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         }
       }
       return source;
+    },
+
+    async getBrandKit(workspaceId) {
+      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "brand"), {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+      });
+      if (!isRecord(payload)) throw unexpectedResponse();
+      const brandKit = parseBrandKit(payload.brandKit);
+      if (brandKit === null || brandKit.workspaceId !== workspaceId) throw unexpectedResponse();
+      return brandKit;
+    },
+
+    async saveBrandKit(workspaceId, input, saveOptions) {
+      const request: SaveBrandKitRequest = {
+        expectedRevision: saveOptions.expectedRevision,
+        input,
+      };
+      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "brand"), {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(request),
+      });
+      if (!isRecord(payload)) throw unexpectedResponse();
+      const brandKit = parseBrandKit(payload.brandKit);
+      if (
+        brandKit === null ||
+        brandKit.workspaceId !== workspaceId ||
+        !Number.isInteger(saveOptions.expectedRevision) ||
+        brandKit.revision !== saveOptions.expectedRevision + 1
+      ) {
+        throw unexpectedResponse();
+      }
+      return brandKit;
+    },
+
+    async getSettings(workspaceId) {
+      const payload = await requestJson(
+        options.fetch,
+        workspaceResourceUrl(workspaceId, "settings"),
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          credentials: "same-origin",
+        },
+      );
+      if (!isRecord(payload)) throw unexpectedResponse();
+      const settings = parseWorkspaceSettings(payload.settings);
+      if (settings === null || settings.workspaceId !== workspaceId) throw unexpectedResponse();
+      return settings;
+    },
+
+    async saveSettings(workspaceId, input, saveOptions) {
+      const request: SaveWorkspaceSettingsRequest = {
+        expectedRevision: saveOptions.expectedRevision,
+        input,
+      };
+      const payload = await requestJson(
+        options.fetch,
+        workspaceResourceUrl(workspaceId, "settings"),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      if (!isRecord(payload)) throw unexpectedResponse();
+      const settings = parseWorkspaceSettings(payload.settings);
+      if (
+        settings === null ||
+        settings.workspaceId !== workspaceId ||
+        !Number.isInteger(saveOptions.expectedRevision) ||
+        settings.revision !== saveOptions.expectedRevision + 1
+      ) {
+        throw unexpectedResponse();
+      }
+      return settings;
+    },
+
+    async resetWorkspaceConfig(workspaceId, resetOptions) {
+      const request: ResetWorkspaceConfigRequest = {
+        expectedBrandRevision: resetOptions.expectedBrandRevision,
+        expectedSettingsRevision: resetOptions.expectedSettingsRevision,
+      };
+      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "reset"), {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(request),
+      });
+      if (!isRecord(payload)) throw unexpectedResponse();
+      const brandKit = parseBrandKit(payload.brandKit);
+      const settings = parseWorkspaceSettings(payload.settings);
+      if (
+        brandKit === null ||
+        settings === null ||
+        brandKit.workspaceId !== workspaceId ||
+        settings.workspaceId !== workspaceId ||
+        !Number.isInteger(resetOptions.expectedBrandRevision) ||
+        !Number.isInteger(resetOptions.expectedSettingsRevision) ||
+        brandKit.revision !== resetOptions.expectedBrandRevision + 1 ||
+        settings.revision !== resetOptions.expectedSettingsRevision + 1
+      ) {
+        throw unexpectedResponse();
+      }
+      return { brandKit, settings };
     },
   };
 }

@@ -14,10 +14,16 @@ import {
 } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
 import type {
+  BrandKitInput,
+  BrandKitResponse,
   ListSourcesResponse,
+  ResetWorkspaceConfigResponse,
   SaveSourceResponse,
   StudioErrorResponse,
+  WorkspaceSettingsInput,
+  WorkspaceSettingsResponse,
 } from "../src/studio.ts";
+import { BRAND_PRESETS, BRAND_TONES } from "../src/studio.ts";
 
 interface RunningServer {
   readonly port: number;
@@ -494,5 +500,257 @@ describe("studio HTTP transport", () => {
         return true;
       },
     );
+  });
+
+  it("serves brand kit and settings endpoints with validation, conflicts, and isolated reset", async (t) => {
+    const dir = createTempDir(t);
+    const server = await startServer(t, join(dir, "studio.sqlite"));
+    const brandUrl = (workspaceId: string) =>
+      `${server.origin}/api/workspaces/${workspaceId}/brand`;
+    const settingsUrl = (workspaceId: string) =>
+      `${server.origin}/api/workspaces/${workspaceId}/settings`;
+    const resetUrl = (workspaceId: string) =>
+      `${server.origin}/api/workspaces/${workspaceId}/reset`;
+
+    const growthBrandResponse = await fetch(brandUrl("growth"));
+    assert.equal(growthBrandResponse.status, 200);
+    const growthBrand = (await growthBrandResponse.json()) as BrandKitResponse;
+    assert.equal(growthBrand.brandKit.preset, "theorvane");
+    assert.equal(growthBrand.brandKit.revision, 1);
+
+    const launchSettingsResponse = await fetch(
+      `${server.origin}/studio/api/workspaces/launch/settings`,
+    );
+    assert.equal(launchSettingsResponse.status, 200);
+    const launchSettings = (await launchSettingsResponse.json()) as WorkspaceSettingsResponse;
+    assert.equal(launchSettings.settings.scheduleTimezone, "Asia/Seoul");
+    assert.equal(launchSettings.settings.externalHosting, false);
+
+    const brandInput: BrandKitInput = {
+      name: "HTTP Brand",
+      accent: "#123456",
+      ink: "#101010",
+      paper: "#FFFFFF",
+      tone: BRAND_TONES[1],
+      mediaAssets: [{ kind: "document", label: "Brief", filename: "brief.pdf" }],
+    };
+    const saveBrand = await fetch(brandUrl("growth"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: JSON.stringify({ expectedRevision: 1, input: brandInput }),
+    });
+    assert.equal(saveBrand.status, 200);
+    const savedBrand = (await saveBrand.json()) as BrandKitResponse;
+    assert.equal(savedBrand.brandKit.revision, 2);
+    assert.equal(savedBrand.brandKit.preset, "custom");
+    assert.equal(savedBrand.brandKit.name, "HTTP Brand");
+
+    const staleBrand = await fetch(brandUrl("growth"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: JSON.stringify({
+        expectedRevision: 1,
+        input: { ...brandInput, name: "Stale" },
+      }),
+    });
+    assert.equal(staleBrand.status, 409);
+    assert.equal(((await staleBrand.json()) as StudioErrorResponse).error.code, "conflict");
+
+    const invalidBrand = await fetch(brandUrl("growth"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: JSON.stringify({
+        expectedRevision: 2,
+        input: {
+          ...brandInput,
+          mediaAssets: [{ kind: "image", label: "Bad", filename: "../escape.png" }],
+        },
+      }),
+    });
+    assert.equal(invalidBrand.status, 400);
+    const invalidBrandError = (await invalidBrand.json()) as StudioErrorResponse;
+    assert.equal(invalidBrandError.error.code, "invalid");
+    assert.ok(
+      invalidBrandError.error.issues?.some((issue) => issue.includes("safe local filename")),
+    );
+
+    const launchBrand = await fetch(brandUrl("launch"));
+    const launchBrandBody = (await launchBrand.json()) as BrandKitResponse;
+    assert.equal(launchBrandBody.brandKit.revision, 1);
+    assert.equal(launchBrandBody.brandKit.name, "Theorvane Launch");
+
+    const settingsInput: WorkspaceSettingsInput = {
+      defaultFormats: ["1:1", "4:5"],
+      scheduleTimezone: "Asia/Seoul",
+      scheduleSlotMinutes: 30,
+      connections: { youtube: false, instagram: true, tiktok: true },
+      monthlyBudgetKrw: 500000,
+      externalHosting: false,
+    };
+    const invalidSettings = await fetch(settingsUrl("growth"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: JSON.stringify({
+        expectedRevision: 1,
+        input: { ...settingsInput, externalHosting: true },
+      }),
+    });
+    assert.equal(invalidSettings.status, 400);
+    assert.ok(
+      ((await invalidSettings.json()) as StudioErrorResponse).error.issues?.some((issue) =>
+        issue.includes("externalHosting"),
+      ),
+    );
+
+    const saveSettings = await fetch(settingsUrl("growth"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: JSON.stringify({ expectedRevision: 1, input: settingsInput }),
+    });
+    assert.equal(saveSettings.status, 200);
+    const savedSettings = (await saveSettings.json()) as WorkspaceSettingsResponse;
+    assert.equal(savedSettings.settings.revision, 2);
+    assert.deepEqual(savedSettings.settings.defaultFormats, ["1:1", "4:5"]);
+    assert.equal(savedSettings.settings.monthlyBudgetKrw, 500000);
+
+    const wrongReset = await fetch(resetUrl("growth"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: JSON.stringify({ expectedBrandRevision: 2, expectedSettingsRevision: 1 }),
+    });
+    assert.equal(wrongReset.status, 409);
+    assert.equal(((await wrongReset.json()) as StudioErrorResponse).error.code, "conflict");
+
+    const reset = await fetch(resetUrl("growth"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: JSON.stringify({ expectedBrandRevision: 2, expectedSettingsRevision: 2 }),
+    });
+    assert.equal(reset.status, 200);
+    const resetBody = (await reset.json()) as ResetWorkspaceConfigResponse;
+    assert.equal(resetBody.brandKit.name, "Theorvane");
+    assert.equal(resetBody.brandKit.revision, 3);
+    assert.deepEqual(resetBody.settings.defaultFormats, ["9:16", "16:9", "1:1"]);
+    assert.equal(resetBody.settings.revision, 3);
+    assert.equal(resetBody.settings.monthlyBudgetKrw, 300000);
+
+    const getMethodNotAllowed = await fetch(resetUrl("growth"));
+    assert.equal(getMethodNotAllowed.status, 405);
+    assert.equal(getMethodNotAllowed.headers.get("allow"), "POST");
+  });
+
+  it("runs the injected StudioClient brand/settings contract against real HTTP", async (t) => {
+    const dir = createTempDir(t);
+    const server = await startServer(t, join(dir, "studio.sqlite"));
+    const browserLikeFetch: typeof fetch = (input, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      if (method !== "GET" && method !== "HEAD") headers.set("Origin", server.origin);
+      return fetch(input, { ...init, headers });
+    };
+    const client = createStudioClient({
+      fetch: browserLikeFetch,
+      apiBase: "./api/",
+      documentBase: `${server.origin}/`,
+    });
+
+    const growthBrand = await client.getBrandKit("growth");
+    const launchBrand = await client.getBrandKit("launch");
+    assert.equal(growthBrand.preset, "theorvane");
+    assert.equal(launchBrand.preset, "mono");
+    assert.equal(growthBrand.name, "Theorvane");
+    assert.equal(launchBrand.name, "Theorvane Launch");
+
+    const savedBrand = await client.saveBrandKit(
+      "growth",
+      {
+        name: "Client Brand",
+        accent: BRAND_PRESETS.theorvane.accent,
+        ink: BRAND_PRESETS.theorvane.ink,
+        paper: BRAND_PRESETS.theorvane.paper,
+        tone: BRAND_TONES[0],
+        mediaAssets: [{ kind: "logo", label: "Logo", filename: "client-logo.svg" }],
+      },
+      { expectedRevision: 1 },
+    );
+    assert.equal(savedBrand.revision, 2);
+    assert.equal(savedBrand.name, "Client Brand");
+    assert.equal(savedBrand.preset, "theorvane");
+
+    await assert.rejects(
+      async () =>
+        await client.saveBrandKit(
+          "growth",
+          {
+            name: "Stale",
+            accent: BRAND_PRESETS.theorvane.accent,
+            ink: BRAND_PRESETS.theorvane.ink,
+            paper: BRAND_PRESETS.theorvane.paper,
+            tone: BRAND_TONES[0],
+            mediaAssets: [],
+          },
+          { expectedRevision: 1 },
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof StudioClientError);
+        assert.equal(error.code, "conflict");
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      async () =>
+        await client.saveBrandKit(
+          "growth",
+          {
+            name: "Unsafe",
+            accent: "#000000",
+            ink: "#111111",
+            paper: "#FFFFFF",
+            tone: BRAND_TONES[0],
+            mediaAssets: [
+              { kind: "logo", label: "Bad", filename: "https://example.invalid/a.svg" },
+            ],
+          },
+          { expectedRevision: 2 },
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof StudioClientError);
+        assert.equal(error.code, "invalid");
+        assert.ok(error.issues?.some((issue) => issue.includes("safe local filename")));
+        return true;
+      },
+    );
+
+    const growthSettings = await client.getSettings("growth");
+    assert.equal(growthSettings.scheduleSlotMinutes, 15);
+    const savedSettings = await client.saveSettings(
+      "growth",
+      {
+        defaultFormats: ["9:16", "4:5"],
+        scheduleTimezone: "Asia/Seoul",
+        scheduleSlotMinutes: 60,
+        connections: { youtube: false, instagram: false, tiktok: true },
+        monthlyBudgetKrw: 250000,
+        externalHosting: false,
+      },
+      { expectedRevision: 1 },
+    );
+    assert.equal(savedSettings.revision, 2);
+    assert.deepEqual(savedSettings.defaultFormats, ["9:16", "4:5"]);
+    assert.equal(savedSettings.monthlyBudgetKrw, 250000);
+
+    const reset = await client.resetWorkspaceConfig("growth", {
+      expectedBrandRevision: 2,
+      expectedSettingsRevision: 2,
+    });
+    assert.equal(reset.brandKit.name, "Theorvane");
+    assert.equal(reset.brandKit.revision, 3);
+    assert.equal(reset.settings.scheduleSlotMinutes, 15);
+    assert.equal(reset.settings.revision, 3);
+
+    const launchAfter = await client.getBrandKit("launch");
+    assert.equal(launchAfter.revision, 1);
+    assert.equal(launchAfter.name, "Theorvane Launch");
   });
 });

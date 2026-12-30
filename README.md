@@ -19,25 +19,34 @@ Input (webpage / app / manual)
 3. **Review:** Approve the exact content, targets, and schedule before anything is published.
 4. **Publish:** Send approved output to connected channels with a local ledger and safe retries.
 
-## Studio shell and local sources (Phase 1–2)
+## Studio shell, local sources, and brand settings (Phase 1–3)
 
 `frontend/` contains the local-first React 19 + Vite 8 + TypeScript Studio renderer built on the exact public `@theorvane/design-system` v2.4.0 tarball and its accessible Radix-based controls. The shell provides:
 
 - A flat Postiz-style left rail with workspace switching between isolated `Theorvane Growth` and `Theorvane Launch` workspaces, six destinations in demo order, sticky KST date/queue status, platform filters, a new-campaign route link, and a persisted light/dark theme with system preference as the initial default.
 - Launch calendar week (Monday-start) and month grids with today/previous/next navigation, an unscheduled tray, clickable read-only fixture details, and status/platform-filtered launch queue counts. Calendar fixtures remain explicit and seeded until the scheduling stage.
 - A functional Sources library backed by the local SQLite service: loading, empty, unavailable/error, validation, and conflict states; workspace-isolated lists; create and edit flows with revisioned saves and stale-revision conflict handling; pasted facts with provenance and editable corrections; URL references stored as inert text without fetching; URL-only input requires pasted text or an explicit sample.
-- Meaningful offline empty states for Composer, Media / Brand Kit, Analytics, and Settings; no pretend submit actions and no future feature implementations.
-- localStorage persistence only for the theme override; sources persist in the local SQLite database.
+- Functional Media / Brand Kit and Settings routes backed by workspace-scoped SQLite: workspace brand presets/custom hex palettes with live preview and WCAG contrast feedback, safe inert local media reference metadata, default output formats, KST schedule slot, mock channel connection statuses, KRW budget, deterministic scoped reset confirmation, and external hosting fixed OFF; loading, empty, validation, conflict-reload, save, and retry states with cross-remount write coordination.
+- Meaningful offline empty states for Composer and Analytics; no pretend submit actions and no future feature implementations.
+- localStorage persistence only for the theme override; sources, brand kits, and workspace settings persist in the local SQLite database.
 
 The renderer uses `html[data-theme="theorvane"]` with `data-theme-mode="light|dark"`, relative asset output by default, and hash navigation (`#/calendar`, `#/composer`, `#/sources`, ...). `VITE_ASSET_BASE` overrides the Vite asset base (default `./`). `VITE_API_BASE` defaults to `./api/` and is normalized against `document.baseURI`, so a build served at `/studio/` calls `/studio/api/` by default (the local server accepts both `/api/` and `/studio/api/`). `VITE_API_PROXY_TARGET` is optional and only installed for an explicit loopback target such as `http://127.0.0.1:4317`; non-loopback, credentialed, or malformed targets throw before any dev/preview proxy is installed.
 
-### Local Studio service (Phase 2 / PR 2)
+### Local Studio service (Phase 2–3)
 
-`server/` owns the loopback-only Node HTTP service and `node:sqlite` database. It binds only `127.0.0.1`, serves the built frontend from `frontend/dist` at `/` and `/studio/` for same-origin production use, and exposes workspace-scoped source operations at `GET`/`POST /api/workspaces/:workspaceId/sources`:
+`server/` owns the loopback-only Node HTTP service and `node:sqlite` database. It binds only `127.0.0.1`, serves the built frontend from `frontend/dist` at `/` and `/studio/` for same-origin production use, and exposes workspace-scoped operations at:
+
+- `GET`/`POST /api/workspaces/:workspaceId/sources`
+- `GET`/`POST /api/workspaces/:workspaceId/brand`
+- `GET`/`POST /api/workspaces/:workspaceId/settings`
+- `POST /api/workspaces/:workspaceId/reset`
+
+(also mounted under `/studio/api/...` for subpath builds).
 
 - Migrations in `server/database.ts` run atomically with `schema_migrations` tracking; the deterministic Growth demo sources are seeded once by migration `002_seed_demo_sources_once`, so restarts preserve edits and never duplicate demo data. Launch starts empty to demonstrate workspace isolation and the empty state.
 - Every write validates the body shape and `SourceInput` server-side with the existing `validateSourceInput`; URLs are stored as references without any outbound fetch; pasted content is provenance-marked and editable; URL-only writes return `400` asking for pasted text or `useSample: true` explicit sample content; edits require `sourceId` and `expectedRevision` and stale or cross-workspace edits return `409 conflict`.
-- HTTP boundaries reject non-loopback `Host` values, require same-origin loopback `Origin` for writes, reject cross-origin reads/writes, malformed or non-JSON bodies, wrong content types, wrong methods, oversized bodies over 1 MiB, and invalid workspace identifiers; SQL is parameterized and static paths stay confined to `frontend/dist`.
+- Migration `003_studio_brand_settings_schema` adds workspace-scoped `brand_kits` and `workspace_settings` rows with deterministic Growth (Theorvane/Signal Pink) and Launch (Mono) defaults while preserving existing Phase 2 source tables/data. Brand saves validate name (`<= 24` chars), `#RRGGBB` accent/ink/paper, tone allowlist, and safe inert media metadata (kind, label, local filename without paths/URLs/control chars, unique filenames, max 8) and recompute preset (`theorvane`/`mono`/`custom`) with optimistic revision checks. Settings saves validate non-empty unique default formats (`9:16`, `16:9`, `1:1`, `4:5`), fixed `Asia/Seoul` timezone, slot minutes (`15`/`30`/`60`), mock connection booleans, integer KRW budget (`0..1,000,000,000`), and reject anything except `externalHosting: false`. Scoped reset restores only the confirmed workspace's brand and settings defaults, increments revisions, preserves sources and other workspaces, and rolls back atomically on a stale brand or settings revision.
+- HTTP boundaries reject non-loopback `Host` values, require same-origin loopback `Origin` for writes, reject cross-origin reads/writes, malformed or non-JSON bodies, wrong content types, wrong methods, oversized bodies over 1 MiB, and invalid workspace identifiers; SQL is parameterized and static paths stay confined to `frontend/dist`; no external URL fetching, paid calls, social publishing, credentials, or hosting exist in these flows.
 
 Run the same-origin production service after building:
 
@@ -63,11 +72,12 @@ Never expose the service or dev server publicly.
 ## Repository layout
 
 - `src/` — core domain types and validation helpers.
-  - `studio.ts` — shared JSON source/workspace/error types and client contract shapes.
+  - `studio.ts` — shared JSON source/workspace/brand-kit/settings/error types, presets, and contrast/preset helpers.
 - `server/` — loopback-only Node Studio service: `database.ts` (SQLite migrations and seeds), `studio-service.ts` (validation/use cases), `http.ts` (host/origin/body boundaries, API, static serving), and `index.ts` (entrypoint).
 - `frontend/` — React Studio renderer (`index.html`, `vite.config.ts`, `tsconfig.json`, `src/`).
   - `src/calendar/` — pure KST calendar helpers, isolated workspace fixtures, and calendar/queue UI.
   - `src/sources/` — injected concrete `StudioClient` and the functional sources library UI.
+  - `src/settings/` — concrete workspace config flow and functional Brand Kit & Settings UI (presets, contrast feedback, inert media metadata, connections, KST slots, formats, KRW budget, scoped reset).
 - `test/` — offline Node test runner tests, including calendar/filter fixtures, SQLite/service migrations and revisions, HTTP boundaries, and client contract tests.
 - `scripts/check.mjs` — repository verification harness.
 - `docs/architecture.md` — architecture, the nine-stage implementation sequence, and the minimal Electron-ready contract.
@@ -106,7 +116,7 @@ The cohesive nine-stage sequence is documented in [`docs/architecture.md`](docs/
 
 1. **Studio shell (PR 1)** — React/Vite shell, KST calendar/queue fixtures, theme, workspace/channel filters, responsive empty states. No Electron packaging.
 2. **Local workspace and ingest (PR 2)** — loopback-only Node service, SQLite migrations, seeded demo data once, workspace-scoped source revisions, server validation, inert URL references, provenance/explicit sample, stale-revision conflicts, injected StudioClient, and functional Sources UI.
-3. **Brand and settings** — workspace presets/colors, local media, formats, KST schedule, mock channel status, KRW budget, hosted mode off.
+3. **Brand and settings (PR 3)** — workspace brand presets/custom colors with contrast feedback, safe local media reference metadata, default formats, KST schedule slots, mock channel connection status, KRW budget, scoped reset confirmation, hosting fixed OFF, and tests for persistence/isolation/validation/conflicts/UI races.
 4. **Composer and storyboard** — source to value proposition, tone, editable four-scene script, channel copy and previews, revisioned drafts.
 5. **Local video studio** — timeline play/seek, local canvas render and supported `MediaRecorder` export with explicit fallback, hashed output bound to draft/brand revisions.
 6. **Cost approval and ledger** — free path, itemized simulated estimate, explicit one-use approvals, atomic budget reservation/consume/release, simulated versus real charges.
@@ -114,21 +124,26 @@ The cohesive nine-stage sequence is documented in [`docs/architecture.md`](docs/
 8. **Offline queue and analytics** — transactional claims, idempotent attempts/receipts, bounded retries, unknown reconciliation, local queue/events/analytics.
 9. **Desktop host contract** — narrow preload contract exercised through a local host harness when desktop work begins; no packaging, updater, distribution, or speculative adapters.
 
-## Minimal Electron-ready contract (not implemented in PR 2)
+## Minimal Electron-ready contract (not implemented in PR 3)
 
 The renderer stays browser-only and never reads Node, Electron, `process`, `require`, or filesystem globals. The Vite base is relative/configurable (`./` by default) and all navigation is hash-based, so the build can be served from a loopback path (including subpaths such as `/studio/`) and loaded by a future desktop host through its own supported local asset protocol. Loopback serving (`npm run serve` or `npm run preview -- --host 127.0.0.1`) is the supported browser path; opening `frontend/dist/index.html` directly via `file://` in Chrome/Chromium is not supported because it blocks the module and stylesheet under file CORS and leaves a blank page.
 
-The renderer uses an injected concrete `StudioClient` (`frontend/src/sources/client.ts`) created once in `main.tsx` with `fetch` and a same-origin relative API base. When desktop work begins, the preload exposes only named operations through `contextBridge` using allowlisted `studio:listSources` and `studio:saveSource` IPC channels:
+The renderer uses an injected concrete `StudioClient` (`frontend/src/sources/client.ts`) created once in `main.tsx` with `fetch` and a same-origin relative API base. When desktop work begins, the preload exposes only named operations through `contextBridge` using allowlisted `studio:listSources`, `studio:saveSource`, `studio:getBrandKit`, `studio:saveBrandKit`, `studio:getSettings`, `studio:saveSettings`, and `studio:resetWorkspaceConfig` IPC channels:
 
 - `listSources(workspaceId): Promise<Source[]>`
 - `saveSource(workspaceId, input: SourceInput, options?: { sourceId?: string; expectedRevision?: number; useSample?: boolean }): Promise<Source>`
+- `getBrandKit(workspaceId): Promise<BrandKit>`
+- `saveBrandKit(workspaceId, input: BrandKitInput, options: { expectedRevision: number }): Promise<BrandKit>`
+- `getSettings(workspaceId): Promise<WorkspaceSettings>`
+- `saveSettings(workspaceId, input: WorkspaceSettingsInput, options: { expectedRevision: number }): Promise<WorkspaceSettings>`
+- `resetWorkspaceConfig(workspaceId, options: { expectedBrandRevision: number; expectedSettingsRevision: number }): Promise<{ brandKit: BrandKit; settings: WorkspaceSettings }>`
 
-No arbitrary `invoke`, URLs, SQL, paths, or secrets are exposed. The host keeps `sandbox` and `contextIsolation` on and `nodeIntegration` off. The main process validates the sender, workspace allowlist, and payload shape, then calls the same concrete `createStudioService` use cases as the HTTP service; source validation, workspace isolation, revision conflict checks, and provenance rules remain identical across transports. HTTP boundary tests (`Host`, same-origin `Origin`, body size/type, method) are transport-specific; any future IPC transport must add equivalent sender/payload/isolation tests. A desktop host must supply a supported local asset loading policy rather than relying on Chromium `file://`. Renderer builds remain independent of Electron; packaging, updater, distribution, and speculative platform adapters are out of scope.
+No arbitrary `invoke`, URLs, SQL, paths, or secrets are exposed. The host keeps `sandbox` and `contextIsolation` on and `nodeIntegration` off. The main process validates the sender, workspace allowlist, and payload shape, then calls the same concrete `createStudioService` use cases as the HTTP service; source validation, brand/settings validation, workspace isolation, revision conflict checks, scoped reset rules, and provenance remain identical across transports. HTTP boundary tests (`Host`, same-origin `Origin`, body size/type, method) are transport-specific; any future IPC transport must add equivalent sender/payload/isolation tests. A desktop host must supply a supported local asset loading policy rather than relying on Chromium `file://`. Renderer builds remain independent of Electron; packaging, updater, distribution, and speculative platform adapters are out of scope.
 
 ## Security and approval model
 
 - Never commit secrets, tokens, credentials, or real `.env` files.
-- Paid generation calls require explicit per-call approval; no URL autofetches, external hosting, or paid/social calls occur in the local source flow.
+- Paid generation calls require explicit per-call approval; no URL autofetches, external hosting, or paid/social calls occur in the local source/brand/settings flows.
 - External public media hosting is OFF by default; local files and direct uploads are preferred.
 - Publishing requires an explicit approval gate for the exact content and targets.
 
@@ -136,7 +151,7 @@ See [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), and [CONTRIBUTING.md](CO
 
 ## Status
 
-Phase 1 delivers the Studio shell and its pure fixture tests. Phase 2 delivers the local SQLite workspace/source ingest service, injected `StudioClient`, and functional Sources library; calendar fixtures remain explicit until scheduling, and generation, review, scheduling, publishing, analytics, and the desktop host are not implemented yet. See [docs/architecture.md](docs/architecture.md) for the planned structure and `docs/plans/` for historical context from OpenScene.
+Phase 1 delivers the Studio shell and its pure fixture tests. Phase 2 delivers the local SQLite workspace/source ingest service, injected `StudioClient`, and functional Sources library. Phase 3 delivers workspace-scoped Brand Kit and Settings persistence/UI with contrast feedback, safe media metadata, defaults, scoped reset, and conflict/isolation handling; calendar fixtures remain explicit until scheduling, and generation, review, scheduling, publishing, analytics, and the desktop host are not implemented yet. See [docs/architecture.md](docs/architecture.md) for the planned structure and `docs/plans/` for historical context from OpenScene.
 
 ## License
 
