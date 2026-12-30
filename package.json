@@ -1,0 +1,23 @@
+{
+  "name": "adfuse",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Turn a brand webpage, app, or product manual into promotional videos and publish them across channels.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "test": "node --test test/*.test.ts",
+    "diff-check": "node scripts/check.mjs --diff-only",
+    "check": "node scripts/check.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
+  }
+}
