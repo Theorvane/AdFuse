@@ -6,6 +6,10 @@
  * deterministic and testable with fixed clocks.
  */
 
+import type { WorkspaceId } from "../../../src/studio.ts";
+
+export type { WorkspaceId };
+
 export const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
 export const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -17,7 +21,6 @@ export type ChannelId = "youtube-shorts" | "youtube-long" | "instagram-reels" | 
 export type JobStatus = "draft" | "scheduled" | "published" | "failed";
 export type StatusFilter = "all" | JobStatus;
 export type CalendarView = "week" | "month";
-export type WorkspaceId = "growth" | "launch";
 export type PlatformFilters = Record<Platform, boolean>;
 
 export interface ChannelDefinition {

@@ -38,6 +38,8 @@ import {
   weeklyScheduledCount,
 } from "./calendar/calendar.ts";
 import { createWorkspaceFixtures, WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
+import type { StudioClient } from "./sources/client.ts";
+import { Sources } from "./sources/Sources.tsx";
 
 type Route = "calendar" | "composer" | "sources" | "brand" | "analytics" | "settings";
 
@@ -68,7 +70,7 @@ interface OfflineCopy {
   readonly emptyDescription: string;
 }
 
-type OfflineRouteId = Exclude<Route, "calendar">;
+type OfflineRouteId = Exclude<Route, "calendar" | "sources">;
 
 const OFFLINE_COPY: Record<OfflineRouteId, OfflineCopy> = {
   composer: {
@@ -79,15 +81,6 @@ const OFFLINE_COPY: Record<OfflineRouteId, OfflineCopy> = {
     emptyTitle: "컴포저는 다음 단계에서 연결됩니다",
     emptyDescription:
       "소스 수집, 브랜드 설정, 장면 편집과 초안 저장이 준비되면 이 화면에서 스토리보드를 만들 수 있습니다. 지금은 런치 캘린더의 샘플 일정만 둘러볼 수 있습니다.",
-  },
-  sources: {
-    eyebrow: "03",
-    en: "Sources",
-    title: "소스 라이브러리",
-    lead: "현재 캠페인에 연결된 링크와 문서 파일명, 추출된 가치 제안을 확인하는 화면입니다. 로컬 소스 저장은 다음 단계에서 연결됩니다.",
-    emptyTitle: "소스 라이브러리는 아직 오프라인 준비 단계입니다",
-    emptyDescription:
-      "URL과 붙여넣은 내용을 로컬 워크스페이스에 저장하고 검증하는 기능이 준비되면 이 화면에서 소스를 관리할 수 있습니다. 지금은 샘플 일정 외의 소스는 저장되지 않습니다.",
   },
   brand: {
     eyebrow: "04",
@@ -156,7 +149,7 @@ function navMeta(route: Route, jobCount: number): string {
     case "composer":
       return "예정";
     case "sources":
-      return "예정";
+      return "LOCAL";
     case "brand":
       return "KIT";
     case "analytics":
@@ -326,7 +319,7 @@ function OfflineRoute({ route }: { readonly route: OfflineRouteId }) {
   );
 }
 
-export function App() {
+export function App({ client }: { readonly client: StudioClient }) {
   const [seedNow] = useState(() => Date.now());
   const [now, setNow] = useState(seedNow);
   const [fixtures] = useState(() => createWorkspaceFixtures(seedNow));
@@ -556,8 +549,8 @@ export function App() {
         </div>
         <p className="side-kicker">LOCAL / OFFLINE</p>
         <p>
-          생성·예약·게시·연결은 아직 구현되지 않았습니다. 샘플 픽스처는 워크스페이스별로 분리되어
-          있으며 새로고침하면 초기화됩니다.
+          생성·예약·게시·연결은 아직 구현되지 않았습니다. 소스 라이브러리는 로컬 SQLite에 저장되며,
+          캘린더 샘플 픽스처는 새로고침하면 초기화됩니다.
         </p>
         <p className="side-ver">
           THEORVANE DS v2.4.0 · SIGNAL PINK
@@ -717,6 +710,13 @@ export function App() {
                   onToday={resetToToday}
                   onViewChange={setCalendarView}
                   view={calendarView}
+                />
+              ) : route === "sources" ? (
+                <Sources
+                  client={client}
+                  key={workspaceId}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
                 />
               ) : (
                 <OfflineRoute route={route} />

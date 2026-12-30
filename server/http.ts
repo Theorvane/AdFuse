@@ -1,0 +1,381 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { extname, resolve, sep } from "node:path";
+import {
+  isLoopbackHostname,
+  type ListSourcesResponse,
+  type SaveSourceResponse,
+  type StudioApiError,
+  type StudioErrorCode,
+  type StudioErrorResponse,
+} from "../src/studio.ts";
+import type { StudioService } from "./studio-service.ts";
+
+export const MAX_STUDIO_BODY_BYTES = 1024 * 1024;
+
+export interface StudioHttpServerOptions {
+  readonly service: StudioService;
+  readonly staticDir?: string;
+}
+
+export interface StudioHttpServer {
+  listen(port?: number): Promise<{ readonly port: number; readonly origin: string }>;
+  close(): Promise<void>;
+}
+
+const CONTENT_TYPES: Readonly<Record<string, string>> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(body),
+    "Content-Type": "application/json; charset=utf-8",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(body);
+}
+
+function sendError(
+  res: ServerResponse,
+  status: number,
+  code: StudioErrorCode,
+  message: string,
+  issues?: readonly string[],
+): void {
+  const error: StudioApiError =
+    issues === undefined ? { code, message } : { code, message, issues };
+  const payload: StudioErrorResponse = { error };
+  sendJson(res, status, payload);
+}
+
+interface ParsedHost {
+  readonly host: string;
+  readonly hostname: string;
+}
+
+function parseHostHeader(hostHeader: string): ParsedHost | null {
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    if (
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
+      parsed.pathname !== "/" ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      return null;
+    }
+    return { host: parsed.host.toLowerCase(), hostname: parsed.hostname };
+  } catch {
+    return null;
+  }
+}
+
+function checkRequestBoundary(req: IncomingMessage): string | null {
+  const hostHeader = req.headers.host;
+  if (typeof hostHeader !== "string") return "Host header is required.";
+  const host = parseHostHeader(hostHeader);
+  if (host === null || !isLoopbackHostname(host.hostname)) {
+    return "Host must be a loopback address.";
+  }
+
+  const method = (req.method ?? "GET").toUpperCase();
+  const isWrite = method !== "GET" && method !== "HEAD";
+  const originHeader = req.headers.origin;
+  if (originHeader === undefined) {
+    return isWrite ? "Origin header is required for writes." : null;
+  }
+  if (typeof originHeader !== "string") return "Origin header is invalid.";
+
+  let origin: URL;
+  try {
+    origin = new URL(originHeader);
+  } catch {
+    return "Origin header is invalid.";
+  }
+  if (
+    originHeader === "null" ||
+    (origin.protocol !== "http:" && origin.protocol !== "https:") ||
+    origin.username.length > 0 ||
+    origin.password.length > 0 ||
+    origin.pathname !== "/" ||
+    origin.search.length > 0 ||
+    origin.hash.length > 0 ||
+    !isLoopbackHostname(origin.hostname) ||
+    origin.host.toLowerCase() !== host.host
+  ) {
+    return "Only same-origin loopback requests are allowed.";
+  }
+  return null;
+}
+
+type BodyReadResult =
+  | { readonly ok: true; readonly body: unknown }
+  | { readonly ok: false; readonly status: number; readonly message: string };
+
+async function readJsonBody(req: IncomingMessage): Promise<BodyReadResult> {
+  const contentType = req.headers["content-type"];
+  const mediaType =
+    typeof contentType === "string" ? (contentType.split(";")[0]?.trim().toLowerCase() ?? "") : "";
+  if (mediaType !== "application/json") {
+    req.resume();
+    return { ok: false, status: 415, message: "Content-Type must be application/json." };
+  }
+
+  const contentLengthHeader = req.headers["content-length"];
+  if (contentLengthHeader !== undefined) {
+    const declared = Number(contentLengthHeader);
+    if (!Number.isInteger(declared) || declared < 0) {
+      req.resume();
+      return { ok: false, status: 400, message: "Content-Length header is invalid." };
+    }
+    if (declared > MAX_STUDIO_BODY_BYTES) {
+      req.resume();
+      return { ok: false, status: 413, message: "Request body is too large." };
+    }
+  }
+
+  return await new Promise<BodyReadResult>((resolvePromise) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let tooLarge = false;
+    req.on("data", (chunk: Buffer) => {
+      if (tooLarge) return;
+      total += chunk.length;
+      if (total > MAX_STUDIO_BODY_BYTES) {
+        tooLarge = true;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (tooLarge) {
+        resolvePromise({ ok: false, status: 413, message: "Request body is too large." });
+        return;
+      }
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (raw.trim().length === 0) {
+        resolvePromise({ ok: false, status: 400, message: "Request body must not be empty." });
+        return;
+      }
+      try {
+        resolvePromise({ ok: true, body: JSON.parse(raw) as unknown });
+      } catch {
+        resolvePromise({ ok: false, status: 400, message: "Request body must be valid JSON." });
+      }
+    });
+    req.on("error", () => {
+      resolvePromise({ ok: false, status: 400, message: "Request body could not be read." });
+    });
+  });
+}
+
+function toApiPath(pathname: string): string | null {
+  const withoutStudio =
+    pathname === "/studio" || pathname.startsWith("/studio/")
+      ? pathname.slice("/studio".length)
+      : pathname;
+  if (withoutStudio === "/api" || withoutStudio.startsWith("/api/")) {
+    return withoutStudio;
+  }
+  return null;
+}
+
+async function handleApiRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  apiPath: string,
+  service: StudioService,
+): Promise<void> {
+  const match = /^\/api\/workspaces\/([^/]+)\/sources\/?$/.exec(apiPath);
+  if (match === null) {
+    sendError(res, 404, "invalid", "API route not found.");
+    return;
+  }
+
+  let workspaceId: string;
+  try {
+    workspaceId = decodeURIComponent(match[1] ?? "");
+  } catch {
+    sendError(res, 400, "invalid", "Workspace identifier is not valid URL encoding.");
+    return;
+  }
+
+  if (method === "GET") {
+    const result = service.listSources(workspaceId);
+    if (!result.ok) {
+      sendError(res, 400, result.code, result.message);
+      return;
+    }
+    const payload: ListSourcesResponse = { sources: result.sources };
+    sendJson(res, 200, payload);
+    return;
+  }
+
+  if (method === "POST") {
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return;
+    }
+    const result = service.saveSource(workspaceId, bodyResult.body);
+    if (!result.ok) {
+      sendError(
+        res,
+        result.code === "conflict" ? 409 : 400,
+        result.code,
+        result.message,
+        result.issues,
+      );
+      return;
+    }
+    const payload: SaveSourceResponse = { source: result.source };
+    sendJson(res, result.created ? 201 : 200, payload);
+    return;
+  }
+
+  res.setHeader("Allow", "GET, POST");
+  sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+}
+
+function sendStaticFile(
+  res: ServerResponse,
+  staticDir: string,
+  pathname: string,
+  method: string,
+  search: string,
+): void {
+  if (method !== "GET" && method !== "HEAD") {
+    res.setHeader("Allow", "GET, HEAD");
+    sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+    return;
+  }
+  if (pathname === "/studio") {
+    res.writeHead(308, { Location: `/studio/${search}` });
+    res.end();
+    return;
+  }
+
+  let staticPath = pathname;
+  if (staticPath.startsWith("/studio/")) {
+    staticPath = staticPath.slice("/studio".length);
+  }
+  if (staticPath === "/" || staticPath === "") staticPath = "/index.html";
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(staticPath);
+  } catch {
+    sendError(res, 400, "invalid", "Request path is not valid URL encoding.");
+    return;
+  }
+  if (decoded.includes("\0")) {
+    sendError(res, 400, "invalid", "Request path is invalid.");
+    return;
+  }
+
+  const root = resolve(staticDir);
+  const candidate = resolve(root, decoded.replace(/^\/+/, ""));
+  if (candidate !== root && !candidate.startsWith(`${root}${sep}`)) {
+    sendError(res, 404, "invalid", "Not found.");
+    return;
+  }
+  if (!existsSync(candidate) || !statSync(candidate).isFile()) {
+    sendError(res, 404, "invalid", "Not found.");
+    return;
+  }
+
+  const file = readFileSync(candidate);
+  const contentType = CONTENT_TYPES[extname(candidate).toLowerCase()] ?? "application/octet-stream";
+  res.writeHead(200, {
+    "Cache-Control": candidate.endsWith("index.html")
+      ? "no-cache"
+      : "public, max-age=31536000, immutable",
+    "Content-Length": file.byteLength,
+    "Content-Type": contentType,
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+  });
+  if (method === "HEAD") res.end();
+  else res.end(file);
+}
+
+async function handleRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  service: StudioService,
+  staticDir: string | undefined,
+): Promise<void> {
+  const boundaryFailure = checkRequestBoundary(req);
+  if (boundaryFailure !== null) {
+    sendError(res, 403, "invalid", boundaryFailure);
+    return;
+  }
+
+  let requestUrl: URL;
+  try {
+    requestUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+  } catch {
+    sendError(res, 400, "invalid", "Request URL is invalid.");
+    return;
+  }
+  const method = (req.method ?? "GET").toUpperCase();
+  const apiPath = toApiPath(requestUrl.pathname);
+  if (apiPath !== null) {
+    await handleApiRequest(req, res, method, apiPath, service);
+    return;
+  }
+  if (staticDir !== undefined) {
+    sendStaticFile(res, staticDir, requestUrl.pathname, method, requestUrl.search);
+    return;
+  }
+  sendError(res, 404, "invalid", "Not found.");
+}
+
+export function createStudioHttpServer(options: StudioHttpServerOptions): StudioHttpServer {
+  const server = createServer((req, res) => {
+    void handleRequest(req, res, options.service, options.staticDir).catch(() => {
+      if (!res.headersSent) {
+        sendError(res, 503, "unavailable", "Local Studio service is unavailable.");
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+  });
+
+  return {
+    async listen(port = 0) {
+      await new Promise<void>((resolvePromise, reject) => {
+        const onError = (error: Error) => reject(error);
+        server.once("error", onError);
+        server.listen(port, "127.0.0.1", () => {
+          server.off("error", onError);
+          resolvePromise();
+        });
+      });
+      const address = server.address();
+      if (typeof address !== "object" || address === null) {
+        throw new Error("Studio server did not expose a TCP address");
+      }
+      return { port: address.port, origin: `http://127.0.0.1:${address.port}` };
+    },
+    async close() {
+      await new Promise<void>((resolvePromise, reject) => {
+        server.close((error) => (error ? reject(error) : resolvePromise()));
+        server.closeIdleConnections();
+      });
+    },
+  };
+}
