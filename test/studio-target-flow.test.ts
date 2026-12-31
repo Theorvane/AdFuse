@@ -509,6 +509,21 @@ function createControlledClient(): ControlledClient {
       targetRevocations.push({ workspaceId, input, deferred });
       return deferred.promise;
     },
+    getQueueStudio() {
+      throw new Error("Queue methods are not used in this flow test");
+    },
+    claimPublishTarget() {
+      throw new Error("Queue methods are not used in this flow test");
+    },
+    retryPublishAttempt() {
+      throw new Error("Queue methods are not used in this flow test");
+    },
+    reconcilePublishAttempt() {
+      throw new Error("Queue methods are not used in this flow test");
+    },
+    getAnalyticsStudio() {
+      throw new Error("Queue methods are not used in this flow test");
+    },
   };
   return {
     client,

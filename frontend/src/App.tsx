@@ -8,7 +8,6 @@ import {
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
-  EmptyState,
   IconButton,
   Label,
   RadioGroup,
@@ -26,6 +25,7 @@ import {
 } from "@theorvane/design-system";
 import { applyTheme, type ThemeMode } from "@theorvane/design-system/themes";
 import { useEffect, useRef, useState } from "react";
+import { Analytics } from "./analytics/Analytics.tsx";
 import { Calendar } from "./calendar/Calendar.tsx";
 import {
   type CalendarView,
@@ -249,31 +249,6 @@ function BrandMark() {
       <rect className="lm-accent" height="12" width="12" x="2" y="18" />
       <rect className="lm-main" height="12" width="12" x="18" y="18" />
     </svg>
-  );
-}
-
-function OfflineRoute() {
-  return (
-    <section aria-labelledby="analytics-title" className="view" id="view-analytics">
-      <header className="page-head">
-        <div className="page-head-copy">
-          <h1 className="page-title" id="analytics-title" tabIndex={-1}>
-            애널리틱스
-          </h1>
-        </div>
-      </header>
-      <EmptyState
-        action={
-          <Button asChild className="ctl" size="sm" variant="secondary">
-            <a href="#/calendar">
-              런치 캘린더로 돌아가기 <span aria-hidden="true">→</span>
-            </a>
-          </Button>
-        }
-        description="승인된 게시와 로컬 영수증이 쌓이면 채널별 결과를 이 화면에서 확인할 수 있습니다."
-        title="애널리틱스는 아직 오프라인 준비 단계입니다"
-      />
-    </section>
   );
 }
 
@@ -653,15 +628,20 @@ export function App({ client }: { readonly client: StudioClient }) {
                   workspaceId={workspaceId}
                   workspaceName={workspace.name}
                 />
-              ) : route === "settings" ? (
-                <Settings
+              ) : route === "analytics" ? (
+                <Analytics
                   client={client}
                   key={workspaceId}
                   workspaceId={workspaceId}
                   workspaceName={workspace.name}
                 />
               ) : (
-                <OfflineRoute />
+                <Settings
+                  client={client}
+                  key={workspaceId}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
+                />
               )}
             </main>
           </div>

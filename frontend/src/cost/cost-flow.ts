@@ -12,6 +12,7 @@ import type {
   VideoRenderJob,
   VideoStudioState,
 } from "../../../src/studio.ts";
+import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
 import { videoWriteSnapshot } from "../video/video-flow.ts";
 
@@ -153,9 +154,14 @@ function costWriteSnapshotForOwner(
   }
   const ownVersion = own?.version ?? 0;
   const videoWrites = videoWriteSnapshot(client, workspaceId, excludeTargetOwner);
+  const queueWrites = queueWriteSnapshot(client, workspaceId, excludeOwner);
   return {
-    pending: new Set<Promise<void>>([...ownPending, ...videoWrites.pending]),
-    version: ownVersion + videoWrites.version,
+    pending: new Set<Promise<void>>([
+      ...ownPending,
+      ...videoWrites.pending,
+      ...queueWrites.pending,
+    ]),
+    version: ownVersion + videoWrites.version + queueWrites.version,
   };
 }
 
@@ -164,7 +170,7 @@ export function costWriteSnapshot(
   workspaceId: string,
   excludeTargetOwner?: symbol,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
-  return costWriteSnapshotForOwner(client, workspaceId, undefined, excludeTargetOwner);
+  return costWriteSnapshotForOwner(client, workspaceId, excludeTargetOwner, excludeTargetOwner);
 }
 
 export function pendingCostWriteDrain(

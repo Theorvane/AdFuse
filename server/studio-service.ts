@@ -31,6 +31,10 @@ import {
   isHexColor,
   isIncrementableRevision,
   isMediaAssetKind,
+  isPublishAttemptId,
+  isPublishIdempotencyKey,
+  isPublishOutcome,
+  isPublishResolutionOutcome,
   isScheduleSlotMinutes,
   isStoryboardSceneRole,
   isStoryChannel,
@@ -46,6 +50,12 @@ import {
   MEDIA_ASSET_KINDS,
   type MediaAsset,
   type MediaAssetKind,
+  type PublishAnalytics,
+  type PublishAttempt,
+  type PublishEvent,
+  type PublishOutcome,
+  type PublishReceipt,
+  type PublishResolutionOutcome,
   type ReviewTarget,
   type Source,
   type SourceInput,
@@ -79,6 +89,7 @@ import {
 } from "../src/studio.ts";
 import {
   approveStudioTarget,
+  claimStudioPublishTarget,
   consumeStudioCostApproval,
   costBindingSha256,
   createStudioTarget,
@@ -87,6 +98,7 @@ import {
   getStudioComposerState,
   getStudioCostApproval,
   getStudioCostEstimate,
+  getStudioQueueStudioData,
   getStudioSource,
   getStudioStoryboardDraft,
   getStudioTargetStudioData,
@@ -108,9 +120,11 @@ import {
   listStudioVideoArtifacts,
   listStudioVideoRenderJobs,
   reapplyStudioStoryboardBrand,
+  reconcileStudioPublishAttempt,
   releaseStudioCostApproval,
   reserveStudioCostApproval,
   resetStudioWorkspaceConfig,
+  retryStudioPublishAttempt,
   revokeStudioTarget,
   sweepStudioCostState,
   updateStudioBrandKit,
@@ -255,6 +269,29 @@ export type TargetMutationServiceResult =
     }
   | ServiceFailure;
 
+export type QueueStudioServiceResult =
+  | {
+      readonly ok: true;
+      readonly attempts: PublishAttempt[];
+      readonly receipts: PublishReceipt[];
+      readonly events: PublishEvent[];
+      readonly analytics: PublishAnalytics;
+    }
+  | ServiceFailure;
+
+export type QueueMutationServiceResult =
+  | {
+      readonly ok: true;
+      readonly applied: boolean;
+      readonly attempt: PublishAttempt;
+      readonly receipt: PublishReceipt;
+      readonly attempts: PublishAttempt[];
+      readonly receipts: PublishReceipt[];
+      readonly events: PublishEvent[];
+      readonly analytics: PublishAnalytics;
+    }
+  | ServiceFailure;
+
 export interface StudioService {
   listSources(workspaceId: string): ListSourcesResult;
   saveSource(workspaceId: string, payload: unknown): SaveSourceResult;
@@ -282,6 +319,11 @@ export interface StudioService {
   saveTarget(workspaceId: string, payload: unknown): TargetMutationServiceResult;
   approveTarget(workspaceId: string, payload: unknown): TargetMutationServiceResult;
   revokeTarget(workspaceId: string, payload: unknown): TargetMutationServiceResult;
+  getQueueStudio(workspaceId: string): QueueStudioServiceResult;
+  claimPublishTarget(workspaceId: string, payload: unknown): QueueMutationServiceResult;
+  retryPublishAttempt(workspaceId: string, payload: unknown): QueueMutationServiceResult;
+  reconcilePublishAttempt(workspaceId: string, payload: unknown): QueueMutationServiceResult;
+  getAnalyticsStudio(workspaceId: string): QueueStudioServiceResult;
 }
 
 export interface StudioServiceOptions {
@@ -296,6 +338,17 @@ function invalid(message: string, issues?: readonly string[]): ServiceFailure {
 
 function conflict(message: string): ServiceFailure {
   return { ok: false, code: "conflict", message };
+}
+
+function failureResult(result: {
+  readonly ok: false;
+  readonly code: "invalid" | "conflict";
+  readonly message: string;
+  readonly issues?: readonly string[];
+}): ServiceFailure {
+  return result.issues === undefined
+    ? { ok: false, code: result.code, message: result.message }
+    : { ok: false, code: result.code, message: result.message, issues: result.issues };
 }
 
 function explicitSampleContent(input: SourceInput): string {
@@ -2412,6 +2465,219 @@ export function createStudioService(
         approval: result.approval,
         targets: result.targets,
         approvals: result.approvals,
+      };
+    },
+
+    getQueueStudio(workspaceId) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      const result = getStudioQueueStudioData(db, workspaceId, clock().toISOString());
+      if (!result.ok) return failureResult(result);
+      return {
+        ok: true,
+        attempts: result.attempts,
+        receipts: result.receipts,
+        events: result.events,
+        analytics: result.analytics,
+      };
+    },
+
+    claimPublishTarget(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const targetId = isTargetId(record.targetId) ? record.targetId : null;
+      if (targetId === null) issues.push("targetId must be a valid target id");
+      const expectedRevision = isIncrementableRevision(record.expectedRevision)
+        ? record.expectedRevision
+        : null;
+      if (expectedRevision === null) {
+        issues.push("expectedRevision must be a positive safe integer.");
+      }
+      const confirmedBindingSha256 =
+        typeof record.confirmedBindingSha256 === "string" &&
+        /^[0-9a-f]{64}$/.test(record.confirmedBindingSha256)
+          ? record.confirmedBindingSha256
+          : null;
+      if (confirmedBindingSha256 === null) {
+        issues.push("confirmedBindingSha256 must be a 64-character lowercase hex digest.");
+      }
+      const idempotencyKey = isPublishIdempotencyKey(record.idempotencyKey)
+        ? record.idempotencyKey
+        : null;
+      if (idempotencyKey === null) {
+        issues.push("idempotencyKey must be a valid publish idempotency key.");
+      }
+      let simulatedOutcome: PublishOutcome | undefined;
+      if (record.simulatedOutcome !== undefined) {
+        if (isPublishOutcome(record.simulatedOutcome)) {
+          simulatedOutcome = record.simulatedOutcome;
+        } else {
+          issues.push(
+            "simulatedOutcome must be one of: uploaded, published, inbox-draft, failed, unknown.",
+          );
+        }
+      }
+      if (
+        issues.length > 0 ||
+        targetId === null ||
+        expectedRevision === null ||
+        confirmedBindingSha256 === null ||
+        idempotencyKey === null
+      ) {
+        return invalid("Publish claim request is invalid.", issues);
+      }
+      const result = claimStudioPublishTarget(db, {
+        workspaceId,
+        targetId,
+        expectedRevision,
+        confirmedBindingSha256,
+        idempotencyKey,
+        ...(simulatedOutcome === undefined ? {} : { simulatedOutcome }),
+        nowIso: clock().toISOString(),
+      });
+      if (!result.ok) return failureResult(result);
+      return {
+        ok: true,
+        applied: result.applied,
+        attempt: result.attempt,
+        receipt: result.receipt,
+        attempts: result.attempts,
+        receipts: result.receipts,
+        events: result.events,
+        analytics: result.analytics,
+      };
+    },
+
+    retryPublishAttempt(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const attemptId = isPublishAttemptId(record.attemptId) ? record.attemptId : null;
+      if (attemptId === null) issues.push("attemptId must be a valid publish attempt id");
+      const expectedAttemptRevision = isIncrementableRevision(record.expectedAttemptRevision)
+        ? record.expectedAttemptRevision
+        : null;
+      if (expectedAttemptRevision === null) {
+        issues.push("expectedAttemptRevision must be a positive safe integer.");
+      }
+      const idempotencyKey = isPublishIdempotencyKey(record.idempotencyKey)
+        ? record.idempotencyKey
+        : null;
+      if (idempotencyKey === null) {
+        issues.push("idempotencyKey must be a valid publish idempotency key.");
+      }
+      let simulatedOutcome: PublishOutcome | undefined;
+      if (record.simulatedOutcome !== undefined) {
+        if (isPublishOutcome(record.simulatedOutcome)) {
+          simulatedOutcome = record.simulatedOutcome;
+        } else {
+          issues.push(
+            "simulatedOutcome must be one of: uploaded, published, inbox-draft, failed, unknown.",
+          );
+        }
+      }
+      if (
+        issues.length > 0 ||
+        attemptId === null ||
+        expectedAttemptRevision === null ||
+        idempotencyKey === null
+      ) {
+        return invalid("Publish retry request is invalid.", issues);
+      }
+      const result = retryStudioPublishAttempt(db, {
+        workspaceId,
+        attemptId,
+        expectedAttemptRevision,
+        idempotencyKey,
+        ...(simulatedOutcome === undefined ? {} : { simulatedOutcome }),
+        nowIso: clock().toISOString(),
+      });
+      if (!result.ok) return failureResult(result);
+      return {
+        ok: true,
+        applied: result.applied,
+        attempt: result.attempt,
+        receipt: result.receipt,
+        attempts: result.attempts,
+        receipts: result.receipts,
+        events: result.events,
+        analytics: result.analytics,
+      };
+    },
+
+    reconcilePublishAttempt(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const attemptId = isPublishAttemptId(record.attemptId) ? record.attemptId : null;
+      if (attemptId === null) issues.push("attemptId must be a valid publish attempt id");
+      const expectedAttemptRevision = isIncrementableRevision(record.expectedAttemptRevision)
+        ? record.expectedAttemptRevision
+        : null;
+      if (expectedAttemptRevision === null) {
+        issues.push("expectedAttemptRevision must be a positive safe integer.");
+      }
+      const idempotencyKey = isPublishIdempotencyKey(record.idempotencyKey)
+        ? record.idempotencyKey
+        : null;
+      if (idempotencyKey === null) {
+        issues.push("idempotencyKey must be a valid publish idempotency key.");
+      }
+      const resolvedOutcome = isPublishResolutionOutcome(record.resolvedOutcome)
+        ? (record.resolvedOutcome as PublishResolutionOutcome)
+        : null;
+      if (resolvedOutcome === null) {
+        issues.push("resolvedOutcome must be one of: uploaded, published, inbox-draft, failed.");
+      }
+      if (
+        issues.length > 0 ||
+        attemptId === null ||
+        expectedAttemptRevision === null ||
+        idempotencyKey === null ||
+        resolvedOutcome === null
+      ) {
+        return invalid("Publish reconciliation request is invalid.", issues);
+      }
+      const result = reconcileStudioPublishAttempt(db, {
+        workspaceId,
+        attemptId,
+        expectedAttemptRevision,
+        idempotencyKey,
+        resolvedOutcome,
+        nowIso: clock().toISOString(),
+      });
+      if (!result.ok) return failureResult(result);
+      return {
+        ok: true,
+        applied: result.applied,
+        attempt: result.attempt,
+        receipt: result.receipt,
+        attempts: result.attempts,
+        receipts: result.receipts,
+        events: result.events,
+        analytics: result.analytics,
+      };
+    },
+
+    getAnalyticsStudio(workspaceId) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      const result = getStudioQueueStudioData(db, workspaceId, clock().toISOString());
+      if (!result.ok) return failureResult(result);
+      return {
+        ok: true,
+        attempts: result.attempts,
+        receipts: result.receipts,
+        events: result.events,
+        analytics: result.analytics,
       };
     },
   };

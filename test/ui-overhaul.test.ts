@@ -14,8 +14,9 @@ const SETTINGS = "frontend/src/settings/Settings.tsx";
 const COMPOSER = "frontend/src/composer/Composer.tsx";
 const VIDEO = "frontend/src/video/VideoStudio.tsx";
 const COST = "frontend/src/cost/CostStudio.tsx";
+const ANALYTICS = "frontend/src/analytics/Analytics.tsx";
 const SHELL_CSS = "frontend/src/shell.css";
-const ALL_VIEWS = [APP, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER, VIDEO, COST];
+const ALL_VIEWS = [APP, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER, VIDEO, COST, ANALYTICS];
 
 describe("UI overhaul: DS cascade and calm shell geometry", () => {
   it("loads design-system styles before shell.css and never selects DS classes in shell.css", () => {
@@ -137,17 +138,31 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(calendar, /className="filter-chip ctl"/);
   });
 
-  it("reduces analytics to one EmptyState with a return link and keeps theme wiring", () => {
+  it("replaces the analytics placeholder with DS v2.5 local analytics and keeps theme wiring", () => {
     const app = source(APP);
-    const start = app.indexOf("function OfflineRoute");
-    const end = app.indexOf("export function App");
-    assert.ok(start >= 0 && end > start);
-    const offline = app.slice(start, end);
-    assert.match(offline, /<EmptyState/);
-    assert.match(offline, /href="#\/calendar"/);
-    assert.equal(offline.includes("Badge"), false);
-    assert.equal(offline.includes("eyebrow"), false);
-    assert.equal(offline.includes("panel-kicker"), false);
+    const analytics = source(ANALYTICS);
+    assert.equal(app.includes("OfflineRoute"), false, "offline placeholder removed");
+    assert.match(app, /<Analytics\b/);
+    assert.match(analytics, /<EmptyState/);
+    assert.match(analytics, /href="#\/calendar"/);
+    assert.match(analytics, /<ToggleGroup\b/);
+    assert.match(analytics, /type="multiple"/);
+    assert.match(analytics, /<ToggleGroupItem\b/);
+    assert.match(analytics, /<table\b/);
+    assert.match(analytics, /<caption>/);
+    assert.match(analytics, /aria-sort=/);
+    assert.match(analytics, /<Button\b/);
+    assert.match(analytics, /<Accordion\b/);
+    assert.match(analytics, /<Dialog\b/);
+    assert.match(analytics, /<AlertDialog\b/);
+    assert.match(analytics, /<dl\b/);
+    assert.match(analytics, /aria-label="로컬 영수증 상세 닫기"|focusAnalyticsOnClose/);
+    assert.equal((analytics.match(/<button\b/g) ?? []).length, 0, "no raw button");
+    assert.equal((analytics.match(/<input\b/g) ?? []).length, 0, "no raw input");
+    assert.equal((analytics.match(/<select\b/g) ?? []).length, 0, "no raw select");
+    assert.equal(analytics.includes("Badge"), true);
+    assert.equal(analytics.includes("eyebrow"), false);
+    assert.equal(analytics.includes("panel-kicker"), false);
     assert.match(app, /applyTheme\(document\.documentElement, "theorvane", themeMode\)/);
     assert.match(app, /localStorage\.getItem\(THEME_STORAGE_KEY\)/);
     assert.match(app, /prefers-color-scheme: dark/);
