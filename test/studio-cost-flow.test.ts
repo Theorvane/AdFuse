@@ -1020,4 +1020,33 @@ describe("cost studio flow", () => {
     assert.equal(snapshot.estimates[0]?.id, SECOND_ESTIMATE_ID);
     assert.equal(snapshot.selectedEstimateId, SECOND_ESTIMATE_ID);
   });
+
+  it("maps unauthorized and forbidden failures to session and permission problems", async () => {
+    const controlled = createControlledClient();
+    const flow = createCostStudioFlow(controlled.client, "growth");
+    const cases = [
+      {
+        code: "unauthorized",
+        title: "세션이 만료되었습니다.",
+        detail: "다시 로그인한 뒤 작업을 직접 다시 실행해 주세요.",
+      },
+      {
+        code: "forbidden",
+        title: "접근 권한이 없습니다.",
+        detail: "이 작업을 수행할 권한이 없습니다.",
+      },
+    ] as const;
+    for (const testCase of cases) {
+      const index = controlled.draftLists.length;
+      const loading = flow.load();
+      controlled.draftLists[index]?.deferred.reject(new StudioClientError(testCase.code, "Denied"));
+      controlled.videoGets[index]?.deferred.reject(new StudioClientError(testCase.code, "Denied"));
+      controlled.costGets[index]?.deferred.reject(new StudioClientError(testCase.code, "Denied"));
+      assert.equal(await loading, false);
+      const problem = flow.getSnapshot().loadProblem;
+      assert.equal(problem?.code, testCase.code);
+      assert.equal(problem?.title, testCase.title);
+      assert.equal(problem?.detail, testCase.detail);
+    }
+  });
 });

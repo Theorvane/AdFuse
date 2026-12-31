@@ -219,6 +219,22 @@ function composerProblemFromError(error: unknown): ComposerProblem {
       issues: [],
     };
   }
+  if (error.code === "unauthorized") {
+    return {
+      code: "unauthorized",
+      title: "세션이 만료되었습니다.",
+      detail: "다시 로그인한 뒤 작업을 직접 다시 실행해 주세요.",
+      issues: [],
+    };
+  }
+  if (error.code === "forbidden") {
+    return {
+      code: "forbidden",
+      title: "접근 권한이 없습니다.",
+      detail: "이 작업을 수행할 권한이 없습니다.",
+      issues: [],
+    };
+  }
   return {
     code: "unavailable",
     title: "로컬 컴포저 서비스에 연결할 수 없습니다.",

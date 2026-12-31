@@ -22,10 +22,7 @@ export function adminSettingsLoading(state: AdminSettingsState): AdminSettingsSt
   return { ...state, status: "loading" };
 }
 
-export function adminSettingsLoaded(
-  _state: AdminSettingsState,
-  response: AdminSettingsResponse,
-): AdminSettingsState {
+export function adminSettingsLoaded(response: AdminSettingsResponse): AdminSettingsState {
   return { status: "ready", allowSignup: response.allowSignup, users: response.users };
 }
 
@@ -33,15 +30,8 @@ export function adminSettingsLoadFailed(state: AdminSettingsState): AdminSetting
   return { ...state, status: "error" };
 }
 
-export function adminSettingsSaved(
-  _state: AdminSettingsState,
-  response: AdminSettingsResponse,
-): AdminSettingsState {
+export function adminSettingsSaved(response: AdminSettingsResponse): AdminSettingsState {
   return { status: "ready", allowSignup: response.allowSignup, users: response.users };
-}
-
-export function adminSettingsSaveFailed(state: AdminSettingsState): AdminSettingsState {
-  return state;
 }
 
 export function adminSettingsVisibility(state: AdminSettingsState): AdminSettingsVisibility {

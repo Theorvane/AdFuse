@@ -463,4 +463,33 @@ describe("sources flow async coordination", () => {
     assert.equal(growthAfter.startCreate(), true);
     assert.equal(growthAfter.cancelEdit(), true);
   });
+
+  it("maps unauthorized and forbidden failures to session and permission problems", async () => {
+    const controlled = createControlledClient();
+    const flow = createSourcesFlow(controlled.client, "growth");
+    const cases = [
+      {
+        code: "unauthorized",
+        title: "세션이 만료되었습니다.",
+        detail: "다시 로그인한 뒤 작업을 직접 다시 실행해 주세요.",
+      },
+      {
+        code: "forbidden",
+        title: "접근 권한이 없습니다.",
+        detail: "이 작업을 수행할 권한이 없습니다.",
+      },
+    ] as const;
+    for (const testCase of cases) {
+      const index = controlled.listRequests.length;
+      const loading = flow.load();
+      controlled.listRequests[index]?.deferred.reject(
+        new StudioClientError(testCase.code, "Denied"),
+      );
+      assert.equal(await loading, false);
+      const problem = flow.getSnapshot().loadProblem;
+      assert.equal(problem?.code, testCase.code);
+      assert.equal(problem?.title, testCase.title);
+      assert.equal(problem?.detail, testCase.detail);
+    }
+  });
 });

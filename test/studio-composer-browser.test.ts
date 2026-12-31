@@ -515,18 +515,26 @@ describe("composer Chromium keyboard regressions", () => {
         window.writes = [];
         window.draftSaveAttempts = 0;
         window.forceUnauthorizedNextDraftSave = false;
+        window.forceLogoutFailure = false;
+        window.logoutAttempts = 0;
         window.fetch = async (url, init) => {
           if (init?.method !== "POST") return originalFetch(url, init);
           window.writes.push(String(url));
-          if (
-            window.forceUnauthorizedNextDraftSave &&
-            String(url).endsWith("/workspaces/growth/drafts")
-          ) {
+          const isDraftSave = String(url).endsWith("/workspaces/growth/drafts");
+          if (isDraftSave) window.draftSaveAttempts += 1;
+          if (window.forceUnauthorizedNextDraftSave && isDraftSave) {
             window.forceUnauthorizedNextDraftSave = false;
-            window.draftSaveAttempts += 1;
             return new Response(
               JSON.stringify({ error: { code: "unauthorized", message: "로그인이 필요합니다." } }),
               { status: 401, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (window.forceLogoutFailure && String(url).endsWith("/auth/logout")) {
+            window.forceLogoutFailure = false;
+            window.logoutAttempts += 1;
+            return new Response(
+              JSON.stringify({ error: { code: "unavailable", message: "로그아웃 실패" } }),
+              { status: 503, headers: { "Content-Type": "application/json" } },
             );
           }
           const response = await originalFetch(url, init);
@@ -934,6 +942,10 @@ describe("composer Chromium keyboard regressions", () => {
       "reauth password field exists",
     );
     assert.equal(await evaluate("window.draftSaveAttempts"), 1);
+    const draftPostsBeforeReauth = await evaluate(
+      `window.writes.filter((url) => String(url).endsWith("/workspaces/growth/drafts")).length`,
+    );
+    assert.equal(draftPostsBeforeReauth, 1, "exactly one draft POST before reauth");
     assert.equal(await evaluate(`document.getElementById("view-composer") !== null`), true);
     assert.equal(
       await evaluate(`document.getElementById("composer-draft-name")?.value`),
@@ -967,6 +979,15 @@ describe("composer Chromium keyboard regressions", () => {
       `document.getElementById("composer-draft-name")?.value === "Tab Unsaved Draft"`,
       "dirty value kept after reauth",
     );
+    const draftPostsAfterReauth = await evaluate(
+      `window.writes.filter((url) => String(url).endsWith("/workspaces/growth/drafts")).length`,
+    );
+    assert.equal(
+      (draftPostsAfterReauth as number) - (draftPostsBeforeReauth as number),
+      0,
+      "draft POST count does not grow across reauthentication",
+    );
+    assert.equal(draftPostsAfterReauth, 1, "total draft POSTs stays 1, never 2");
     assert.equal(
       await evaluate("window.draftSaveAttempts"),
       1,
@@ -981,6 +1002,76 @@ describe("composer Chromium keyboard regressions", () => {
       await evaluate(`document.getElementById("copy-youtube-title")?.value`),
       "Tab Unsaved Copy",
     );
+
+    // A failed logout keeps Composer dirty so later edits still trigger the leave guard.
+    await evaluate(`window.forceLogoutFailure = true; window.logoutAttempts = 0; void 0`);
+    await evaluate(`document.querySelector('button[aria-label="로그아웃"]').click()`);
+    await waitFor(
+      `document.querySelector('[role="alertdialog"]') !== null`,
+      "dirty logout leave dialog",
+    );
+    await clickDialogButton("저장하지 않고 나가기");
+    await waitFor(
+      `document.querySelector('[role="alertdialog"]') === null`,
+      "logout leave dialog closed",
+    );
+    await waitFor(`document.querySelector(".logout-error") !== null`, "failed logout error");
+    assert.match(
+      (await evaluate(`document.querySelector(".logout-error")?.textContent ?? ""`)) as string,
+      /로그아웃 실패/,
+    );
+    assert.equal(await evaluate(`document.getElementById("view-composer") !== null`), true);
+    assert.equal(
+      await evaluate(`document.getElementById("composer-draft-name")?.value`),
+      "Tab Unsaved Draft",
+    );
+    assert.equal(await evaluate("window.logoutAttempts"), 1);
+    await setInput("composer-draft-name", "Logout Failed Dirty");
+    await waitFor(
+      `document.body.textContent?.includes("저장되지 않은 변경") === true`,
+      "dirty after failed logout edit",
+    );
+    await viewport(1440, 900);
+    await mouseClickExpression(
+      `document.querySelector('button[aria-label^="워크스페이스 전환"]')`,
+      "workspace menu trigger after failed logout",
+    );
+    await waitFor(
+      `document.querySelector('[role="menuitem"]') !== null`,
+      "workspace menu items after failed logout",
+    );
+    await mouseClickExpression(
+      `Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"]')).find((el) => el.textContent?.includes("Theorvane Launch"))`,
+      "workspace option after failed logout",
+    );
+    await waitFor(
+      `document.querySelector('[role="alertdialog"]') !== null`,
+      "leave guard after failed logout",
+    );
+    assert.equal(
+      await evaluate(
+        `document.querySelector('[role="alertdialog"]')?.textContent?.includes("저장하지 않고 나갈까요?")`,
+      ),
+      true,
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("composer-draft-name")?.value`),
+      "Logout Failed Dirty",
+    );
+    await key("Escape");
+    await waitFor(
+      `document.querySelector('[role="alertdialog"]') === null`,
+      "leave guard after failed logout canceled",
+    );
+    await waitFor(
+      `document.activeElement?.id === "main-content"`,
+      "focus fallback after failed logout leave cancel",
+    );
+    assert.match(
+      (await evaluate(`document.querySelector(".topbar-workspace")?.textContent ?? ""`)) as string,
+      /Theorvane Growth/,
+    );
+    await setInput("composer-draft-name", "Tab Unsaved Draft");
 
     // Leaving for Sources with a dirty draft warns; cancel keeps route/value, confirm lands on Sources.
     const clickSourcesStep = async (): Promise<void> => {

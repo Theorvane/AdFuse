@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { applyLogoutOutcome, performLogout } from "../frontend/src/auth/auth-actions.ts";
+import {
+  applyLogoutOutcome,
+  beginAuthAction,
+  endAuthAction,
+  invalidateAuthEpoch,
+  isAuthEpochCurrent,
+  performLogout,
+} from "../frontend/src/auth/auth-actions.ts";
 import { AuthClientError } from "../frontend/src/auth/auth-client.ts";
 import type { AuthStatusResponse } from "../src/studio.ts";
 
@@ -63,5 +70,58 @@ describe("logout auth actions", () => {
       logoutError: null,
       authError: null,
     });
+  });
+
+  it("blocks logout while a login action is in flight and ignores late login completion", () => {
+    const busyRef = { current: false };
+    const epochRef = { current: 0 };
+
+    const loginEpoch = beginAuthAction(busyRef, epochRef);
+    assert.equal(loginEpoch, 0);
+    assert.equal(busyRef.current, true);
+
+    // Logout cannot start while reauthentication owns the synchronous busy guard.
+    assert.equal(beginAuthAction(busyRef, epochRef), null);
+    assert.equal(busyRef.current, true);
+
+    // A late login completion after logout/user change invalidates the epoch cannot restore the session.
+    invalidateAuthEpoch(epochRef);
+    let restored = false;
+    if (loginEpoch !== null && isAuthEpochCurrent(epochRef, loginEpoch)) restored = true;
+    assert.equal(restored, false);
+    assert.equal(isAuthEpochCurrent(epochRef, loginEpoch), false);
+
+    endAuthAction(busyRef);
+    assert.equal(busyRef.current, false);
+
+    // Once login settles, logout can start and advances the epoch on start and success.
+    const logoutEpoch = beginAuthAction(busyRef, epochRef);
+    assert.notEqual(logoutEpoch, null);
+    const startedEpoch = invalidateAuthEpoch(epochRef);
+    assert.equal(startedEpoch, 2);
+    assert.equal(isAuthEpochCurrent(epochRef, startedEpoch), true);
+    assert.equal(isAuthEpochCurrent(epochRef, loginEpoch), false);
+    const successEpoch = invalidateAuthEpoch(epochRef);
+    assert.equal(successEpoch, 3);
+    assert.equal(isAuthEpochCurrent(epochRef, startedEpoch), false);
+    assert.equal(isAuthEpochCurrent(epochRef, successEpoch), true);
+    endAuthAction(busyRef);
+    assert.equal(busyRef.current, false);
+  });
+
+  it("blocks login while logout is in flight and rejects a concurrent logout retry", () => {
+    const busyRef = { current: false };
+    const epochRef = { current: 0 };
+    const logoutEpoch = beginAuthAction(busyRef, epochRef);
+    assert.equal(logoutEpoch, 0);
+
+    // Reauthentication and repeated logout attempts are rejected while logout is pending.
+    assert.equal(beginAuthAction(busyRef, epochRef), null);
+    assert.equal(beginAuthAction(busyRef, epochRef), null);
+    assert.equal(busyRef.current, true);
+
+    endAuthAction(busyRef);
+    assert.equal(busyRef.current, false);
+    assert.equal(beginAuthAction(busyRef, epochRef), 0);
   });
 });

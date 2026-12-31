@@ -52,7 +52,6 @@ import {
   adminSettingsLoadFailed,
   adminSettingsLoading,
   adminSettingsSaved,
-  adminSettingsSaveFailed,
   adminSettingsVisibility,
   initialAdminSettingsState,
 } from "./admin-settings-state.ts";
@@ -127,7 +126,7 @@ export function Settings({
     try {
       const res = await authClient.getAdminSettings();
       if (adminRequestIdRef.current !== requestId) return;
-      setAdminState((previous) => adminSettingsLoaded(previous, res));
+      setAdminState(adminSettingsLoaded(res));
       onSignupSettingChange(res.allowSignup);
     } catch (error) {
       if (adminRequestIdRef.current !== requestId) return;
@@ -152,7 +151,7 @@ export function Settings({
     setAdminNotice(null);
     try {
       const updated = await authClient.updateAdminSettings(nextAllowed);
-      setAdminState((previous) => adminSettingsSaved(previous, updated));
+      setAdminState(adminSettingsSaved(updated));
       onSignupSettingChange(updated.allowSignup);
       setAdminNotice(
         updated.allowSignup
@@ -160,7 +159,6 @@ export function Settings({
           : "회원가입이 차단되었습니다. 기존 계정만 로그인할 수 있습니다.",
       );
     } catch (error) {
-      setAdminState((previous) => adminSettingsSaveFailed(previous));
       setAdminError(
         error instanceof AuthClientError ? error.message : "회원가입 설정을 저장하지 못했습니다.",
       );

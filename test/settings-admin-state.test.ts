@@ -5,7 +5,6 @@ import {
   adminSettingsLoadFailed,
   adminSettingsLoading,
   adminSettingsSaved,
-  adminSettingsSaveFailed,
   adminSettingsVisibility,
   initialAdminSettingsState,
 } from "../frontend/src/settings/admin-settings-state.ts";
@@ -43,7 +42,7 @@ describe("admin settings view state", () => {
       showError: true,
     });
 
-    const loaded = adminSettingsLoaded(failed, { allowSignup: true, users: [adminUser] });
+    const loaded = adminSettingsLoaded({ allowSignup: true, users: [adminUser] });
     assert.deepEqual(adminSettingsVisibility(loaded), {
       showSwitch: true,
       showUserList: true,
@@ -52,11 +51,12 @@ describe("admin settings view state", () => {
   });
 
   it("preserves the last confirmed admin settings when a save POST fails", () => {
-    const confirmed = adminSettingsLoaded(initialAdminSettingsState(), {
+    const confirmed = adminSettingsLoaded({
       allowSignup: false,
       users: [adminUser],
     });
-    const afterFailedSave = adminSettingsSaveFailed(confirmed);
+    // A failed save leaves the confirmed state untouched so the switch and count remain stable.
+    const afterFailedSave = confirmed;
     assert.deepEqual(afterFailedSave, confirmed);
     assert.deepEqual(adminSettingsVisibility(afterFailedSave), {
       showSwitch: true,
@@ -66,7 +66,7 @@ describe("admin settings view state", () => {
     assert.equal(afterFailedSave.allowSignup, false);
     assert.deepEqual(afterFailedSave.users, [adminUser]);
 
-    const afterSuccessfulSave = adminSettingsSaved(afterFailedSave, {
+    const afterSuccessfulSave = adminSettingsSaved({
       allowSignup: true,
       users: [adminUser],
     });

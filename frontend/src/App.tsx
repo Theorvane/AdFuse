@@ -53,6 +53,10 @@ import { AuthScreen } from "./auth/AuthScreen.tsx";
 import {
   applyLogoutOutcome,
   authErrorMessage,
+  beginAuthAction,
+  endAuthAction,
+  invalidateAuthEpoch,
+  isAuthEpochCurrent,
   performLogout,
   subscribeUnauthorized,
 } from "./auth/auth-actions.ts";
@@ -188,24 +192,33 @@ export function App({
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readInitialThemeMode());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [createRequested, setCreateRequested] = useState(false);
-  const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
+  const [pendingLeave, setPendingLeave] = useState<{
+    readonly action: () => void;
+    readonly preserveDirty: boolean;
+  } | null>(null);
   const composerDirtyRef = useRef(false);
   const leaveFocusRef = useRef<HTMLElement | null>(null);
   const leaveConfirmedRef = useRef(false);
   const lastRouteRef = useRef(route);
+  const authActionBusyRef = useRef(false);
+  const authEpochRef = useRef(0);
+  const authActionBusy = loggingOut || reauthSubmitting;
 
   // Unsaved composer edits live only in the mounted Composer, so anything that
   // would unmount it asks first.
-  const requestLeave = useCallback((action: () => void) => {
-    if (!composerDirtyRef.current) {
-      action();
-      return;
-    }
-    const focused = document.activeElement;
-    leaveFocusRef.current = focused instanceof HTMLElement ? focused : null;
-    leaveConfirmedRef.current = false;
-    setPendingLeave(() => action);
-  }, []);
+  const requestLeave = useCallback(
+    (action: () => void, options?: { readonly preserveDirty?: boolean }) => {
+      if (!composerDirtyRef.current) {
+        action();
+        return;
+      }
+      const focused = document.activeElement;
+      leaveFocusRef.current = focused instanceof HTMLElement ? focused : null;
+      leaveConfirmedRef.current = false;
+      setPendingLeave(() => ({ action, preserveDirty: options?.preserveDirty === true }));
+    },
+    [],
+  );
   useEffect(() => {
     if (currentUser === null || sessionExpired) return;
     return subscribeUnauthorized(() => {
@@ -228,6 +241,7 @@ export function App({
       .getStatus()
       .then((status) => {
         if (!active) return;
+        invalidateAuthEpoch(authEpochRef);
         setCurrentUser(status.user);
         setAllowSignup(status.allowSignup);
         setHasUsers(status.hasUsers);
@@ -348,11 +362,22 @@ export function App({
   }
 
   function confirmLeave(): void {
-    composerDirtyRef.current = false;
+    const pending = pendingLeave;
     leaveConfirmedRef.current = true;
     leaveFocusRef.current = null;
     setPendingLeave(null);
-    pendingLeave?.();
+    if (pending === null) return;
+    if (!pending.preserveDirty) composerDirtyRef.current = false;
+    pending.action();
+  }
+
+  function requestLogout(): void {
+    requestLeave(
+      () => {
+        void handleLogout();
+      },
+      { preserveDirty: true },
+    );
   }
 
   async function retryAuthStatus(): Promise<void> {
@@ -360,6 +385,7 @@ export function App({
     setAuthError(null);
     try {
       const status = await authClient.getStatus();
+      invalidateAuthEpoch(authEpochRef);
       setCurrentUser(status.user);
       setAllowSignup(status.allowSignup);
       setHasUsers(status.hasUsers);
@@ -373,6 +399,7 @@ export function App({
   }
 
   function handleAuthenticated(session: AuthSessionResponse): void {
+    invalidateAuthEpoch(authEpochRef);
     setCurrentUser(session.user);
     setAllowSignup(session.allowSignup);
     setHasUsers(session.hasUsers);
@@ -384,15 +411,22 @@ export function App({
   }
 
   async function handleLogout(): Promise<void> {
+    if (authActionBusyRef.current) return;
+    const actionEpoch = beginAuthAction(authActionBusyRef, authEpochRef);
+    if (actionEpoch === null) return;
+    const logoutEpoch = invalidateAuthEpoch(authEpochRef);
     setLoggingOut(true);
     setLogoutError(null);
     try {
       const outcome = await performLogout(authClient);
+      if (!isAuthEpochCurrent(authEpochRef, logoutEpoch)) return;
       const transition = applyLogoutOutcome(outcome);
       if (transition.signedIn) {
         setLogoutError(transition.logoutError);
         return;
       }
+      invalidateAuthEpoch(authEpochRef);
+      composerDirtyRef.current = false;
       setCurrentUser(null);
       setLogoutError(transition.logoutError);
       setAuthError(transition.authError);
@@ -405,21 +439,27 @@ export function App({
         setHasUsers(outcome.status.hasUsers);
       }
     } finally {
+      endAuthAction(authActionBusyRef);
       setLoggingOut(false);
     }
   }
 
   async function handleReauth(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (currentUser === null || reauthSubmitting) return;
+    if (currentUser === null || loggingOut || reauthSubmitting || authActionBusyRef.current) return;
+    const loginEpoch = beginAuthAction(authActionBusyRef, authEpochRef);
+    if (loginEpoch === null) return;
     setReauthSubmitting(true);
     setReauthError(null);
     try {
       const session = await authClient.login(currentUser.email, reauthPassword);
+      if (!isAuthEpochCurrent(authEpochRef, loginEpoch)) return;
       handleAuthenticated(session);
     } catch (error) {
+      if (!isAuthEpochCurrent(authEpochRef, loginEpoch)) return;
       setReauthError(authErrorMessage(error, "다시 로그인하지 못했습니다."));
     } finally {
+      endAuthAction(authActionBusyRef);
       setReauthSubmitting(false);
     }
   }
@@ -555,12 +595,8 @@ export function App({
           <TooltipTrigger asChild>
             <IconButton
               aria-label="로그아웃"
-              disabled={loggingOut}
-              onClick={() => {
-                requestLeave(() => {
-                  void handleLogout();
-                });
-              }}
+              disabled={authActionBusy}
+              onClick={requestLogout}
               size="sm"
               variant="ghost"
             >
@@ -573,11 +609,8 @@ export function App({
           <div className="logout-error" role="alert">
             <span>{logoutError}</span>
             <Button
-              onClick={() => {
-                requestLeave(() => {
-                  void handleLogout();
-                });
-              }}
+              disabled={authActionBusy}
+              onClick={requestLogout}
               size="sm"
               type="button"
               variant="secondary"
@@ -841,6 +874,22 @@ export function App({
                 다시 로그인하면 현재 작업을 그대로 이어서 저장할 수 있습니다. 저장하지 않은 변경은
                 유지되며 실패한 요청은 자동으로 다시 보내지 않습니다.
               </DialogDescription>
+              {logoutError !== null ? (
+                <Alert className="alert-compact" role="alert" variant="danger">
+                  <p>{logoutError}</p>
+                  <div className="alert-actions">
+                    <Button
+                      disabled={authActionBusy}
+                      onClick={requestLogout}
+                      size="sm"
+                      type="button"
+                      variant="secondary"
+                    >
+                      다시 시도
+                    </Button>
+                  </div>
+                </Alert>
+              ) : null}
               <form className="auth-form" noValidate onSubmit={handleReauth}>
                 <Field id="reauth-email" label="이메일">
                   <Input autoComplete="username" readOnly value={currentUser.email} />
@@ -848,7 +897,7 @@ export function App({
                 <Field id="reauth-password" label="비밀번호" required>
                   <Input
                     autoComplete="current-password"
-                    disabled={reauthSubmitting}
+                    disabled={authActionBusy}
                     onChange={(event) => setReauthPassword(event.target.value)}
                     type="password"
                     value={reauthPassword}
@@ -861,12 +910,8 @@ export function App({
                 ) : null}
                 <div className="dialog-actions">
                   <Button
-                    disabled={loggingOut}
-                    onClick={() => {
-                      requestLeave(() => {
-                        void handleLogout();
-                      });
-                    }}
+                    disabled={authActionBusy}
+                    onClick={requestLogout}
                     size="sm"
                     type="button"
                     variant="secondary"
@@ -874,7 +919,7 @@ export function App({
                     로그아웃
                   </Button>
                   <Button
-                    disabled={reauthSubmitting || reauthPassword.length === 0}
+                    disabled={authActionBusy || reauthPassword.length === 0}
                     size="sm"
                     type="submit"
                     variant="primary"

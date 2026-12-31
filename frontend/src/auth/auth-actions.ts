@@ -26,6 +26,33 @@ export function authErrorMessage(error: unknown, fallback: string): string {
   return error instanceof AuthClientError ? error.message : fallback;
 }
 
+export interface AuthActionBusyRef {
+  current: boolean;
+}
+
+export interface AuthEpochRef {
+  current: number;
+}
+
+export function beginAuthAction(busyRef: AuthActionBusyRef, epochRef: AuthEpochRef): number | null {
+  if (busyRef.current) return null;
+  busyRef.current = true;
+  return epochRef.current;
+}
+
+export function endAuthAction(busyRef: AuthActionBusyRef): void {
+  busyRef.current = false;
+}
+
+export function invalidateAuthEpoch(epochRef: AuthEpochRef): number {
+  epochRef.current += 1;
+  return epochRef.current;
+}
+
+export function isAuthEpochCurrent(epochRef: { readonly current: number }, epoch: number): boolean {
+  return epochRef.current === epoch;
+}
+
 export interface LogoutTransition {
   readonly signedIn: boolean;
   readonly logoutError: string | null;
