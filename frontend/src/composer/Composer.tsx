@@ -22,12 +22,12 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
-  Separator,
   Spinner,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
   Textarea,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
 } from "@theorvane/design-system";
 import {
   type CSSProperties,
@@ -52,6 +52,13 @@ import {
   storyboardTotalDuration,
   type WorkspaceId,
 } from "../../../src/studio.ts";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  BrandMonogram,
+  CloseIcon,
+  PlusIcon,
+} from "../components/Icons.tsx";
 import type { StudioClient } from "../sources/client.ts";
 import {
   createComposerFlow,
@@ -65,8 +72,17 @@ import {
 interface ComposerProps {
   readonly client: StudioClient;
   readonly workspaceId: WorkspaceId;
-  readonly workspaceName: string;
+  /** True after "새 캠페인": open the create form, then report it handled. */
+  readonly createRequested: boolean;
+  readonly onCreateRequestHandled: () => void;
+  readonly onDirtyChange: (dirty: boolean) => void;
 }
+
+type EditorTab = "scenes" | "copy" | "settings";
+
+/** An action that would throw away unsaved edits, held until confirmed. */
+type PendingDiscard =
+  { readonly kind: "switch"; readonly draftId: string } | { readonly kind: "create" };
 
 const SCENE_ROLE_LABELS: Record<StoryboardSceneRole, string> = {
   hook: "훅",
@@ -76,10 +92,10 @@ const SCENE_ROLE_LABELS: Record<StoryboardSceneRole, string> = {
 };
 
 const FORMAT_LABELS: Record<DeliveryFormat, string> = {
-  "9:16": "9:16 · 세로",
-  "16:9": "16:9 · 가로",
-  "1:1": "1:1 · 정사각",
-  "4:5": "4:5 · 피드",
+  "9:16": "세로",
+  "16:9": "가로",
+  "1:1": "정사각",
+  "4:5": "피드",
 };
 
 const FORMAT_CLASSES: Record<DeliveryFormat, string> = {
@@ -89,10 +105,10 @@ const FORMAT_CLASSES: Record<DeliveryFormat, string> = {
   "4:5": "f-4x5",
 };
 
-const CHANNEL_LABELS: Record<StoryChannel, { readonly label: string; readonly code: string }> = {
-  youtube: { label: "YouTube", code: "YOUTUBE" },
-  instagram: { label: "Instagram", code: "INSTAGRAM" },
-  tiktok: { label: "TikTok", code: "TIKTOK" },
+const CHANNEL_LABELS: Record<StoryChannel, string> = {
+  youtube: "YouTube",
+  instagram: "Instagram",
+  tiktok: "TikTok",
 };
 
 const SOURCE_KIND_LABELS = {
@@ -100,6 +116,11 @@ const SOURCE_KIND_LABELS = {
   app: "앱",
   manual: "매뉴얼",
 } as const;
+
+function focusHeading(heading: HTMLElement | null): void {
+  heading?.scrollIntoView({ block: "start" });
+  heading?.focus({ preventScroll: true });
+}
 
 function formatTime(seconds: number): string {
   const safe = Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds) : 0;
@@ -118,25 +139,50 @@ function sceneTimeRange(scenes: readonly StoryboardScene[], index: number): stri
 }
 
 function sourceOptionLabel(source: Source): string {
-  const title = source.title ?? source.url ?? `${source.kind} source`;
+  const title = source.title ?? source.url ?? "제목 없는 소스";
   return `${title} · ${SOURCE_KIND_LABELS[source.kind]}`;
 }
 
-export function Composer({ client, workspaceId }: ComposerProps) {
+export function Composer({
+  client,
+  workspaceId,
+  createRequested,
+  onCreateRequestHandled,
+  onDirtyChange,
+}: ComposerProps) {
   const [flow] = useState(() => createComposerFlow(client, workspaceId));
   const snapshot = useSyncExternalStore(flow.subscribe, flow.getSnapshot);
   const [sourceId, setSourceId] = useState("");
   const [campaignName, setCampaignName] = useState("");
   const metaHeadingRef = useRef<HTMLHeadingElement>(null);
+  const pendingMetaFocusRef = useRef(false);
   const previewHeadingRef = useRef<HTMLHeadingElement>(null);
   const reapplyTriggerRef = useRef<HTMLButtonElement>(null);
   const reapplyFocusPendingRef = useRef(false);
-  const [pendingDraftId, setPendingDraftId] = useState<string | null>(null);
+  const [pendingDiscard, setPendingDiscard] = useState<PendingDiscard | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [editorTab, setEditorTab] = useState<EditorTab>("scenes");
   const checkedDraftRef = useRef<HTMLButtonElement>(null);
   const selection = snapshot.pendingSelection ?? snapshot.composerState;
   const activeDraftId = snapshot.activeDraft?.id ?? null;
   const checkedDraftId = selection?.activeDraftId ?? activeDraftId;
   const busy = isComposerBusy(snapshot);
+  const dirty =
+    snapshot.activeDraft !== null &&
+    snapshot.draftForm !== null &&
+    !draftFormMatchesDraft(snapshot.activeDraft, snapshot.draftForm);
+  const showCreate = snapshot.sources.length > 0 && (createOpen || snapshot.drafts.length === 0);
+
+  useEffect(() => {
+    onDirtyChange(dirty);
+    return () => onDirtyChange(false);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (!createRequested) return;
+    setCreateOpen(true);
+    onCreateRequestHandled();
+  }, [createRequested, onCreateRequestHandled]);
 
   useEffect(() => {
     flow.activate();
@@ -155,6 +201,14 @@ export function Composer({ client, workspaceId }: ComposerProps) {
       document.documentElement,
       reapplyTriggerRef.current,
     );
+  });
+
+  useEffect(() => {
+    if (!pendingMetaFocusRef.current || snapshot.creating) return;
+    const heading = metaHeadingRef.current;
+    if (heading === null) return;
+    pendingMetaFocusRef.current = false;
+    focusHeading(heading);
   });
 
   // A rejected write rolls the checked value back. Only follow that rollback
@@ -184,17 +238,36 @@ export function Composer({ client, workspaceId }: ComposerProps) {
     if (isComposerBusy(flow.getSnapshot()) || draftId === activeDraftId) return;
     if (!snapshot.drafts.some((draft) => draft.id === draftId)) return;
     if (shouldConfirmDraftSwitch(snapshot.activeDraft, snapshot.draftForm, draftId)) {
-      setPendingDraftId(draftId);
+      setPendingDiscard({ kind: "switch", draftId });
       return;
     }
     void flow.selectDraft(draftId);
   }
 
-  async function handleCreate(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
+  async function createDraft(): Promise<void> {
     if (selectedSourceId.length === 0) return;
+    pendingMetaFocusRef.current = true;
     const succeeded = await flow.createDraft(selectedSourceId, campaignName);
-    if (succeeded) setCampaignName("");
+    if (!succeeded) {
+      pendingMetaFocusRef.current = false;
+      return;
+    }
+    setCampaignName("");
+    setCreateOpen(false);
+    setEditorTab("scenes");
+  }
+
+  function handleCreate(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    if (dirty) setPendingDiscard({ kind: "create" });
+    else void createDraft();
+  }
+
+  function confirmDiscard(): void {
+    const pending = pendingDiscard;
+    setPendingDiscard(null);
+    if (pending?.kind === "switch") void flow.selectDraft(pending.draftId);
+    if (pending?.kind === "create") void createDraft();
   }
 
   async function handleSaveDraft(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -209,25 +282,12 @@ export function Composer({ client, workspaceId }: ComposerProps) {
 
   async function handleReloadDraft(): Promise<void> {
     const succeeded = await flow.reloadDraftAfterConflict();
-    if (succeeded) {
-      metaHeadingRef.current?.scrollIntoView({ block: "start" });
-      metaHeadingRef.current?.focus({ preventScroll: true });
-    }
+    if (succeeded) focusHeading(metaHeadingRef.current);
   }
 
   async function handleReloadState(): Promise<void> {
     const succeeded = await flow.reloadStateAfterConflict();
-    if (succeeded) {
-      previewHeadingRef.current?.scrollIntoView({ block: "start" });
-      previewHeadingRef.current?.focus({ preventScroll: true });
-    }
-  }
-
-  function jumpToSection(id: string): void {
-    const heading = document.getElementById(id);
-    if (heading === null) return;
-    heading.scrollIntoView({ block: "start" });
-    heading.focus({ preventScroll: true });
+    if (succeeded) focusHeading(previewHeadingRef.current);
   }
 
   function renderActiveDraft(draft: StoryboardDraft, form: StoryboardDraftInput) {
@@ -237,13 +297,8 @@ export function Composer({ client, workspaceId }: ComposerProps) {
     const selectedScene =
       form.scenes.find((scene) => scene.role === selectedRole) ?? form.scenes[0];
     if (selectedScene === undefined) return null;
-    const selectedIndex = Math.max(
-      form.scenes.findIndex((scene) => scene.role === selectedScene.role),
-      0,
-    );
     const channelCopy = form.channelCopies[previewChannel];
     const totalDuration = storyboardTotalDuration(form.scenes);
-    const brandDirty = !draftFormMatchesDraft(draft, form);
     const previewStyle = {
       "--bp-accent": draft.brandSnapshot.accent,
       "--bp-ink": draft.brandSnapshot.ink,
@@ -253,451 +308,390 @@ export function Composer({ client, workspaceId }: ComposerProps) {
     return (
       <div className="composer-layout">
         <form className="composer-editor" noValidate onSubmit={handleSaveDraft}>
-          <section className="composer-section" aria-labelledby="composer-meta-title">
-            <div className="composer-section-head">
+          <div className="editor-bar">
+            <div className="editor-bar-copy">
               <h2
-                className="form-heading"
+                className="section-title"
                 id="composer-meta-title"
                 ref={metaHeadingRef}
                 tabIndex={-1}
               >
-                스토리보드 설정
+                {form.name.trim() || "이름 없는 스토리보드"}
               </h2>
-              <div className="composer-head-actions">
-                {brandDirty ? <Badge variant="warning">저장되지 않은 변경</Badge> : null}
-              </div>
+              <p className="meta-line">
+                <span>{draft.sourceTitle}</span>
+                <span>{SOURCE_KIND_LABELS[draft.sourceKind]}</span>
+              </p>
             </div>
-
-            <div className="composer-source-row">
-              <strong className="source-title">{draft.sourceTitle}</strong>
-              <span className="source-kind">{SOURCE_KIND_LABELS[draft.sourceKind]}</span>
-            </div>
-
-            <div className="composer-meta-fields">
-              <Field className="form-field" id="composer-draft-name" label="캠페인 이름" required>
-                <Input
-                  autoComplete="off"
-                  className="ctl-input"
-                  disabled={busy}
-                  maxLength={60}
-                  onChange={(event) => flow.updateDraftName(event.target.value)}
-                  value={form.name}
-                />
-              </Field>
-              <Field className="form-field" id="composer-draft-tone" label="브랜드 톤">
-                <Select
-                  disabled={busy}
-                  onValueChange={(value) => {
-                    if (isBrandTone(value)) flow.updateDraftTone(value);
-                  }}
-                  value={form.tone}
-                >
-                  <SelectTrigger className="ctl-input" id="composer-draft-tone">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {BRAND_TONES.map((tone) => (
-                      <SelectItem key={tone} value={tone}>
-                        {tone}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </Field>
-            </div>
-
-            <div className="composer-brand-row">
-              <span aria-hidden="true" className="composer-brand-mark" style={previewStyle}>
-                <span className="csm-accent" />
-                <span className="csm-ink" />
-              </span>
-              <div className="composer-brand-copy">
-                <strong>{draft.brandSnapshot.name}</strong>
-                <span>
-                  브랜드 스냅샷 r{draft.brandSnapshot.brandRevision} · {draft.brandSnapshot.preset}
-                </span>
-              </div>
-              <span className="swatch-row">
-                {(
-                  [
-                    ["액센트", draft.brandSnapshot.accent],
-                    ["잉크", draft.brandSnapshot.ink],
-                    ["페이퍼", draft.brandSnapshot.paper],
-                  ] as const
-                ).map(([label, color]) => (
-                  <Tooltip key={label}>
-                    <TooltipTrigger asChild>
-                      <Button
-                        aria-label={`${label} ${color}`}
-                        className="swatch-button"
-                        size="sm"
-                        type="button"
-                        variant="ghost"
-                      >
-                        <span aria-hidden="true" className="swatch" style={{ background: color }} />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>{`${label} ${color}`}</TooltipContent>
-                  </Tooltip>
-                ))}
-              </span>
-            </div>
-
-            {draft.brandSnapshotStale ? (
-              <Alert
-                className="alert-compact"
-                role="status"
-                title="브랜드 키트가 변경되었습니다."
-                variant="warning"
+            <div className="editor-bar-actions">
+              {draft.brandSnapshotStale ? <Badge variant="neutral">브랜드 변경됨</Badge> : null}
+              {dirty ? <Badge variant="warning">저장되지 않은 변경</Badge> : null}
+              <Button
+                aria-controls="composer-preview-title"
+                className="jump-link"
+                onClick={() => focusHeading(previewHeadingRef.current)}
+                size="sm"
+                type="button"
+                variant="ghost"
               >
-                <p>
-                  현재 스냅샷은 브랜드 r{draft.brandSnapshot.brandRevision} 기준입니다. 장면과
-                  카피를 유지한 채 최신 브랜드로 반영하려면 명시적으로 재적용해 주세요.
-                </p>
-              </Alert>
-            ) : null}
-
-            <div className="captions-row">
-              <Checkbox
-                checked={form.captionsEnabled}
-                disabled={busy}
-                id="composer-captions-enabled"
-                onCheckedChange={(checked) => flow.updateCaptionsEnabled(checked === true)}
-              />
-              <Label className="captions-label" htmlFor="composer-captions-enabled">
-                미리보기에서 장면 캡션 표시
-              </Label>
-            </div>
-
-            {snapshot.draftProblem !== null ? (
-              <Alert
-                className="alert-compact"
-                role="alert"
-                title={snapshot.draftProblem.title}
-                variant={snapshot.draftProblem.code === "conflict" ? "warning" : "danger"}
-              >
-                <p>{snapshot.draftProblem.detail}</p>
-                {snapshot.draftProblem.issues.length > 0 ? (
-                  <ul className="alert-issues">
-                    {snapshot.draftProblem.issues.map((issue) => (
-                      <li key={issue}>{issue}</li>
-                    ))}
-                  </ul>
-                ) : null}
-                {snapshot.draftProblem.code === "conflict" ? (
-                  <div className="alert-actions">
-                    <Button
-                      className="ctl"
-                      disabled={busy}
-                      onClick={() => {
-                        void handleReloadDraft();
-                      }}
-                      size="sm"
-                      type="button"
-                      variant="secondary"
-                    >
-                      {snapshot.draftReloading ? "불러오는 중…" : "최신 스토리보드 불러오기"}
-                    </Button>
-                  </div>
-                ) : null}
-              </Alert>
-            ) : null}
-
-            {snapshot.draftReloadProblem !== null ? (
-              <Alert
-                className="alert-compact"
-                role="alert"
-                title={snapshot.draftReloadProblem.title}
-                variant="danger"
-              >
-                <p>{snapshot.draftReloadProblem.detail}</p>
-              </Alert>
-            ) : null}
-
-            {snapshot.draftNotice !== null ? (
-              <Alert className="alert-compact" role="status" variant="success">
-                {snapshot.draftNotice}
-              </Alert>
-            ) : null}
-
-            <div className="composer-actions">
-              <Button className="ctl" disabled={busy} size="sm" type="submit" variant="primary">
-                {snapshot.savingDraft ? "저장 중…" : "스토리보드 저장"}
+                미리보기
+                <ArrowDownIcon />
               </Button>
-              <AlertDialog>
-                <AlertDialogTrigger asChild>
+              <Button disabled={busy} size="sm" type="submit" variant="primary">
+                {snapshot.savingDraft ? "저장 중…" : "저장"}
+              </Button>
+            </div>
+          </div>
+
+          {snapshot.draftProblem !== null ? (
+            <Alert
+              className="alert-compact"
+              role="alert"
+              title={snapshot.draftProblem.title}
+              variant={snapshot.draftProblem.code === "conflict" ? "warning" : "danger"}
+            >
+              <p>{snapshot.draftProblem.detail}</p>
+              {snapshot.draftProblem.issues.length > 0 ? (
+                <ul className="alert-issues">
+                  {snapshot.draftProblem.issues.map((issue) => (
+                    <li key={issue}>{issue}</li>
+                  ))}
+                </ul>
+              ) : null}
+              {snapshot.draftProblem.code === "conflict" ? (
+                <div className="alert-actions">
                   <Button
-                    className="ctl"
                     disabled={busy}
-                    ref={reapplyTriggerRef}
+                    onClick={() => {
+                      void handleReloadDraft();
+                    }}
                     size="sm"
                     type="button"
                     variant="secondary"
                   >
-                    {snapshot.reapplyingBrand ? "재적용 중…" : "브랜드 스냅샷 재적용"}
+                    {snapshot.draftReloading ? "불러오는 중…" : "최신 스토리보드 불러오기"}
                   </Button>
-                </AlertDialogTrigger>
-                <AlertDialogContent
-                  className="dialog-panel"
-                  onCloseAutoFocus={(event) => {
-                    event.preventDefault();
-                    if (reapplyFocusPendingRef.current) return;
-                    focusComposerTriggerOnClose(reapplyTriggerRef.current);
-                  }}
-                >
-                  <AlertDialogTitle>브랜드 스냅샷을 최신 브랜드로 재적용할까요?</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    현재 초안의 브랜드 스냅샷은 r{draft.brandSnapshot.brandRevision}입니다. 최신
-                    워크스페이스 브랜드 키트로 스냅샷을 갱신하며 장면과 채널 카피는 유지됩니다.
-                  </AlertDialogDescription>
-                  <div className="dialog-actions">
-                    <AlertDialogCancel className="ctl" type="button">
-                      취소
-                    </AlertDialogCancel>
-                    <AlertDialogAction
-                      className="ctl"
-                      onClick={() => {
-                        void handleConfirmReapply();
-                      }}
-                      type="button"
-                    >
-                      재적용 확인
-                    </AlertDialogAction>
-                  </div>
-                </AlertDialogContent>
-              </AlertDialog>
-            </div>
-          </section>
+                </div>
+              ) : null}
+            </Alert>
+          ) : null}
 
-          <Separator className="section-sep" />
-
-          <section className="composer-section" aria-labelledby="composer-values-title">
-            <div className="composer-section-head">
-              <h2 className="form-heading" id="composer-values-title">
-                추출된 가치 제안
-              </h2>
-            </div>
-            <ol className="value-list">
-              {draft.valuePropositions.map((prop, index) => (
-                <li className="value-item" key={`${prop.title}-${prop.body}`}>
-                  <span className="value-no">{String(index + 1).padStart(2, "0")}</span>
-                  <div>
-                    <strong>{prop.title}</strong>
-                    <p>{prop.body}</p>
-                  </div>
-                </li>
-              ))}
-            </ol>
-          </section>
-
-          <Separator className="section-sep" />
-
-          <section className="composer-section" aria-labelledby="composer-scenes-title">
-            <div className="composer-section-head">
-              <h2 className="form-heading" id="composer-scenes-title" tabIndex={-1}>
-                장면 스토리보드
-              </h2>
-              <div className="composer-head-actions">
-                <span className="count-note">
-                  총 {formatTime(totalDuration)} · {form.scenes.length}장면
-                </span>
-                <Button
-                  aria-controls="composer-preview-title"
-                  className="ctl jump-link"
-                  onClick={() => jumpToSection("composer-preview-title")}
-                  size="sm"
-                  type="button"
-                  variant="ghost"
-                >
-                  미리보기로 <span aria-hidden="true">↓</span>
-                </Button>
-              </div>
-            </div>
-            <RadioGroup
-              aria-label="미리보기 장면 선택"
-              className="scene-list"
-              onValueChange={(value) => {
-                if (form.scenes.some((scene) => scene.role === value)) {
-                  void flow.selectSceneRole(value as StoryboardSceneRole);
-                }
-              }}
-              value={selectedScene.role}
+          {snapshot.draftReloadProblem !== null ? (
+            <Alert
+              className="alert-compact"
+              role="alert"
+              title={snapshot.draftReloadProblem.title}
+              variant="danger"
             >
-              {form.scenes.map((scene, index) => {
-                const roleLabel = SCENE_ROLE_LABELS[scene.role];
-                return (
-                  <article
-                    className={`scene-item${selectedScene.role === scene.role ? " is-selected" : ""}`}
-                    data-scene-role={scene.role}
-                    key={scene.role}
-                  >
-                    <div className="scene-head">
-                      <div className="scene-title-group">
-                        <span className="scene-position">장면 {index + 1}</span>
-                        <span className="scene-role">{roleLabel}</span>
+              <p>{snapshot.draftReloadProblem.detail}</p>
+            </Alert>
+          ) : null}
+
+          {snapshot.draftNotice !== null ? (
+            <p className="status-line" role="status">
+              {snapshot.draftNotice}
+            </p>
+          ) : null}
+
+          <Tabs
+            className="editor-tabs"
+            onValueChange={(value) => {
+              if (value === "scenes" || value === "copy" || value === "settings") {
+                setEditorTab(value);
+              }
+            }}
+            value={editorTab}
+          >
+            <TabsList aria-label="스토리보드 편집">
+              <TabsTrigger value="scenes">장면</TabsTrigger>
+              <TabsTrigger value="copy">채널 카피</TabsTrigger>
+              <TabsTrigger value="settings">설정</TabsTrigger>
+            </TabsList>
+
+            {/* Panels stay mounted so switching tabs never drops focus targets or field state. */}
+            <TabsContent className="editor-panel" forceMount value="scenes">
+              <p className="count-note">
+                {form.scenes.length}개 장면 · 총 {formatTime(totalDuration)}
+              </p>
+              <RadioGroup
+                aria-label="미리보기 장면 선택"
+                className="scene-list"
+                onValueChange={(value) => {
+                  if (form.scenes.some((scene) => scene.role === value)) {
+                    void flow.selectSceneRole(value as StoryboardSceneRole);
+                  }
+                }}
+                value={selectedScene.role}
+              >
+                {form.scenes.map((scene, index) => {
+                  const roleLabel = SCENE_ROLE_LABELS[scene.role];
+                  const selected = selectedScene.role === scene.role;
+                  return (
+                    <article
+                      className={`scene-item${selected ? " is-selected" : ""}`}
+                      data-scene-role={scene.role}
+                      key={scene.role}
+                    >
+                      <div className="scene-head">
+                        <RadioGroupItem
+                          aria-label={`${roleLabel} 장면 미리보기`}
+                          className="scene-radio"
+                          disabled={selectionDisabled(selected)}
+                          id={`scene-preview-${scene.role}`}
+                          value={scene.role}
+                        />
+                        <Label className="scene-label" htmlFor={`scene-preview-${scene.role}`}>
+                          <span className="scene-role">
+                            {index + 1}. {roleLabel}
+                          </span>
+                          {selected ? null : <span className="scene-summary">{scene.title}</span>}
+                        </Label>
                         <span className="scene-time">{sceneTimeRange(form.scenes, index)}</span>
+                        {selected ? (
+                          <div className="scene-actions">
+                            <IconButton
+                              aria-label={`${roleLabel} 장면 위로 이동`}
+                              disabled={busy || index === 0}
+                              id={`scene-up-${scene.role}`}
+                              onClick={() => flow.moveScene(scene.role, -1)}
+                              size="sm"
+                              type="button"
+                              variant="ghost"
+                            >
+                              <ArrowUpIcon />
+                            </IconButton>
+                            <IconButton
+                              aria-label={`${roleLabel} 장면 아래로 이동`}
+                              disabled={busy || index === form.scenes.length - 1}
+                              id={`scene-down-${scene.role}`}
+                              onClick={() => flow.moveScene(scene.role, 1)}
+                              size="sm"
+                              type="button"
+                              variant="ghost"
+                            >
+                              <ArrowDownIcon />
+                            </IconButton>
+                          </div>
+                        ) : null}
                       </div>
-                      <div className="scene-actions">
-                        <span className="scene-radio-choice">
-                          <RadioGroupItem
-                            aria-label={`${roleLabel} 장면 미리보기`}
-                            className="scene-radio"
-                            disabled={selectionDisabled(selectedScene.role === scene.role)}
-                            id={`scene-preview-${scene.role}`}
-                            value={scene.role}
-                          />
-                          <Label
-                            className="scene-radio-label"
-                            htmlFor={`scene-preview-${scene.role}`}
+                      {selected ? (
+                        <div className="scene-fields">
+                          <Field
+                            className="form-field scene-field"
+                            id={`scene-${scene.role}-title`}
+                            label="제목"
                           >
-                            미리보기
-                          </Label>
-                        </span>
-                        <IconButton
-                          aria-label={`${roleLabel} 장면 위로 이동`}
-                          className="ctl-icon"
-                          disabled={busy || index === 0}
-                          id={`scene-up-${scene.role}`}
-                          onClick={() => flow.moveScene(scene.role, -1)}
-                          size="sm"
-                          type="button"
-                          variant="outline"
-                        >
-                          ↑
-                        </IconButton>
-                        <IconButton
-                          aria-label={`${roleLabel} 장면 아래로 이동`}
-                          className="ctl-icon"
-                          disabled={busy || index === form.scenes.length - 1}
-                          id={`scene-down-${scene.role}`}
-                          onClick={() => flow.moveScene(scene.role, 1)}
-                          size="sm"
-                          type="button"
-                          variant="outline"
-                        >
-                          ↓
-                        </IconButton>
-                      </div>
-                    </div>
-                    <div className="scene-fields">
-                      <Field
-                        className="form-field scene-field"
-                        id={`scene-${scene.role}-title`}
-                        label="장면 제목"
-                      >
-                        <Input
-                          autoComplete="off"
-                          className="ctl-input"
-                          disabled={busy}
-                          maxLength={60}
-                          onChange={(event) =>
-                            flow.updateScene(scene.role, { title: event.target.value })
-                          }
-                          value={scene.title}
-                        />
-                      </Field>
-                      <Field
-                        className="form-field scene-field"
-                        id={`scene-${scene.role}-duration`}
-                        label="길이(초)"
-                      >
-                        <Input
-                          className="ctl-input"
-                          disabled={busy}
-                          inputMode="numeric"
-                          max={30}
-                          min={1}
-                          onChange={(event) =>
-                            flow.updateScene(scene.role, {
-                              durationSeconds: Number(event.target.value),
-                            })
-                          }
-                          step={1}
-                          type="number"
-                          value={
-                            Number.isFinite(scene.durationSeconds) ? scene.durationSeconds : ""
-                          }
-                        />
-                      </Field>
-                      <Field
-                        className="form-field scene-field scene-field-wide"
-                        id={`scene-${scene.role}-script`}
-                        label="장면 스크립트"
-                      >
-                        <Textarea
-                          className="ctl-textarea"
-                          disabled={busy}
-                          maxLength={240}
-                          onChange={(event) =>
-                            flow.updateScene(scene.role, { script: event.target.value })
-                          }
-                          rows={3}
-                          value={scene.script}
-                        />
-                      </Field>
-                      <Field
-                        className="form-field scene-field scene-field-wide"
-                        id={`scene-${scene.role}-caption`}
-                        label="장면 캡션"
-                      >
-                        <Textarea
-                          className="ctl-textarea"
-                          disabled={busy}
-                          maxLength={120}
-                          onChange={(event) =>
-                            flow.updateScene(scene.role, { caption: event.target.value })
-                          }
-                          rows={2}
-                          value={scene.caption}
-                        />
-                      </Field>
-                    </div>
+                            <Input
+                              autoComplete="off"
+                              disabled={busy}
+                              maxLength={60}
+                              onChange={(event) =>
+                                flow.updateScene(scene.role, { title: event.target.value })
+                              }
+                              value={scene.title}
+                            />
+                          </Field>
+                          <Field
+                            className="form-field scene-field"
+                            id={`scene-${scene.role}-duration`}
+                            label="길이(초)"
+                          >
+                            <Input
+                              disabled={busy}
+                              inputMode="numeric"
+                              max={30}
+                              min={1}
+                              onChange={(event) =>
+                                flow.updateScene(scene.role, {
+                                  durationSeconds: Number(event.target.value),
+                                })
+                              }
+                              step={1}
+                              type="number"
+                              value={
+                                Number.isFinite(scene.durationSeconds) ? scene.durationSeconds : ""
+                              }
+                            />
+                          </Field>
+                          <Field
+                            className="form-field scene-field scene-field-wide"
+                            id={`scene-${scene.role}-script`}
+                            label="스크립트"
+                          >
+                            <Textarea
+                              disabled={busy}
+                              maxLength={240}
+                              onChange={(event) =>
+                                flow.updateScene(scene.role, { script: event.target.value })
+                              }
+                              rows={3}
+                              value={scene.script}
+                            />
+                          </Field>
+                          <Field
+                            className="form-field scene-field scene-field-wide"
+                            id={`scene-${scene.role}-caption`}
+                            label="캡션"
+                          >
+                            <Textarea
+                              disabled={busy}
+                              maxLength={120}
+                              onChange={(event) =>
+                                flow.updateScene(scene.role, { caption: event.target.value })
+                              }
+                              rows={2}
+                              value={scene.caption}
+                            />
+                          </Field>
+                        </div>
+                      ) : null}
+                    </article>
+                  );
+                })}
+              </RadioGroup>
+            </TabsContent>
+
+            <TabsContent className="editor-panel" forceMount value="copy">
+              <div className="channel-copy-grid">
+                {STORY_CHANNELS.map((channel) => (
+                  <article className="copy-card" key={channel}>
+                    <h3 className="copy-title">{CHANNEL_LABELS[channel]}</h3>
+                    <Field className="form-field" id={`copy-${channel}-title`} label="제목">
+                      <Input
+                        autoComplete="off"
+                        disabled={busy}
+                        maxLength={60}
+                        onChange={(event) =>
+                          flow.updateChannelCopy(channel, { title: event.target.value })
+                        }
+                        value={form.channelCopies[channel].title}
+                      />
+                    </Field>
+                    <Field className="form-field" id={`copy-${channel}-caption`} label="캡션">
+                      <Textarea
+                        disabled={busy}
+                        maxLength={300}
+                        onChange={(event) =>
+                          flow.updateChannelCopy(channel, { caption: event.target.value })
+                        }
+                        rows={3}
+                        value={form.channelCopies[channel].caption}
+                      />
+                    </Field>
                   </article>
-                );
-              })}
-            </RadioGroup>
-          </section>
+                ))}
+              </div>
+            </TabsContent>
 
-          <Separator className="section-sep" />
+            <TabsContent className="editor-panel editor-settings" forceMount value="settings">
+              <div className="composer-meta-fields">
+                <Field className="form-field" id="composer-draft-name" label="캠페인 이름" required>
+                  <Input
+                    autoComplete="off"
+                    disabled={busy}
+                    maxLength={60}
+                    onChange={(event) => flow.updateDraftName(event.target.value)}
+                    value={form.name}
+                  />
+                </Field>
+                <Field className="form-field" id="composer-draft-tone" label="브랜드 톤">
+                  <Select
+                    disabled={busy}
+                    onValueChange={(value) => {
+                      if (isBrandTone(value)) flow.updateDraftTone(value);
+                    }}
+                    value={form.tone}
+                  >
+                    <SelectTrigger className="ctl-select" id="composer-draft-tone">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {BRAND_TONES.map((tone) => (
+                        <SelectItem key={tone} value={tone}>
+                          {tone}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+              </div>
+              <div className="captions-row">
+                <Checkbox
+                  checked={form.captionsEnabled}
+                  disabled={busy}
+                  id="composer-captions-enabled"
+                  onCheckedChange={(checked) => flow.updateCaptionsEnabled(checked === true)}
+                />
+                <Label className="captions-label" htmlFor="composer-captions-enabled">
+                  미리보기에서 장면 캡션 표시
+                </Label>
+              </div>
 
-          <section className="composer-section" aria-labelledby="composer-channel-copy-title">
-            <div className="composer-section-head">
-              <h2 className="form-heading" id="composer-channel-copy-title">
-                채널별 카피
-              </h2>
-            </div>
-            <div className="channel-copy-grid">
-              {STORY_CHANNELS.map((channel) => (
-                <article className="copy-card" key={channel}>
-                  <h3 className="copy-title">{CHANNEL_LABELS[channel].label}</h3>
-                  <Field className="form-field" id={`copy-${channel}-title`} label="채널 제목">
-                    <Input
-                      autoComplete="off"
-                      className="ctl-input"
+              <div className="composer-brand-row" style={previewStyle}>
+                <BrandMonogram name={draft.brandSnapshot.name} />
+                <div className="composer-brand-copy">
+                  <strong>{draft.brandSnapshot.name}</strong>
+                  <span>
+                    {draft.brandSnapshotStale
+                      ? "브랜드 키트가 바뀌었습니다. 최신 내용을 적용할 수 있습니다."
+                      : "최신 브랜드가 적용되어 있습니다."}
+                  </span>
+                </div>
+                <AlertDialog>
+                  <AlertDialogTrigger asChild>
+                    <Button
                       disabled={busy}
-                      maxLength={60}
-                      onChange={(event) =>
-                        flow.updateChannelCopy(channel, { title: event.target.value })
-                      }
-                      value={form.channelCopies[channel].title}
-                    />
-                  </Field>
-                  <Field className="form-field" id={`copy-${channel}-caption`} label="채널 캡션">
-                    <Textarea
-                      className="ctl-textarea"
-                      disabled={busy}
-                      maxLength={300}
-                      onChange={(event) =>
-                        flow.updateChannelCopy(channel, { caption: event.target.value })
-                      }
-                      rows={3}
-                      value={form.channelCopies[channel].caption}
-                    />
-                  </Field>
-                </article>
-              ))}
-            </div>
-          </section>
+                      ref={reapplyTriggerRef}
+                      size="sm"
+                      type="button"
+                      variant="secondary"
+                    >
+                      {snapshot.reapplyingBrand ? "적용 중…" : "최신 브랜드 적용"}
+                    </Button>
+                  </AlertDialogTrigger>
+                  <AlertDialogContent
+                    className="dialog-panel"
+                    onCloseAutoFocus={(event) => {
+                      event.preventDefault();
+                      if (reapplyFocusPendingRef.current) return;
+                      focusComposerTriggerOnClose(reapplyTriggerRef.current);
+                    }}
+                  >
+                    <AlertDialogTitle>최신 브랜드를 적용할까요?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      브랜드 키트의 이름과 색상을 이 스토리보드에 반영합니다. 장면과 채널 카피는
+                      그대로 유지됩니다.
+                    </AlertDialogDescription>
+                    <div className="dialog-actions">
+                      <AlertDialogCancel type="button">취소</AlertDialogCancel>
+                      <AlertDialogAction
+                        onClick={() => {
+                          void handleConfirmReapply();
+                        }}
+                        type="button"
+                      >
+                        적용
+                      </AlertDialogAction>
+                    </div>
+                  </AlertDialogContent>
+                </AlertDialog>
+              </div>
+              <details className="fold">
+                <summary>소스에서 뽑은 핵심 메시지 {draft.valuePropositions.length}개</summary>
+                <ol className="value-list">
+                  {draft.valuePropositions.map((prop, index) => (
+                    <li className="value-item" key={`${prop.title}-${prop.body}`}>
+                      <span className="value-no">{String(index + 1).padStart(2, "0")}</span>
+                      <div>
+                        <strong>{prop.title}</strong>
+                        <p>{prop.body}</p>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </details>
+            </TabsContent>
+          </Tabs>
         </form>
 
         <div className="composer-preview-col">
@@ -705,27 +699,26 @@ export function Composer({ client, workspaceId }: ComposerProps) {
             className="composer-section composer-preview-panel"
             aria-labelledby="composer-preview-title"
           >
-            <div className="composer-section-head">
+            <div className="preview-head">
               <h2
-                className="form-heading"
+                className="section-title"
                 id="composer-preview-title"
                 ref={previewHeadingRef}
                 tabIndex={-1}
               >
-                실시간 미리보기
+                미리보기
               </h2>
-              <div className="composer-head-actions">
-                <Button
-                  aria-controls="composer-scenes-title"
-                  className="ctl jump-link"
-                  onClick={() => jumpToSection("composer-scenes-title")}
-                  size="sm"
-                  type="button"
-                  variant="ghost"
-                >
-                  <span aria-hidden="true">↑</span> 장면으로
-                </Button>
-              </div>
+              <Button
+                aria-controls="composer-meta-title"
+                className="jump-link"
+                onClick={() => focusHeading(metaHeadingRef.current)}
+                size="sm"
+                type="button"
+                variant="ghost"
+              >
+                편집
+                <ArrowUpIcon />
+              </Button>
             </div>
 
             <fieldset aria-label="미리보기 비율" className="preview-fieldset">
@@ -753,7 +746,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                       className="radio-choice-label"
                       htmlFor={`composer-format-${format.replace(":", "-")}`}
                     >
-                      {FORMAT_LABELS[format]}
+                      {format} <span className="choice-note">{FORMAT_LABELS[format]}</span>
                     </Label>
                   </div>
                 ))}
@@ -782,7 +775,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                       value={channel}
                     />
                     <Label className="radio-choice-label" htmlFor={`composer-channel-${channel}`}>
-                      {CHANNEL_LABELS[channel].label}
+                      {CHANNEL_LABELS[channel]}
                     </Label>
                   </div>
                 ))}
@@ -807,7 +800,6 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                 {snapshot.stateProblem.code === "conflict" ? (
                   <div className="alert-actions">
                     <Button
-                      className="ctl"
                       disabled={busy}
                       onClick={() => {
                         void handleReloadState();
@@ -816,7 +808,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                       type="button"
                       variant="secondary"
                     >
-                      {snapshot.stateReloading ? "불러오는 중…" : "최신 컴포저 상태 불러오기"}
+                      {snapshot.stateReloading ? "불러오는 중…" : "최신 상태 불러오기"}
                     </Button>
                   </div>
                 ) : null}
@@ -834,46 +826,22 @@ export function Composer({ client, workspaceId }: ComposerProps) {
               </Alert>
             ) : null}
 
-            {snapshot.stateNotice !== null ? (
-              <Alert className="alert-compact" role="status" variant="success">
-                {snapshot.stateNotice}
-              </Alert>
-            ) : null}
-
             <div className="composer-preview-canvas">
               <div
-                aria-label={`${CHANNEL_LABELS[previewChannel].label} ${previewFormat} 미리보기 · ${SCENE_ROLE_LABELS[selectedScene.role]} 장면`}
+                aria-label={`${CHANNEL_LABELS[previewChannel]} ${previewFormat} 미리보기 · ${SCENE_ROLE_LABELS[selectedScene.role]} 장면`}
                 className={`composer-preview-frame ${FORMAT_CLASSES[previewFormat]}`}
                 role="img"
                 style={previewStyle}
               >
                 <div className="composer-preview-inner">
-                  <div className="composer-preview-top">
-                    <span className="composer-preview-brand">
-                      <svg aria-hidden="true" viewBox="0 0 32 32">
-                        <rect className="cp-bp-ink" height="12" width="12" x="2" y="2" />
-                        <rect className="cp-bp-accent" height="12" width="12" x="18" y="2" />
-                        <rect className="cp-bp-accent" height="12" width="12" x="2" y="18" />
-                        <rect className="cp-bp-ink" height="12" width="12" x="18" y="18" />
-                      </svg>
-                      <span>{draft.brandSnapshot.name}</span>
-                    </span>
-                    <span className="composer-preview-time">
-                      {sceneTimeRange(form.scenes, selectedIndex)}
+                  <div className="composer-preview-brand">
+                    <BrandMonogram name={draft.brandSnapshot.name} />
+                    <span className="composer-preview-brand-name">{draft.brandSnapshot.name}</span>
+                    <span className="composer-preview-role">
+                      {SCENE_ROLE_LABELS[selectedScene.role]}
                     </span>
                   </div>
                   <div className="composer-preview-mid">
-                    <div className="composer-preview-kicker">
-                      <span className="composer-preview-chip">
-                        {String(selectedIndex + 1).padStart(2, "0")}
-                      </span>
-                      <span className="composer-preview-role">
-                        {SCENE_ROLE_LABELS[selectedScene.role]}
-                      </span>
-                      <span className="composer-preview-platform">
-                        {CHANNEL_LABELS[previewChannel].code} · {previewFormat}
-                      </span>
-                    </div>
                     <div className="composer-preview-headline">{channelCopy.title}</div>
                     <p className="composer-preview-script">{selectedScene.script}</p>
                   </div>
@@ -882,20 +850,12 @@ export function Composer({ client, workspaceId }: ComposerProps) {
                       <div className="composer-preview-caption">{selectedScene.caption}</div>
                     ) : null}
                     <p className="composer-preview-channel-caption">{channelCopy.caption}</p>
-                    <div className="composer-preview-meta">
-                      <span className="composer-preview-scene-title">{selectedScene.title}</span>
-                      <span
-                        className={`composer-preview-cc${form.captionsEnabled ? "" : " is-off"}`}
-                      >
-                        CC {form.captionsEnabled ? "ON" : "OFF"}
-                      </span>
-                    </div>
                   </div>
                 </div>
               </div>
             </div>
-            <p className="preview-note">
-              오프라인 텍스트 미리보기 · 음성·렌더링·결제·외부 전송 없음
+            <p className="status-line" role="status">
+              {snapshot.stateNotice}
             </p>
           </section>
         </div>
@@ -904,25 +864,6 @@ export function Composer({ client, workspaceId }: ComposerProps) {
   }
 
   function renderCreateForm() {
-    if (snapshot.sources.length === 0) {
-      return (
-        <Alert
-          className="alert-compact"
-          role="status"
-          title="저장된 소스가 없습니다."
-          variant="info"
-        >
-          <p>
-            이 워크스페이스에는 아직 소스가 없습니다. 소스 라이브러리에서 먼저 소스를 추가해 주세요.
-          </p>
-          <div className="alert-actions">
-            <Button asChild className="ctl" size="sm" variant="secondary">
-              <a href="#/sources">소스 라이브러리로 이동</a>
-            </Button>
-          </div>
-        </Alert>
-      );
-    }
     return (
       <form
         className="composer-create"
@@ -930,9 +871,9 @@ export function Composer({ client, workspaceId }: ComposerProps) {
         noValidate
         onSubmit={handleCreate}
       >
-        <Field className="form-field" id="composer-create-source" label="소스 선택">
+        <Field className="form-field" id="composer-create-source" label="소스">
           <Select disabled={busy} onValueChange={setSourceId} value={selectedSourceId}>
-            <SelectTrigger className="ctl-input" id="composer-create-source">
+            <SelectTrigger className="ctl-select" id="composer-create-source">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -947,7 +888,6 @@ export function Composer({ client, workspaceId }: ComposerProps) {
         <Field className="form-field" id="composer-create-name" label="캠페인 이름 (선택)">
           <Input
             autoComplete="off"
-            className="ctl-input"
             disabled={busy}
             maxLength={60}
             onChange={(event) => setCampaignName(event.target.value)}
@@ -956,7 +896,7 @@ export function Composer({ client, workspaceId }: ComposerProps) {
           />
         </Field>
         <Button
-          className="ctl composer-create-button"
+          className="composer-create-button"
           disabled={busy || selectedSourceId.length === 0}
           size="sm"
           type="submit"
@@ -973,13 +913,22 @@ export function Composer({ client, workspaceId }: ComposerProps) {
       <header className="page-head">
         <div className="page-head-copy">
           <h1 className="page-title" id="composer-title" tabIndex={-1}>
-            컴포저
+            스토리보드
           </h1>
-          <p className="page-lead">
-            소스에서 가치 제안과 네 장면 스토리보드를 만들고, 장면 스크립트·길이·캡션·채널별 카피와
-            미리보기를 편집합니다.
-          </p>
+          <p className="page-lead">장면과 카피를 다듬고 바로 미리보세요.</p>
         </div>
+        {snapshot.sources.length > 0 && snapshot.drafts.length > 0 ? (
+          <Button
+            aria-expanded={showCreate}
+            onClick={() => setCreateOpen(!createOpen)}
+            size="sm"
+            type="button"
+            variant="secondary"
+          >
+            {showCreate ? <CloseIcon /> : <PlusIcon />}
+            {showCreate ? "닫기" : "새 스토리보드"}
+          </Button>
+        ) : null}
       </header>
 
       {snapshot.loading ? (
@@ -997,7 +946,6 @@ export function Composer({ client, workspaceId }: ComposerProps) {
           <p>{snapshot.loadProblem.detail}</p>
           <div className="alert-actions">
             <Button
-              className="ctl"
               onClick={() => {
                 void flow.load();
               }}
@@ -1011,119 +959,95 @@ export function Composer({ client, workspaceId }: ComposerProps) {
         </Alert>
       ) : (
         <>
-          <section
-            className="composer-section composer-toolbar"
-            aria-labelledby="composer-toolbar-title"
-          >
-            <div className="composer-section-head">
-              <h2 className="form-heading" id="composer-toolbar-title">
-                새 스토리보드
-              </h2>
-            </div>
-            {renderCreateForm()}
-            {snapshot.draftProblem !== null && snapshot.activeDraft === null ? (
-              <Alert
-                className="alert-compact"
-                role="alert"
-                title={snapshot.draftProblem.title}
-                variant="danger"
-              >
-                <p>{snapshot.draftProblem.detail}</p>
-                {snapshot.draftProblem.issues.length > 0 ? (
-                  <ul className="alert-issues">
-                    {snapshot.draftProblem.issues.map((issue) => (
-                      <li key={issue}>{issue}</li>
-                    ))}
-                  </ul>
-                ) : null}
-              </Alert>
-            ) : null}
-            {snapshot.drafts.length > 0 ? (
-              <div className="draft-picker">
-                <span className="draft-picker-label" id="composer-draft-picker-label">
-                  저장된 초안
-                </span>
-                <RadioGroup
-                  aria-labelledby="composer-draft-picker-label"
-                  className="draft-list"
-                  onValueChange={requestDraftSelection}
-                  value={checkedDraftId ?? ""}
-                >
-                  {snapshot.drafts.map((draft) => {
-                    const active = checkedDraftId === draft.id;
-                    return (
-                      <div className={`draft-option${active ? " is-selected" : ""}`} key={draft.id}>
-                        <RadioGroupItem
-                          className="choice-radio"
-                          disabled={selectionDisabled(active)}
-                          id={`composer-draft-${draft.id}`}
-                          ref={active ? checkedDraftRef : null}
-                          value={draft.id}
-                        />
-                        <Label
-                          className="draft-option-label"
-                          htmlFor={`composer-draft-${draft.id}`}
-                        >
-                          <span className="draft-option-name">{draft.name}</span>
-                          <span className="draft-option-meta">
-                            r{draft.revision} · {draft.scenes.length}장면
-                          </span>
-                        </Label>
-                      </div>
-                    );
-                  })}
-                </RadioGroup>
-              </div>
-            ) : null}
-            <AlertDialog
-              onOpenChange={(open) => {
-                if (!open) setPendingDraftId(null);
-              }}
-              open={pendingDraftId !== null}
+          {showCreate ? renderCreateForm() : null}
+          {snapshot.draftProblem !== null && snapshot.activeDraft === null ? (
+            <Alert
+              className="alert-compact"
+              role="alert"
+              title={snapshot.draftProblem.title}
+              variant="danger"
             >
-              <AlertDialogContent
-                className="dialog-panel"
-                onCloseAutoFocus={(event) => {
-                  event.preventDefault();
-                  checkedDraftRef.current?.focus({ preventScroll: true });
-                }}
+              <p>{snapshot.draftProblem.detail}</p>
+              {snapshot.draftProblem.issues.length > 0 ? (
+                <ul className="alert-issues">
+                  {snapshot.draftProblem.issues.map((issue) => (
+                    <li key={issue}>{issue}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </Alert>
+          ) : null}
+          {snapshot.drafts.length > 0 ? (
+            <div className="draft-picker">
+              <RadioGroup
+                aria-label="저장된 스토리보드"
+                className="draft-list"
+                onValueChange={requestDraftSelection}
+                value={checkedDraftId ?? ""}
               >
-                <AlertDialogTitle>저장되지 않은 변경이 있습니다.</AlertDialogTitle>
-                <AlertDialogDescription>
-                  다른 초안으로 전환하면 현재 편집 중인 캠페인 이름·장면·카피 변경이 사라집니다.
-                  전환할까요?
-                </AlertDialogDescription>
-                <div className="dialog-actions">
-                  <AlertDialogCancel className="ctl" type="button">
-                    취소
-                  </AlertDialogCancel>
-                  <AlertDialogAction
-                    className="ctl"
-                    onClick={() => {
-                      const target = pendingDraftId;
-                      setPendingDraftId(null);
-                      if (target !== null) void flow.selectDraft(target);
-                    }}
-                    type="button"
-                  >
-                    변경 버리고 전환
-                  </AlertDialogAction>
-                </div>
-              </AlertDialogContent>
-            </AlertDialog>
-          </section>
-
-          <Separator className="section-sep" />
+                {snapshot.drafts.map((draft) => {
+                  const active = checkedDraftId === draft.id;
+                  return (
+                    <div className={`draft-option${active ? " is-selected" : ""}`} key={draft.id}>
+                      <RadioGroupItem
+                        className="choice-radio"
+                        disabled={selectionDisabled(active)}
+                        id={`composer-draft-${draft.id}`}
+                        ref={active ? checkedDraftRef : null}
+                        value={draft.id}
+                      />
+                      <Label className="draft-option-label" htmlFor={`composer-draft-${draft.id}`}>
+                        {draft.name}
+                      </Label>
+                    </div>
+                  );
+                })}
+              </RadioGroup>
+            </div>
+          ) : null}
+          <AlertDialog
+            onOpenChange={(open) => {
+              if (!open) setPendingDiscard(null);
+            }}
+            open={pendingDiscard !== null}
+          >
+            <AlertDialogContent
+              className="dialog-panel"
+              onCloseAutoFocus={(event) => {
+                event.preventDefault();
+                checkedDraftRef.current?.focus({ preventScroll: true });
+              }}
+            >
+              <AlertDialogTitle>저장되지 않은 변경이 있습니다.</AlertDialogTitle>
+              <AlertDialogDescription>
+                계속하면 지금 편집 중인 이름·장면·카피 변경이 사라집니다.
+              </AlertDialogDescription>
+              <div className="dialog-actions">
+                <AlertDialogCancel type="button">취소</AlertDialogCancel>
+                <AlertDialogAction onClick={confirmDiscard} type="button">
+                  {pendingDiscard?.kind === "create" ? "변경 버리고 만들기" : "변경 버리고 전환"}
+                </AlertDialogAction>
+              </div>
+            </AlertDialogContent>
+          </AlertDialog>
 
           {snapshot.activeDraft === null || snapshot.draftForm === null ? (
-            <EmptyState
-              description={
-                snapshot.sources.length === 0
-                  ? "이 워크스페이스에 소스를 추가하면 컴포저에서 네 장면 스토리보드를 만들 수 있습니다."
-                  : "위에서 소스를 선택해 새 스토리보드를 만들거나 저장된 초안을 선택하세요."
-              }
-              title="선택된 스토리보드가 없습니다"
-            />
+            snapshot.sources.length === 0 ? (
+              <EmptyState
+                action={
+                  <Button asChild size="sm" variant="primary">
+                    <a href="#/sources">소스 추가하기</a>
+                  </Button>
+                }
+                description="제품 소개나 웹페이지 내용을 소스로 추가하면 네 장면 스토리보드를 만들어 드립니다."
+                title="먼저 소스를 추가해 주세요"
+              />
+            ) : snapshot.drafts.length > 0 ? (
+              <EmptyState
+                description="위 목록에서 편집할 스토리보드를 선택하세요."
+                title="선택된 스토리보드가 없습니다"
+              />
+            ) : null
           ) : (
             renderActiveDraft(snapshot.activeDraft, snapshot.draftForm)
           )}

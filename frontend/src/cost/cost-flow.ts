@@ -12,6 +12,7 @@ import type {
   VideoRenderJob,
   VideoStudioState,
 } from "../../../src/studio.ts";
+import { authAccessProblem } from "../auth/auth-actions.ts";
 import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
 import { videoWriteSnapshot } from "../video/video-flow.ts";
@@ -211,6 +212,10 @@ function costProblemFromError(error: unknown): CostProblem {
         "견적이 만료·무효화되었거나 이미 승인·사용·해제되었거나 사용 가능 예산이 부족합니다. 최신 상태를 불러온 뒤 다시 시도해 주세요.",
       issues: [],
     };
+  }
+  const accessProblem = authAccessProblem(error.code);
+  if (accessProblem !== null) {
+    return { ...accessProblem, issues: [] };
   }
   return {
     code: "unavailable",

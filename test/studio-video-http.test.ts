@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { describe, it } from "node:test";
 import { createStudioClient } from "../frontend/src/sources/client.ts";
+import { createAuthService } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioHttpServer, MAX_STUDIO_VIDEO_BODY_BYTES } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
@@ -18,6 +19,7 @@ import type {
   VideoStudioStateResponse,
 } from "../src/studio.ts";
 import { isVideoArtifactId, isVideoJobId } from "../src/studio.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 
 function createTempDir(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "adfuse-video-http-"));
@@ -28,13 +30,23 @@ function createTempDir(t: TestContext): string {
 interface RunningServer {
   readonly origin: string;
   readonly db: ReturnType<typeof openStudioDatabase>;
+  readonly cookie: string;
+  authFetch: typeof fetch;
   stop(): Promise<void>;
 }
+
+const TEST_EMAIL = "video-http@example.com";
+const TEST_PASSWORD = "video-http-password-1";
 
 async function startServer(t: TestContext, dbPath: string): Promise<RunningServer> {
   const db = openStudioDatabase(dbPath);
   const service = createStudioService(db);
-  const server = createStudioHttpServer({ service });
+  const authService = createAuthService(db);
+  const { cookie } = createAuthenticatedSession(authService, {
+    email: TEST_EMAIL,
+    password: TEST_PASSWORD,
+  });
+  const server = createStudioHttpServer({ service, authService });
   const { origin } = await server.listen(0);
   let closed = false;
   const stop = async (): Promise<void> => {
@@ -46,8 +58,13 @@ async function startServer(t: TestContext, dbPath: string): Promise<RunningServe
       db.close();
     }
   };
+  const authFetch: RunningServer["authFetch"] = (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (!headers.has("Cookie")) headers.set("Cookie", cookie);
+    return fetch(input, { ...init, headers });
+  };
   t.after(stop);
-  return { origin, db, stop };
+  return { origin, db, cookie, authFetch, stop };
 }
 
 const PNG_BYTES = Buffer.from([
@@ -61,6 +78,7 @@ function sha256Hex(bytes: Uint8Array): string {
 }
 
 async function createDraft(
+  authFetch: typeof fetch,
   origin: string,
   workspaceId: string,
   sourceId: string,
@@ -68,7 +86,7 @@ async function createDraft(
   readonly draftId: string;
   readonly draftRevision: number;
 }> {
-  const response = await fetch(`${origin}/api/workspaces/${workspaceId}/drafts`, {
+  const response = await authFetch(`${origin}/api/workspaces/${workspaceId}/drafts`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Origin: origin },
     body: JSON.stringify({ sourceId, name: "HTTP Video Draft" }),
@@ -84,7 +102,9 @@ describe("local video studio HTTP transport", () => {
     const server = await startServer(t, join(dir, "video-http.sqlite"));
     const videoUrl = (workspaceId: string) =>
       `${server.origin}/api/workspaces/${workspaceId}/video`;
-    const growthVideo = await fetch(videoUrl("growth"));
+    const unauthenticatedVideo = await fetch(videoUrl("growth"));
+    assert.equal(unauthenticatedVideo.status, 401);
+    const growthVideo = await server.authFetch(videoUrl("growth"));
     assert.equal(growthVideo.status, 200);
     const initial = (await growthVideo.json()) as VideoStudioResponse;
     assert.equal(initial.videoState.workspaceId, "growth");
@@ -93,14 +113,21 @@ describe("local video studio HTTP transport", () => {
     assert.deepEqual(initial.jobs, []);
     assert.deepEqual(initial.artifacts, []);
 
-    const launchVideo = await fetch(`${server.origin}/studio/api/workspaces/launch/video`);
+    const launchVideo = await server.authFetch(
+      `${server.origin}/studio/api/workspaces/launch/video`,
+    );
     assert.equal(launchVideo.status, 200);
     const launchInitial = (await launchVideo.json()) as VideoStudioResponse;
     assert.equal(launchInitial.videoState.workspaceId, "launch");
     assert.deepEqual(launchInitial.jobs, []);
     assert.deepEqual(launchInitial.artifacts, []);
 
-    const draft = await createDraft(server.origin, "growth", "seed-growth-manual");
+    const draft = await createDraft(
+      server.authFetch,
+      server.origin,
+      "growth",
+      "seed-growth-manual",
+    );
     const createJobBody = {
       draftId: draft.draftId,
       expectedDraftRevision: draft.draftRevision,
@@ -108,7 +135,7 @@ describe("local video studio HTTP transport", () => {
       format: "9:16",
       channel: "youtube",
     };
-    const createJob = await fetch(`${videoUrl("growth")}/jobs`, {
+    const createJob = await server.authFetch(`${videoUrl("growth")}/jobs`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify(createJobBody),
@@ -125,7 +152,7 @@ describe("local video studio HTTP transport", () => {
     assert.equal(created.videoState.activeDraftId, draft.draftId);
     assert.equal(created.videoState.revision, 2);
 
-    const invalidJob = await fetch(`${videoUrl("growth")}/jobs`, {
+    const invalidJob = await server.authFetch(`${videoUrl("growth")}/jobs`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ draftId: draft.draftId }),
@@ -134,21 +161,21 @@ describe("local video studio HTTP transport", () => {
     const invalidJobBody = (await invalidJob.json()) as StudioErrorResponse;
     assert.equal(invalidJobBody.error.code, "invalid");
     assert.ok(invalidJobBody.error.issues && invalidJobBody.error.issues.length > 0);
-    const crossJob = await fetch(`${videoUrl("launch")}/jobs`, {
+    const crossJob = await server.authFetch(`${videoUrl("launch")}/jobs`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify(createJobBody),
     });
     assert.equal(crossJob.status, 409);
     assert.equal(((await crossJob.json()) as StudioErrorResponse).error.code, "conflict");
-    const wrongJobMethod = await fetch(`${videoUrl("growth")}/jobs`, {
+    const wrongJobMethod = await server.authFetch(`${videoUrl("growth")}/jobs`, {
       method: "GET",
       headers: { Origin: server.origin },
     });
     assert.equal(wrongJobMethod.status, 405);
     assert.equal(wrongJobMethod.headers.get("allow"), "POST");
 
-    const saveState = await fetch(videoUrl("growth"), {
+    const saveState = await server.authFetch(videoUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -168,7 +195,7 @@ describe("local video studio HTTP transport", () => {
     assert.equal(savedState.videoState.previewFormat, "16:9");
     assert.equal(savedState.videoState.previewChannel, "instagram");
     assert.equal(savedState.videoState.selectedSceneRole, "demo");
-    const staleState = await fetch(videoUrl("growth"), {
+    const staleState = await server.authFetch(videoUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -184,7 +211,7 @@ describe("local video studio HTTP transport", () => {
     });
     assert.equal(staleState.status, 409);
     assert.equal(((await staleState.json()) as StudioErrorResponse).error.code, "conflict");
-    const crossState = await fetch(videoUrl("launch"), {
+    const crossState = await server.authFetch(videoUrl("launch"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -201,7 +228,7 @@ describe("local video studio HTTP transport", () => {
     assert.equal(crossState.status, 400);
     assert.equal(((await crossState.json()) as StudioErrorResponse).error.code, "invalid");
 
-    const saveDraft = await fetch(`${server.origin}/api/workspaces/growth/drafts`, {
+    const saveDraft = await server.authFetch(`${server.origin}/api/workspaces/growth/drafts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -217,7 +244,7 @@ describe("local video studio HTTP transport", () => {
       }),
     });
     assert.equal(saveDraft.status, 200);
-    const staleJobAfterDraftEdit = await fetch(`${videoUrl("growth")}/jobs`, {
+    const staleJobAfterDraftEdit = await server.authFetch(`${videoUrl("growth")}/jobs`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify(createJobBody),
@@ -227,7 +254,7 @@ describe("local video studio HTTP transport", () => {
       ((await staleJobAfterDraftEdit.json()) as StudioErrorResponse).error.code,
       "conflict",
     );
-    const secondJobResponse = await fetch(`${videoUrl("growth")}/jobs`, {
+    const secondJobResponse = await server.authFetch(`${videoUrl("growth")}/jobs`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ ...createJobBody, expectedDraftRevision: 2 }),
@@ -238,7 +265,7 @@ describe("local video studio HTTP transport", () => {
     assert.equal(secondJob.job.draftRevision, 2);
     assert.equal(secondJob.job.snapshot.name, "Updated HTTP Video Draft");
 
-    const invalidArtifact = await fetch(`${videoUrl("growth")}/artifacts`, {
+    const invalidArtifact = await server.authFetch(`${videoUrl("growth")}/artifacts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -252,7 +279,7 @@ describe("local video studio HTTP transport", () => {
     });
     assert.equal(invalidArtifact.status, 400);
     assert.equal(((await invalidArtifact.json()) as StudioErrorResponse).error.code, "invalid");
-    const crossArtifact = await fetch(`${videoUrl("launch")}/artifacts`, {
+    const crossArtifact = await server.authFetch(`${videoUrl("launch")}/artifacts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -267,7 +294,7 @@ describe("local video studio HTTP transport", () => {
     assert.equal(crossArtifact.status, 409);
     assert.equal(((await crossArtifact.json()) as StudioErrorResponse).error.code, "conflict");
 
-    const previewResponse = await fetch(`${videoUrl("growth")}/artifacts`, {
+    const previewResponse = await server.authFetch(`${videoUrl("growth")}/artifacts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -289,7 +316,7 @@ describe("local video studio HTTP transport", () => {
     assert.equal(preview.job.status, "preview");
     assert.equal(preview.job.revision, 2);
 
-    const staleArtifact = await fetch(`${videoUrl("growth")}/artifacts`, {
+    const staleArtifact = await server.authFetch(`${videoUrl("growth")}/artifacts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -303,7 +330,7 @@ describe("local video studio HTTP transport", () => {
     });
     assert.equal(staleArtifact.status, 409);
     assert.equal(((await staleArtifact.json()) as StudioErrorResponse).error.code, "conflict");
-    const exportResponse = await fetch(`${videoUrl("growth")}/artifacts`, {
+    const exportResponse = await server.authFetch(`${videoUrl("growth")}/artifacts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -322,7 +349,7 @@ describe("local video studio HTTP transport", () => {
     assert.equal(exported.job.status, "exported");
     assert.equal(exported.job.revision, 3);
 
-    const contentResponse = await fetch(
+    const contentResponse = await server.authFetch(
       `${videoUrl("growth")}/artifacts/${exported.artifact.id}/content`,
     );
     assert.equal(contentResponse.status, 200);
@@ -334,20 +361,26 @@ describe("local video studio HTTP transport", () => {
       'inline; filename="export-clip.webm"',
     );
     assert.deepEqual(Buffer.from(await contentResponse.arrayBuffer()), WEBM_BYTES);
-    const crossContent = await fetch(
+    const unauthenticatedContent = await fetch(
+      `${videoUrl("growth")}/artifacts/${exported.artifact.id}/content`,
+    );
+    assert.equal(unauthenticatedContent.status, 401);
+    const crossContent = await server.authFetch(
       `${videoUrl("launch")}/artifacts/${exported.artifact.id}/content`,
     );
     assert.equal(crossContent.status, 400);
     const traversalId = encodeURIComponent("../escape");
-    const traversalContent = await fetch(`${videoUrl("growth")}/artifacts/${traversalId}/content`);
+    const traversalContent = await server.authFetch(
+      `${videoUrl("growth")}/artifacts/${traversalId}/content`,
+    );
     assert.equal(traversalContent.status, 400);
-    const wrongContentMethod = await fetch(
+    const wrongContentMethod = await server.authFetch(
       `${videoUrl("growth")}/artifacts/${exported.artifact.id}/content`,
       { method: "POST", headers: { Origin: server.origin } },
     );
     assert.equal(wrongContentMethod.status, 405);
     assert.equal(wrongContentMethod.headers.get("allow"), "GET");
-    const wrongArtifactsMethod = await fetch(`${videoUrl("growth")}/artifacts`, {
+    const wrongArtifactsMethod = await server.authFetch(`${videoUrl("growth")}/artifacts`, {
       method: "GET",
       headers: { Origin: server.origin },
     });
@@ -357,7 +390,7 @@ describe("local video studio HTTP transport", () => {
     const largePng = Buffer.concat([PNG_BYTES, Buffer.alloc(800_000, 0x2a)]);
     const largeBase64 = largePng.toString("base64");
     assert.ok(largeBase64.length > 1024 * 1024);
-    const largeArtifactResponse = await fetch(`${videoUrl("growth")}/artifacts`, {
+    const largeArtifactResponse = await server.authFetch(`${videoUrl("growth")}/artifacts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -373,19 +406,19 @@ describe("local video studio HTTP transport", () => {
     const largeArtifact = (await largeArtifactResponse.json()) as SaveVideoArtifactResponse;
     assert.equal(largeArtifact.artifact.byteSize, largePng.byteLength);
     assert.equal(largeArtifact.artifact.sha256, sha256Hex(largePng));
-    const largeContent = await fetch(
+    const largeContent = await server.authFetch(
       `${videoUrl("growth")}/artifacts/${largeArtifact.artifact.id}/content`,
     );
     assert.equal(largeContent.status, 200);
     assert.deepEqual(Buffer.from(await largeContent.arrayBuffer()), largePng);
 
-    const overDefaultLimit = await fetch(videoUrl("growth"), {
+    const overDefaultLimit = await server.authFetch(videoUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ expectedRevision: 4, input: { padding: "x".repeat(1024 * 1024) } }),
     });
     assert.equal(overDefaultLimit.status, 413);
-    const overVideoLimit = await fetch(`${videoUrl("growth")}/artifacts`, {
+    const overVideoLimit = await server.authFetch(`${videoUrl("growth")}/artifacts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -399,7 +432,7 @@ describe("local video studio HTTP transport", () => {
     });
     assert.equal(overVideoLimit.status, 413);
 
-    const readBack = await fetch(videoUrl("growth"));
+    const readBack = await server.authFetch(videoUrl("growth"));
     assert.equal(readBack.status, 200);
     const studio = (await readBack.json()) as VideoStudioResponse;
     assert.equal(studio.videoState.revision, 4);
@@ -408,7 +441,7 @@ describe("local video studio HTTP transport", () => {
     assert.equal(studio.jobs.length, 2);
     assert.equal(studio.artifacts.length, 3);
     assert.equal(studio.jobs.find((item) => item.id === created.job.id)?.status, "exported");
-    const launchRead = await fetch(videoUrl("launch"));
+    const launchRead = await server.authFetch(videoUrl("launch"));
     const launch = (await launchRead.json()) as VideoStudioResponse;
     assert.deepEqual(launch.jobs, []);
     assert.deepEqual(launch.artifacts, []);
@@ -418,8 +451,8 @@ describe("local video studio HTTP transport", () => {
     const dir = createTempDir(t);
     const dbPath = join(dir, "video-restart.sqlite");
     const first = await startServer(t, dbPath);
-    const draft = await createDraft(first.origin, "growth", "seed-growth-manual");
-    const jobResponse = await fetch(`${first.origin}/api/workspaces/growth/video/jobs`, {
+    const draft = await createDraft(first.authFetch, first.origin, "growth", "seed-growth-manual");
+    const jobResponse = await first.authFetch(`${first.origin}/api/workspaces/growth/video/jobs`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: first.origin },
       body: JSON.stringify({
@@ -432,25 +465,28 @@ describe("local video studio HTTP transport", () => {
     });
     assert.equal(jobResponse.status, 201);
     const jobBody = (await jobResponse.json()) as CreateVideoRenderJobResponse;
-    const artifactResponse = await fetch(`${first.origin}/api/workspaces/growth/video/artifacts`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Origin: first.origin },
-      body: JSON.stringify({
-        jobId: jobBody.job.id,
-        expectedJobRevision: 1,
-        kind: "video-export",
-        filename: "persisted.webm",
-        mimeType: "video/webm",
-        bytesBase64: WEBM_BYTES.toString("base64"),
-      }),
-    });
+    const artifactResponse = await first.authFetch(
+      `${first.origin}/api/workspaces/growth/video/artifacts`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: first.origin },
+        body: JSON.stringify({
+          jobId: jobBody.job.id,
+          expectedJobRevision: 1,
+          kind: "video-export",
+          filename: "persisted.webm",
+          mimeType: "video/webm",
+          bytesBase64: WEBM_BYTES.toString("base64"),
+        }),
+      },
+    );
     assert.equal(artifactResponse.status, 200);
     const artifactBody = (await artifactResponse.json()) as SaveVideoArtifactResponse;
     await first.stop();
 
     const second = await startServer(t, dbPath);
     const client = createStudioClient({
-      fetch: fetch,
+      fetch: second.authFetch,
       apiBase: "./api/",
       documentBase: `${second.origin}/studio/`,
     });

@@ -303,7 +303,7 @@ describe("StudioClient contract", () => {
   it("maps validation, conflict, server, and network failures", async () => {
     const cases: Array<{
       readonly response: Response | Error;
-      readonly code: "invalid" | "conflict" | "unavailable";
+      readonly code: "invalid" | "conflict" | "unauthorized" | "forbidden" | "unavailable";
       readonly issues?: readonly string[];
     }> = [
       {
@@ -327,6 +327,28 @@ describe("StudioClient contract", () => {
       },
       { response: new Response("boom", { status: 500 }), code: "unavailable" },
       { response: new Response("bad", { status: 400 }), code: "invalid" },
+      {
+        response: jsonResponse(401, {
+          error: { code: "unauthorized", message: "로그인이 필요합니다." },
+        }),
+        code: "unauthorized",
+      },
+      {
+        response: jsonResponse(403, {
+          error: { code: "forbidden", message: "관리자 권한이 필요합니다." },
+        }),
+        code: "forbidden",
+      },
+      { response: new Response("unauthorized", { status: 401 }), code: "unauthorized" },
+      { response: new Response("forbidden", { status: 403 }), code: "forbidden" },
+      {
+        response: jsonResponse(401, { error: { code: "weird", message: "unknown" } }),
+        code: "unauthorized",
+      },
+      {
+        response: jsonResponse(403, { error: { code: "weird", message: "unknown" } }),
+        code: "forbidden",
+      },
       { response: new TypeError("fetch failed"), code: "unavailable" },
       {
         response: jsonResponse(418, { error: { code: "weird", message: "unknown" } }),
@@ -351,5 +373,30 @@ describe("StudioClient contract", () => {
         },
       );
     }
+  });
+
+  it("invokes onUnauthorized for HTTP 401 only", async () => {
+    let unauthorizedCalls = 0;
+    const stub = createFetchStub([
+      new Response("unauthorized", { status: 401 }),
+      jsonResponse(403, { error: { code: "forbidden", message: "Forbidden" } }),
+    ]);
+    const client = createStudioClient({
+      fetch: stub.fetchFn,
+      documentBase: "http://127.0.0.1:4173/",
+      onUnauthorized: () => {
+        unauthorizedCalls += 1;
+      },
+    });
+    await assert.rejects(
+      () => client.saveSource("growth", { kind: "manual", content: "Facts" }),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    assert.equal(unauthorizedCalls, 1);
+    await assert.rejects(
+      () => client.saveSource("growth", { kind: "manual", content: "Facts" }),
+      (error: unknown) => error instanceof StudioClientError && error.code === "forbidden",
+    );
+    assert.equal(unauthorizedCalls, 1);
   });
 });

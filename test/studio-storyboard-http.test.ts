@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { describe, it } from "node:test";
 import { createStudioClient, StudioClientError } from "../frontend/src/sources/client.ts";
+import { createAuthService } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioHttpServer, type StudioHttpServer } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
@@ -20,6 +21,7 @@ import type {
   StudioErrorResponse,
 } from "../src/studio.ts";
 import { BRAND_TONES } from "../src/studio.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 
 function createTempDir(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "adfuse-storyboard-http-"));
@@ -30,13 +32,23 @@ function createTempDir(t: TestContext): string {
 interface RunningServer {
   readonly origin: string;
   readonly db: ReturnType<typeof openStudioDatabase>;
+  readonly cookie: string;
+  authFetch: typeof fetch;
   stop(): Promise<void>;
 }
+
+const TEST_EMAIL = "owner@example.com";
+const TEST_PASSWORD = "test-owner-password-1";
 
 async function startServer(t: TestContext, dbPath: string): Promise<RunningServer> {
   const db = openStudioDatabase(dbPath);
   const service = createStudioService(db);
-  const server: StudioHttpServer = createStudioHttpServer({ service });
+  const authService = createAuthService(db);
+  const { cookie } = createAuthenticatedSession(authService, {
+    email: TEST_EMAIL,
+    password: TEST_PASSWORD,
+  });
+  const server: StudioHttpServer = createStudioHttpServer({ service, authService });
   const { origin } = await server.listen(0);
   let closed = false;
   const stop = async (): Promise<void> => {
@@ -48,8 +60,13 @@ async function startServer(t: TestContext, dbPath: string): Promise<RunningServe
       db.close();
     }
   };
+  const authFetch: RunningServer["authFetch"] = (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (!headers.has("Cookie")) headers.set("Cookie", cookie);
+    return fetch(input, { ...init, headers });
+  };
   t.after(stop);
-  return { origin, db, stop };
+  return { origin, db, cookie, authFetch, stop };
 }
 
 describe("storyboard and composer HTTP transport", () => {
@@ -60,23 +77,27 @@ describe("storyboard and composer HTTP transport", () => {
       `${server.origin}/api/workspaces/${workspaceId}/drafts`;
     const composerUrl = (workspaceId: string) =>
       `${server.origin}/api/workspaces/${workspaceId}/composer`;
-    const sourcesResponse = await fetch(`${server.origin}/api/workspaces/growth/sources`);
+    const sourcesResponse = await server.authFetch(
+      `${server.origin}/api/workspaces/growth/sources`,
+    );
     const sources = (await sourcesResponse.json()) as ListSourcesResponse;
     const source = sources.sources[0];
     assert.ok(source);
     if (source === undefined) return;
 
-    const launchDrafts = await fetch(draftsUrl("launch"));
+    const launchDrafts = await server.authFetch(draftsUrl("launch"));
     assert.equal(launchDrafts.status, 200);
     assert.deepEqual(((await launchDrafts.json()) as ListStoryboardDraftsResponse).drafts, []);
-    const launchState = await fetch(`${server.origin}/studio/api/workspaces/launch/composer`);
+    const launchState = await server.authFetch(
+      `${server.origin}/studio/api/workspaces/launch/composer`,
+    );
     assert.equal(launchState.status, 200);
     assert.equal(
       ((await launchState.json()) as ComposerStateResponse).composerState.activeDraftId,
       null,
     );
 
-    const create = await fetch(draftsUrl("growth"), {
+    const create = await server.authFetch(draftsUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ sourceId: source.id, name: "HTTP Story" }),
@@ -102,7 +123,7 @@ describe("storyboard and composer HTTP transport", () => {
       },
       captionsEnabled: false,
     };
-    const save = await fetch(draftsUrl("growth"), {
+    const save = await server.authFetch(draftsUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -116,7 +137,7 @@ describe("storyboard and composer HTTP transport", () => {
     assert.equal(saved.draft.revision, 2);
     assert.equal(saved.draft.name, "Edited HTTP Story");
 
-    const stale = await fetch(draftsUrl("growth"), {
+    const stale = await server.authFetch(draftsUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -128,7 +149,7 @@ describe("storyboard and composer HTTP transport", () => {
     assert.equal(stale.status, 409);
     assert.equal(((await stale.json()) as StudioErrorResponse).error.code, "conflict");
 
-    const invalid = await fetch(draftsUrl("growth"), {
+    const invalid = await server.authFetch(draftsUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -142,7 +163,7 @@ describe("storyboard and composer HTTP transport", () => {
     assert.equal(invalidBody.error.code, "invalid");
     assert.ok(invalidBody.error.issues?.some((issue) => issue.includes("scenes")));
 
-    const crossCreate = await fetch(draftsUrl("launch"), {
+    const crossCreate = await server.authFetch(draftsUrl("launch"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ sourceId: source.id }),
@@ -150,7 +171,7 @@ describe("storyboard and composer HTTP transport", () => {
     assert.equal(crossCreate.status, 400);
     assert.equal(((await crossCreate.json()) as StudioErrorResponse).error.code, "invalid");
 
-    const crossUpdate = await fetch(draftsUrl("launch"), {
+    const crossUpdate = await server.authFetch(draftsUrl("launch"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -170,7 +191,7 @@ describe("storyboard and composer HTTP transport", () => {
       tone: BRAND_TONES[2],
       mediaAssets: [],
     };
-    const brandResponse = await fetch(`${server.origin}/api/workspaces/growth/brand`, {
+    const brandResponse = await server.authFetch(`${server.origin}/api/workspaces/growth/brand`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ expectedRevision: 1, input: brandInput }),
@@ -178,13 +199,13 @@ describe("storyboard and composer HTTP transport", () => {
     assert.equal(brandResponse.status, 200);
     assert.equal(((await brandResponse.json()) as BrandKitResponse).brandKit.revision, 2);
 
-    const draftsAfterBrand = await fetch(draftsUrl("growth"));
+    const draftsAfterBrand = await server.authFetch(draftsUrl("growth"));
     const draftList = (await draftsAfterBrand.json()) as ListStoryboardDraftsResponse;
     const staleSnapshotDraft = draftList.drafts.find((draft) => draft.id === created.draft.id);
     assert.equal(staleSnapshotDraft?.brandSnapshotStale, true);
     assert.equal(staleSnapshotDraft?.brandSnapshot.brandRevision, 1);
 
-    const reapply = await fetch(draftsUrl("growth"), {
+    const reapply = await server.authFetch(draftsUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -200,7 +221,7 @@ describe("storyboard and composer HTTP transport", () => {
     assert.equal(reapplied.draft.brandSnapshot.brandRevision, 2);
     assert.equal(reapplied.draft.brandSnapshot.name, "HTTP Story Brand");
 
-    const saveState = await fetch(composerUrl("growth"), {
+    const saveState = await server.authFetch(composerUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -220,7 +241,7 @@ describe("storyboard and composer HTTP transport", () => {
     assert.equal(stateBody.composerState.previewChannel, "instagram");
     assert.equal(stateBody.composerState.selectedSceneRole, "demo");
 
-    const staleState = await fetch(composerUrl("growth"), {
+    const staleState = await server.authFetch(composerUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -236,7 +257,7 @@ describe("storyboard and composer HTTP transport", () => {
     assert.equal(staleState.status, 409);
     assert.equal(((await staleState.json()) as StudioErrorResponse).error.code, "conflict");
 
-    const invalidState = await fetch(composerUrl("growth"), {
+    const invalidState = await server.authFetch(composerUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -252,20 +273,20 @@ describe("storyboard and composer HTTP transport", () => {
     assert.equal(invalidState.status, 400);
     assert.equal(((await invalidState.json()) as StudioErrorResponse).error.code, "invalid");
 
-    const wrongMethod = await fetch(draftsUrl("growth"), {
+    const wrongMethod = await server.authFetch(draftsUrl("growth"), {
       method: "DELETE",
       headers: { Origin: server.origin },
     });
     assert.equal(wrongMethod.status, 405);
     assert.equal(wrongMethod.headers.get("allow"), "GET, POST");
-    const wrongComposerMethod = await fetch(composerUrl("growth"), {
+    const wrongComposerMethod = await server.authFetch(composerUrl("growth"), {
       method: "DELETE",
       headers: { Origin: server.origin },
     });
     assert.equal(wrongComposerMethod.status, 405);
     assert.equal(wrongComposerMethod.headers.get("allow"), "GET, POST");
 
-    const launchAfter = await fetch(draftsUrl("launch"));
+    const launchAfter = await server.authFetch(draftsUrl("launch"));
     assert.deepEqual(((await launchAfter.json()) as ListStoryboardDraftsResponse).drafts, []);
   });
 
@@ -276,7 +297,7 @@ describe("storyboard and composer HTTP transport", () => {
       const method = (init?.method ?? "GET").toUpperCase();
       const headers = new Headers(init?.headers);
       if (method !== "GET" && method !== "HEAD") headers.set("Origin", server.origin);
-      return fetch(input, { ...init, headers });
+      return server.authFetch(input, { ...init, headers });
     };
     const client = createStudioClient({
       fetch: browserLikeFetch,
@@ -401,7 +422,7 @@ describe("storyboard and composer HTTP transport", () => {
       const method = (init?.method ?? "GET").toUpperCase();
       const headers = new Headers(init?.headers);
       if (method !== "GET" && method !== "HEAD") headers.set("Origin", server.origin);
-      return fetch(input, { ...init, headers });
+      return server.authFetch(input, { ...init, headers });
     };
     const client = createStudioClient({
       fetch: browserLikeFetch,

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
+import { createAuthService } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioHttpServer } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
@@ -9,6 +10,7 @@ import type {
   TargetInput,
   TargetMutationResponse,
 } from "../src/studio.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 
 const PNG = "iVBORw0KGgo=";
 const APPROVED_AT = "2026-12-31T00:00:00.000Z";
@@ -32,7 +34,12 @@ async function setupHttp(t: TestContext) {
   const database = openStudioDatabase(":memory:");
   let now = APPROVED_AT;
   const service = createStudioService(database, { now: () => new Date(now) });
-  const server = createStudioHttpServer({ service });
+  const authService = createAuthService(database);
+  const { cookie } = createAuthenticatedSession(authService, {
+    email: "queue-http@example.com",
+    password: "queue-http-password-1",
+  });
+  const server = createStudioHttpServer({ service, authService });
   const { origin } = await server.listen(0);
   t.after(async () => {
     await server.close();
@@ -49,7 +56,7 @@ async function setupHttp(t: TestContext) {
     } = {},
   ): Promise<{ readonly status: number; readonly body: T }> {
     const method = options.method ?? "GET";
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { Cookie: cookie };
     if (options.originHeader !== "omit") headers.Origin = options.originHeader ?? origin;
     if (options.body !== undefined || options.rawBody !== undefined) {
       headers["Content-Type"] = options.contentType ?? "application/json";

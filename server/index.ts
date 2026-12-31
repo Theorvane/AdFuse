@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createAuthService } from "./auth.ts";
 import { openStudioDatabase } from "./database.ts";
 import { createStudioHttpServer } from "./http.ts";
 import { createStudioService } from "./studio-service.ts";
@@ -16,8 +17,9 @@ async function startStudioServer(): Promise<void> {
 
   const db = openStudioDatabase(dbPath);
   const service = createStudioService(db);
+  const authService = createAuthService(db);
   const httpServer = createStudioHttpServer(
-    staticDir === "" ? { service } : { service, staticDir },
+    staticDir === "" ? { service, authService } : { service, authService, staticDir },
   );
   try {
     const { origin } = await httpServer.listen(port);

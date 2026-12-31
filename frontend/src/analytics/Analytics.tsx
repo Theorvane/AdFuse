@@ -47,6 +47,7 @@ import {
   type WorkspaceId,
 } from "../../../src/studio.ts";
 import { formatKstDateTime, formatKstShort, PLATFORM_FILTERS } from "../calendar/calendar.ts";
+import { ArrowDownIcon, ArrowUpIcon, ChevronRightIcon, CloseIcon } from "../components/Icons.tsx";
 import { createQueueStudioFlow, type QueueStudioSnapshot } from "../queue/queue-flow.ts";
 import type { StudioClient } from "../sources/client.ts";
 
@@ -396,7 +397,7 @@ export function Analytics({ client, workspaceId, workspaceName }: AnalyticsProps
                 size="sm"
                 variant="ghost"
               >
-                <span aria-hidden="true">×</span>
+                <CloseIcon />
               </IconButton>
             </DialogClose>
           </div>
@@ -613,7 +614,7 @@ export function Analytics({ client, workspaceId, workspaceName }: AnalyticsProps
                 size="sm"
                 variant="ghost"
               >
-                <span aria-hidden="true">×</span>
+                <CloseIcon />
               </IconButton>
             </DialogClose>
           </div>
@@ -717,7 +718,7 @@ export function Analytics({ client, workspaceId, workspaceName }: AnalyticsProps
         >
           <span>{label}</span>
           <span aria-hidden="true" className="analytics-sort-indicator">
-            {active ? (sortDirection === "ascending" ? "↑" : "↓") : "↕"}
+            {active ? sortDirection === "ascending" ? <ArrowUpIcon /> : <ArrowDownIcon /> : null}
           </span>
         </Button>
       </th>
@@ -773,7 +774,7 @@ export function Analytics({ client, workspaceId, workspaceName }: AnalyticsProps
           action={
             <Button asChild className="ctl" size="sm" variant="secondary">
               <a href="#/calendar">
-                런치 캘린더 · 게시 큐로 이동 <span aria-hidden="true">→</span>
+                런치 캘린더 · 게시 큐로 이동 <ChevronRightIcon />
               </a>
             </Button>
           }

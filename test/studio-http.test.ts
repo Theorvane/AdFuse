@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { describe, it } from "node:test";
 import { createStudioClient, StudioClientError } from "../frontend/src/sources/client.ts";
+import { createAuthService } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import {
   createStudioHttpServer,
@@ -24,12 +25,19 @@ import type {
   WorkspaceSettingsResponse,
 } from "../src/studio.ts";
 import { BRAND_PRESETS, BRAND_TONES } from "../src/studio.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 
 interface RunningServer {
   readonly port: number;
   readonly origin: string;
+  readonly cookie: string;
+  authFetch: typeof fetch;
   stop(): Promise<void>;
 }
+
+let activeAuthFetch: typeof fetch = fetch;
+const TEST_USER_EMAIL = "http-test@example.com";
+const TEST_USER_PASSWORD = "http-test-password-1";
 
 function createTempDir(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "adfuse-http-"));
@@ -44,8 +52,13 @@ async function startServer(
 ): Promise<RunningServer> {
   const db = openStudioDatabase(dbPath);
   const service = createStudioService(db);
+  const authService = createAuthService(db);
+  const { cookie } = createAuthenticatedSession(authService, {
+    email: TEST_USER_EMAIL,
+    password: TEST_USER_PASSWORD,
+  });
   const server: StudioHttpServer = createStudioHttpServer(
-    staticDir === undefined ? { service } : { service, staticDir },
+    staticDir === undefined ? { service, authService } : { service, authService, staticDir },
   );
   const { port, origin } = await server.listen(0);
   let closed = false;
@@ -58,8 +71,14 @@ async function startServer(
       db.close();
     }
   };
+  const authFetch: RunningServer["authFetch"] = (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (!headers.has("Cookie")) headers.set("Cookie", cookie);
+    return fetch(input, { ...init, headers });
+  };
+  activeAuthFetch = authFetch;
   t.after(stop);
-  return { port, origin, stop };
+  return { port, origin, cookie, authFetch, stop };
 }
 
 interface RawResponse {
@@ -114,7 +133,7 @@ async function postSource(
   body: unknown,
   headers: Record<string, string> = {},
 ): Promise<Response> {
-  return await fetch(sourcesUrl(origin, workspaceId), {
+  return await activeAuthFetch(sourcesUrl(origin, workspaceId), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -130,13 +149,15 @@ describe("studio HTTP transport", () => {
     const dir = createTempDir(t);
     const server = await startServer(t, join(dir, "studio.sqlite"));
 
-    const listResponse = await fetch(sourcesUrl(server.origin, "growth"));
+    const listResponse = await server.authFetch(sourcesUrl(server.origin, "growth"));
     assert.equal(listResponse.status, 200);
     assert.equal(listResponse.headers.get("cache-control"), "no-store");
     const listed = (await listResponse.json()) as ListSourcesResponse;
     assert.equal(listed.sources.length, 2);
 
-    const subpathList = await fetch(`${server.origin}/studio/api/workspaces/growth/sources`);
+    const subpathList = await server.authFetch(
+      `${server.origin}/studio/api/workspaces/growth/sources`,
+    );
     assert.equal(subpathList.status, 200);
     const listedSubpath = (await subpathList.json()) as ListSourcesResponse;
     assert.equal(listedSubpath.sources.length, 2);
@@ -176,7 +197,7 @@ describe("studio HTTP transport", () => {
     assert.equal(sampled.source.provenance, "explicit-sample");
     assert.equal(sampled.source.url, "https://example.com/only");
 
-    const after = await fetch(sourcesUrl(server.origin, "growth"));
+    const after = await server.authFetch(sourcesUrl(server.origin, "growth"));
     const afterList = (await after.json()) as ListSourcesResponse;
     assert.equal(afterList.sources.length, 4);
   });
@@ -222,7 +243,7 @@ describe("studio HTTP transport", () => {
     );
     assert.equal(crossHostOrigin.status, 403);
 
-    const malformed = await fetch(sourcesUrl(server.origin, "growth"), {
+    const malformed = await server.authFetch(sourcesUrl(server.origin, "growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: "{",
@@ -230,14 +251,14 @@ describe("studio HTTP transport", () => {
     assert.equal(malformed.status, 400);
     assert.equal(((await malformed.json()) as StudioErrorResponse).error.code, "invalid");
 
-    const wrongType = await fetch(sourcesUrl(server.origin, "growth"), {
+    const wrongType = await server.authFetch(sourcesUrl(server.origin, "growth"), {
       method: "POST",
       headers: { "Content-Type": "text/plain", Origin: server.origin },
       body: JSON.stringify({ input: { kind: "manual", content: "text" } }),
     });
     assert.equal(wrongType.status, 415);
 
-    const emptyBody = await fetch(sourcesUrl(server.origin, "growth"), {
+    const emptyBody = await server.authFetch(sourcesUrl(server.origin, "growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: "",
@@ -247,7 +268,7 @@ describe("studio HTTP transport", () => {
     const oversizedPayload = JSON.stringify({
       input: { kind: "manual", content: "x".repeat(MAX_STUDIO_BODY_BYTES) },
     });
-    const oversized = await fetch(sourcesUrl(server.origin, "growth"), {
+    const oversized = await server.authFetch(sourcesUrl(server.origin, "growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: oversizedPayload,
@@ -261,6 +282,7 @@ describe("studio HTTP transport", () => {
       headers: {
         "Content-Type": "application/json",
         Origin: server.origin,
+        Cookie: server.cookie,
         "Transfer-Encoding": "chunked",
       },
       body: oversizedPayload,
@@ -269,22 +291,23 @@ describe("studio HTTP transport", () => {
 
     const badEncoding = await rawRequest(server.port, {
       path: "/api/workspaces/%E0%A4%A/sources",
+      headers: { Cookie: server.cookie },
     });
     assert.equal(badEncoding.status, 400);
 
-    const methodNotAllowed = await fetch(sourcesUrl(server.origin, "growth"), {
+    const methodNotAllowed = await server.authFetch(sourcesUrl(server.origin, "growth"), {
       method: "DELETE",
       headers: { Origin: server.origin },
     });
     assert.equal(methodNotAllowed.status, 405);
     assert.equal(methodNotAllowed.headers.get("allow"), "GET, POST");
 
-    const unknownRoute = await fetch(`${server.origin}/api/unknown`, {
+    const unknownRoute = await server.authFetch(`${server.origin}/api/unknown`, {
       headers: { Origin: server.origin },
     });
     assert.equal(unknownRoute.status, 404);
 
-    const list = await fetch(sourcesUrl(server.origin, "growth"));
+    const list = await server.authFetch(sourcesUrl(server.origin, "growth"));
     const listed = (await list.json()) as ListSourcesResponse;
     assert.equal(listed.sources.length, 2);
   });
@@ -324,7 +347,7 @@ describe("studio HTTP transport", () => {
     assert.equal(crossWorkspace.status, 409);
     assert.equal(((await crossWorkspace.json()) as StudioErrorResponse).error.code, "conflict");
 
-    const launchListResponse = await fetch(sourcesUrl(server.origin, "launch"));
+    const launchListResponse = await server.authFetch(sourcesUrl(server.origin, "launch"));
     const launchList = (await launchListResponse.json()) as ListSourcesResponse;
     assert.deepEqual(launchList.sources, []);
 
@@ -333,7 +356,7 @@ describe("studio HTTP transport", () => {
     });
     assert.equal(launchCreated.status, 201);
 
-    const growthAfter = await fetch(sourcesUrl(server.origin, "growth"));
+    const growthAfter = await server.authFetch(sourcesUrl(server.origin, "growth"));
     const growthList = (await growthAfter.json()) as ListSourcesResponse;
     assert.equal(
       growthList.sources.some((source) => source.content === "Launch facts"),
@@ -404,7 +427,7 @@ describe("studio HTTP transport", () => {
     await first.stop();
 
     const second = await startServer(t, dbPath);
-    const listResponse = await fetch(sourcesUrl(second.origin, "launch"));
+    const listResponse = await second.authFetch(sourcesUrl(second.origin, "launch"));
     assert.equal(listResponse.status, 200);
     const listed = (await listResponse.json()) as ListSourcesResponse;
     assert.deepEqual(
@@ -420,7 +443,7 @@ describe("studio HTTP transport", () => {
       const method = (init?.method ?? "GET").toUpperCase();
       const headers = new Headers(init?.headers);
       if (method !== "GET" && method !== "HEAD") headers.set("Origin", server.origin);
-      return fetch(input, { ...init, headers });
+      return server.authFetch(input, { ...init, headers });
     };
     const client = createStudioClient({
       fetch: browserLikeFetch,
@@ -512,13 +535,13 @@ describe("studio HTTP transport", () => {
     const resetUrl = (workspaceId: string) =>
       `${server.origin}/api/workspaces/${workspaceId}/reset`;
 
-    const growthBrandResponse = await fetch(brandUrl("growth"));
+    const growthBrandResponse = await server.authFetch(brandUrl("growth"));
     assert.equal(growthBrandResponse.status, 200);
     const growthBrand = (await growthBrandResponse.json()) as BrandKitResponse;
     assert.equal(growthBrand.brandKit.preset, "theorvane");
     assert.equal(growthBrand.brandKit.revision, 1);
 
-    const launchSettingsResponse = await fetch(
+    const launchSettingsResponse = await server.authFetch(
       `${server.origin}/studio/api/workspaces/launch/settings`,
     );
     assert.equal(launchSettingsResponse.status, 200);
@@ -534,7 +557,7 @@ describe("studio HTTP transport", () => {
       tone: BRAND_TONES[1],
       mediaAssets: [{ kind: "document", label: "Brief", filename: "brief.pdf" }],
     };
-    const saveBrand = await fetch(brandUrl("growth"), {
+    const saveBrand = await server.authFetch(brandUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ expectedRevision: 1, input: brandInput }),
@@ -545,7 +568,7 @@ describe("studio HTTP transport", () => {
     assert.equal(savedBrand.brandKit.preset, "custom");
     assert.equal(savedBrand.brandKit.name, "HTTP Brand");
 
-    const staleBrand = await fetch(brandUrl("growth"), {
+    const staleBrand = await server.authFetch(brandUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -556,7 +579,7 @@ describe("studio HTTP transport", () => {
     assert.equal(staleBrand.status, 409);
     assert.equal(((await staleBrand.json()) as StudioErrorResponse).error.code, "conflict");
 
-    const invalidBrand = await fetch(brandUrl("growth"), {
+    const invalidBrand = await server.authFetch(brandUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -574,7 +597,7 @@ describe("studio HTTP transport", () => {
       invalidBrandError.error.issues?.some((issue) => issue.includes("safe local filename")),
     );
 
-    const launchBrand = await fetch(brandUrl("launch"));
+    const launchBrand = await server.authFetch(brandUrl("launch"));
     const launchBrandBody = (await launchBrand.json()) as BrandKitResponse;
     assert.equal(launchBrandBody.brandKit.revision, 1);
     assert.equal(launchBrandBody.brandKit.name, "Theorvane Launch");
@@ -587,7 +610,7 @@ describe("studio HTTP transport", () => {
       monthlyBudgetKrw: 500000,
       externalHosting: false,
     };
-    const invalidSettings = await fetch(settingsUrl("growth"), {
+    const invalidSettings = await server.authFetch(settingsUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -602,7 +625,7 @@ describe("studio HTTP transport", () => {
       ),
     );
 
-    const saveSettings = await fetch(settingsUrl("growth"), {
+    const saveSettings = await server.authFetch(settingsUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ expectedRevision: 1, input: settingsInput }),
@@ -613,7 +636,7 @@ describe("studio HTTP transport", () => {
     assert.deepEqual(savedSettings.settings.defaultFormats, ["1:1", "4:5"]);
     assert.equal(savedSettings.settings.monthlyBudgetKrw, 500000);
 
-    const wrongReset = await fetch(resetUrl("growth"), {
+    const wrongReset = await server.authFetch(resetUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ expectedBrandRevision: 2, expectedSettingsRevision: 1 }),
@@ -621,7 +644,7 @@ describe("studio HTTP transport", () => {
     assert.equal(wrongReset.status, 409);
     assert.equal(((await wrongReset.json()) as StudioErrorResponse).error.code, "conflict");
 
-    const reset = await fetch(resetUrl("growth"), {
+    const reset = await server.authFetch(resetUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ expectedBrandRevision: 2, expectedSettingsRevision: 2 }),
@@ -634,7 +657,7 @@ describe("studio HTTP transport", () => {
     assert.equal(resetBody.settings.revision, 3);
     assert.equal(resetBody.settings.monthlyBudgetKrw, 300000);
 
-    const getMethodNotAllowed = await fetch(resetUrl("growth"));
+    const getMethodNotAllowed = await server.authFetch(resetUrl("growth"));
     assert.equal(getMethodNotAllowed.status, 405);
     assert.equal(getMethodNotAllowed.headers.get("allow"), "POST");
   });
@@ -646,7 +669,7 @@ describe("studio HTTP transport", () => {
       const method = (init?.method ?? "GET").toUpperCase();
       const headers = new Headers(init?.headers);
       if (method !== "GET" && method !== "HEAD") headers.set("Origin", server.origin);
-      return fetch(input, { ...init, headers });
+      return server.authFetch(input, { ...init, headers });
     };
     const client = createStudioClient({
       fetch: browserLikeFetch,

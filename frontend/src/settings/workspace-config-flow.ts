@@ -11,6 +11,7 @@ import type {
   WorkspaceSettingsInput,
 } from "../../../src/studio.ts";
 import { BRAND_PRESETS } from "../../../src/studio.ts";
+import { authAccessProblem } from "../auth/auth-actions.ts";
 import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
 
@@ -190,6 +191,10 @@ function configProblemFromError(error: unknown): ConfigProblem {
         "브랜드 또는 설정이 이 워크스페이스에서 먼저 갱신되었습니다. 최신 내용을 불러온 뒤 다시 시도해 주세요.",
       issues: [],
     };
+  }
+  const accessProblem = authAccessProblem(error.code);
+  if (accessProblem !== null) {
+    return { ...accessProblem, issues: [] };
   }
   return {
     code: "unavailable",

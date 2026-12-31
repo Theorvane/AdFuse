@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { createServer as createViteServer } from "vite";
 import { createViteConfig } from "../frontend/vite.config.ts";
+import { createAuthService, SESSION_COOKIE_NAME } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioHttpServer } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 import { type BrowserSession, findChromium, launchBrowser, sleep } from "./browser-session.ts";
 
 const PNG = "iVBORw0KGgo=";
@@ -45,6 +47,7 @@ async function startHarness(t: TestContext): Promise<{
   readonly fixture: QueueFixture;
   readonly webOrigin: string;
   readonly apiOrigin: string;
+  readonly sessionToken: string;
 }> {
   const dir = mkdtempSync(join(tmpdir(), "adfuse-queue-browser-"));
   const db = openStudioDatabase(join(dir, "studio.sqlite"));
@@ -142,7 +145,12 @@ async function startHarness(t: TestContext): Promise<{
   claimSeeded("published", "idem_seed_published_d", undefined);
   claimSeeded("retryable", "idem_seed_failed_e", "failed");
   claimSeeded("analytics-unknown", "idem_seed_unknown_f", "unknown");
-  const apiServer = createStudioHttpServer({ service });
+  const authService = createAuthService(db);
+  const { token } = createAuthenticatedSession(authService, {
+    email: "queue-browser@example.com",
+    password: "queue-browser-password-1",
+  });
+  const apiServer = createStudioHttpServer({ service, authService });
   const { origin: apiOrigin } = await apiServer.listen(0);
   const viteConfig = createViteConfig({
     VITE_API_PROXY_TARGET: apiOrigin,
@@ -173,6 +181,7 @@ async function startHarness(t: TestContext): Promise<{
     },
     webOrigin,
     apiOrigin,
+    sessionToken: token,
   };
 }
 
@@ -190,9 +199,17 @@ async function runBrowserChecks(t: TestContext, captureDir: string | null): Prom
   const dir = mkdtempSync(join(tmpdir(), "adfuse-queue-profile-"));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const harness = await startHarness(t);
-  const { fixture, webOrigin, apiOrigin } = harness;
+  const { fixture, webOrigin, apiOrigin, sessionToken } = harness;
   const browser = await openBrowser(t, dir);
   const { send, evaluate, viewport, navigate, events } = browser;
+  await send("Network.enable");
+  await send("Network.setCookie", {
+    name: SESSION_COOKIE_NAME,
+    value: sessionToken,
+    url: webOrigin,
+    httpOnly: true,
+    sameSite: "Lax",
+  });
   await send("Page.enable");
   await send("Runtime.enable");
   await send("Network.enable");
@@ -367,14 +384,14 @@ async function runBrowserChecks(t: TestContext, captureDir: string | null): Prom
   await evaluate(`document.getElementById("queue-retry-confirm-action").click()`);
   await waitFor(`typeof window.releaseQueueAction === "function"`, "held retry response");
   assert.equal(await evaluate("window.heldQueueStatus"), 201);
-  await evaluate(`document.querySelector(".topbar-new").focus()`);
+  await evaluate(`document.querySelector(".topbar-actions button").focus()`);
   await evaluate("window.releaseQueueAction(); delete window.releaseQueueAction");
   await waitFor(
     `Array.from(document.querySelectorAll(".queue-attempt-card")).some((c) => c.textContent?.includes(${q(fixture.titles.failed)}) && c.textContent?.includes("게시됨"))`,
     "retry completed in queue",
   );
   assert.equal(
-    await evaluate("document.activeElement?.className?.includes('topbar-new') === true"),
+    await evaluate("document.activeElement?.closest('.topbar-actions') !== null"),
     true,
     "Tab-away focus must not be stolen after retry confirm settles",
   );

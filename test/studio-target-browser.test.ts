@@ -7,9 +7,11 @@ import { basename, join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { createServer as createViteServer } from "vite";
 import { createViteConfig } from "../frontend/vite.config.ts";
+import { createAuthService, SESSION_COOKIE_NAME } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioHttpServer } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -353,7 +355,12 @@ describe("target review Chromium keyboard regressions", () => {
     if (!target.ok) return;
     const targetId = target.target.id;
 
-    apiServer = createStudioHttpServer({ service });
+    const authService = createAuthService(db);
+    const { token } = createAuthenticatedSession(authService, {
+      email: "target-browser@example.com",
+      password: "target-browser-password-1",
+    });
+    apiServer = createStudioHttpServer({ service, authService });
     const { origin } = await apiServer.listen(0);
     const viteConfig = createViteConfig({ VITE_API_PROXY_TARGET: origin, VITE_API_BASE: "./api/" });
     const serverOptions = viteConfig.server ?? {};
@@ -373,6 +380,13 @@ describe("target review Chromium keyboard regressions", () => {
     await send("Page.enable");
     await send("Runtime.enable");
     await send("Network.enable");
+    await send("Network.setCookie", {
+      name: SESSION_COOKIE_NAME,
+      value: token,
+      url: webOrigin,
+      httpOnly: true,
+      sameSite: "Lax",
+    });
     await viewport(1440, 900);
 
     async function waitFor(expression: string, label: string): Promise<void> {
@@ -565,14 +579,16 @@ describe("target review Chromium keyboard regressions", () => {
     );
     await waitFor('typeof window.releaseTargetAction === "function"', "held approval response");
     assert.equal(await evaluate("window.heldStatus"), 200);
-    await evaluate(`document.querySelector(".topbar-new").focus()`);
+    await evaluate(`document.querySelector('button[aria-label^="워크스페이스 전환"]').focus()`);
     await evaluate("window.releaseTargetAction(); delete window.releaseTargetAction");
     await waitFor(
       `document.querySelector(".target-card")?.textContent?.includes("예약 승인됨") === true`,
       "approved target state",
     );
     assert.equal(
-      await evaluate("document.activeElement?.className?.includes('topbar-new') === true"),
+      await evaluate(
+        `document.activeElement?.getAttribute("aria-label")?.startsWith("워크스페이스 전환") === true`,
+      ),
       true,
     );
     // Close review dialog with Escape to reset for revocation confirm.

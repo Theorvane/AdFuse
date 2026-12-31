@@ -866,4 +866,65 @@ describe("target studio flow loading and async coordination", () => {
     targetFlow.dispose();
     videoFlow.dispose();
   });
+
+  it("maps unauthorized, forbidden, and unavailable target failures without replay", async () => {
+    const controlled = createControlledClient();
+    const flow = createTargetStudioFlow(controlled.client, "growth");
+    const cases = [
+      {
+        code: "unauthorized",
+        title: "세션이 만료되었습니다.",
+        detail: "다시 로그인한 뒤 작업을 직접 다시 실행해 주세요.",
+      },
+      {
+        code: "forbidden",
+        title: "접근 권한이 없습니다.",
+        detail: "이 작업을 수행할 권한이 없습니다.",
+      },
+      {
+        code: "unavailable",
+        title: "로컬 타겟 리뷰 서비스에 연결할 수 없습니다.",
+        detail: "서버가 실행 중인지 확인한 뒤 다시 시도해 주세요.",
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      const beforeGets = controlled.targetGets.length;
+      const loading = flow.load();
+      controlled.settingsGets.shift()?.deferred.reject(new StudioClientError(testCase.code, "Err"));
+      controlled.videoGets.shift()?.deferred.reject(new StudioClientError(testCase.code, "Err"));
+      controlled.targetGets.shift()?.deferred.reject(new StudioClientError(testCase.code, "Err"));
+      assert.equal(await loading, false);
+      assert.equal(controlled.targetGets.length, beforeGets);
+      const problem = flow.getSnapshot().loadProblem;
+      assert.equal(problem?.code, testCase.code);
+      assert.equal(problem?.title, testCase.title);
+      assert.equal(problem?.detail, testCase.detail);
+    }
+
+    const reload = flow.load();
+    await resolveTargetLoad(
+      controlled,
+      settings(),
+      { videoState: videoState(JOB_ID), jobs: [job()], artifacts: [artifact()] },
+      { targets: [target()], approvals: [] },
+    );
+    assert.equal(await reload, true);
+
+    for (const testCase of cases) {
+      const approving = flow.approveTarget(TARGET_ID);
+      await flush();
+      assert.equal(controlled.targetApprovals.length, 1);
+      controlled.targetApprovals
+        .shift()
+        ?.deferred.reject(new StudioClientError(testCase.code, "Err"));
+      assert.equal(await approving, false);
+      assert.equal(controlled.targetApprovals.length, 0);
+      const problem = flow.getSnapshot().actionProblem;
+      assert.equal(problem?.code, testCase.code);
+      assert.equal(problem?.title, testCase.title);
+      assert.equal(problem?.detail, testCase.detail);
+    }
+    flow.dispose();
+  });
 });

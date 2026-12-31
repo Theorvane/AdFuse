@@ -29,6 +29,7 @@ import type {
   VideoRenderJob,
   WorkspaceId,
 } from "../../../src/studio.ts";
+import { ArrowDownIcon, ArrowUpIcon } from "../components/Icons.tsx";
 import type { StudioClient } from "../sources/client.ts";
 import {
   createVideoStudioFlow,
@@ -628,7 +629,7 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
               type="button"
               variant="ghost"
             >
-              미리보기로 <span aria-hidden="true">↓</span>
+              미리보기로 <ArrowDownIcon />
             </Button>
           </div>
         </div>
@@ -1109,7 +1110,7 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
               type="button"
               variant="ghost"
             >
-              <span aria-hidden="true">↑</span> 설정으로
+              <ArrowUpIcon /> 설정으로
             </Button>
           </div>
         </div>

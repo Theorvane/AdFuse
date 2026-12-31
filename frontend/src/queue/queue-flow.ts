@@ -10,6 +10,7 @@ import type {
   RetryPublishRequest,
   StudioErrorCode,
 } from "../../../src/studio.ts";
+import { authAccessProblem } from "../auth/auth-actions.ts";
 import { composerWriteSnapshot } from "../composer/composer-flow.ts";
 import { costWriteSnapshot } from "../cost/cost-flow.ts";
 import { configWriteSnapshot } from "../settings/workspace-config-flow.ts";
@@ -108,6 +109,10 @@ function queueProblemFromError(error: unknown): QueueProblem {
       detail: "서버가 실행 중인지 확인한 뒤 다시 시도해 주세요.",
       issues: [],
     };
+  }
+  const accessProblem = authAccessProblem(error.code);
+  if (accessProblem !== null) {
+    return { ...accessProblem, issues: [] };
   }
   if (error.code === "invalid") {
     return {

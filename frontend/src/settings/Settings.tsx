@@ -20,10 +20,23 @@ import {
   SelectValue,
   Separator,
   Spinner,
+  Switch,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
   Toggle,
 } from "@theorvane/design-system";
-import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  type AuthUser,
   type ConnectionServiceId,
   DELIVERY_FORMATS,
   type DeliveryFormat,
@@ -31,12 +44,25 @@ import {
   type ScheduleSlotMinutes,
   type WorkspaceId,
 } from "../../../src/studio.ts";
+import { type AuthClient, AuthClientError } from "../auth/auth-client.ts";
 import type { StudioClient } from "../sources/client.ts";
+import {
+  type AdminSettingsState,
+  adminSettingsLoaded,
+  adminSettingsLoadFailed,
+  adminSettingsLoading,
+  adminSettingsVisibility,
+  initialAdminSettingsState,
+  saveAdminAllowSignup,
+} from "./admin-settings-state.ts";
 import { restoreResetFocusIfUnclaimed } from "./reset-focus.ts";
 import { createWorkspaceConfigFlow } from "./workspace-config-flow.ts";
 
 interface SettingsProps {
   readonly client: StudioClient;
+  readonly authClient: AuthClient;
+  readonly currentUser: AuthUser;
+  readonly onSignupSettingChange: (allowSignup: boolean) => void;
   readonly workspaceId: WorkspaceId;
   readonly workspaceName: string;
 }
@@ -44,12 +70,11 @@ interface SettingsProps {
 const CONNECTION_ROWS: readonly {
   readonly id: ConnectionServiceId;
   readonly name: string;
-  readonly mark: string;
   readonly desc: string;
 }[] = [
-  { id: "youtube", name: "YouTube", mark: "YT", desc: "Shorts · Long 연결 상태" },
-  { id: "instagram", name: "Instagram", mark: "IG", desc: "Reels 연결 상태" },
-  { id: "tiktok", name: "TikTok", mark: "TT", desc: "inbox 초안 연결 상태" },
+  { id: "youtube", name: "YouTube", desc: "Shorts · Long 영상" },
+  { id: "instagram", name: "Instagram", desc: "Reels" },
+  { id: "tiktok", name: "TikTok", desc: "inbox 초안" },
 ];
 
 const FORMAT_LABELS: Record<DeliveryFormat, string> = {
@@ -65,12 +90,77 @@ const SLOT_LABELS: Record<ScheduleSlotMinutes, string> = {
   60: "60분 단위 · 정각",
 };
 
-export function Settings({ client, workspaceId, workspaceName }: SettingsProps) {
+type SettingsTab = "workspace" | "account";
+
+export function Settings({
+  client,
+  authClient,
+  currentUser,
+  onSignupSettingChange,
+  workspaceId,
+  workspaceName,
+}: SettingsProps) {
   const [flow] = useState(() => createWorkspaceConfigFlow(client, workspaceId));
   const snapshot = useSyncExternalStore(flow.subscribe, flow.getSnapshot);
   const settingsHeadingRef = useRef<HTMLHeadingElement>(null);
   const resetTriggerRef = useRef<HTMLButtonElement>(null);
   const resetFocusPendingRef = useRef(false);
+  const pendingHeadingFocusRef = useRef(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("workspace");
+  const isAdmin = currentUser.role === "admin";
+  const [adminState, setAdminState] = useState<AdminSettingsState>(() =>
+    initialAdminSettingsState(),
+  );
+  const [adminSaving, setAdminSaving] = useState(false);
+  const [adminError, setAdminError] = useState<string | null>(null);
+  const [adminNotice, setAdminNotice] = useState<string | null>(null);
+  const adminRequestIdRef = useRef(0);
+  const adminVisibility = adminSettingsVisibility(adminState);
+
+  const loadAdminSettings = useCallback(async (): Promise<void> => {
+    if (!isAdmin) return;
+    const requestId = adminRequestIdRef.current + 1;
+    adminRequestIdRef.current = requestId;
+    setAdminState((previous) => adminSettingsLoading(previous));
+    setAdminError(null);
+    try {
+      const res = await authClient.getAdminSettings();
+      if (adminRequestIdRef.current !== requestId) return;
+      setAdminState(adminSettingsLoaded(res));
+      onSignupSettingChange(res.allowSignup);
+    } catch (error) {
+      if (adminRequestIdRef.current !== requestId) return;
+      setAdminState((previous) => adminSettingsLoadFailed(previous));
+      setAdminError(
+        error instanceof AuthClientError ? error.message : "관리자 설정을 불러오지 못했습니다.",
+      );
+    }
+  }, [authClient, isAdmin, onSignupSettingChange]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    void loadAdminSettings();
+    return () => {
+      adminRequestIdRef.current += 1;
+    };
+  }, [isAdmin, loadAdminSettings]);
+
+  async function handleToggleSignup(nextAllowed: boolean): Promise<void> {
+    setAdminSaving(true);
+    setAdminError(null);
+    setAdminNotice(null);
+    try {
+      const result = await saveAdminAllowSignup(authClient, nextAllowed, adminState);
+      setAdminState(result.state);
+      setAdminError(result.error);
+      setAdminNotice(result.notice);
+      if (result.error === null && result.state.allowSignup !== null) {
+        onSignupSettingChange(result.state.allowSignup);
+      }
+    } finally {
+      setAdminSaving(false);
+    }
+  }
 
   useEffect(() => {
     flow.activate();
@@ -91,6 +181,15 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
     );
   });
 
+  useEffect(() => {
+    if (!pendingHeadingFocusRef.current || settingsTab !== "workspace") return;
+    const heading = settingsHeadingRef.current;
+    if (heading === null) return;
+    pendingHeadingFocusRef.current = false;
+    heading.scrollIntoView({ block: "start" });
+    heading.focus({ preventScroll: true });
+  }, [settingsTab]);
+
   const busy =
     snapshot.loading ||
     snapshot.brandSubmitting ||
@@ -110,9 +209,21 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
       draft.connections.tiktok !== snapshot.settings.connections.tiktok ||
       draft.monthlyBudgetKrw.trim() !== String(snapshot.settings.monthlyBudgetKrw));
 
+  function focusWorkspaceHeading(): void {
+    const heading = settingsHeadingRef.current;
+    if (heading !== null) {
+      heading.scrollIntoView({ block: "start" });
+      heading.focus({ preventScroll: true });
+    }
+  }
+
   function focusSettings(): void {
-    settingsHeadingRef.current?.scrollIntoView({ block: "start" });
-    settingsHeadingRef.current?.focus({ preventScroll: true });
+    if (settingsTab === "workspace" && settingsHeadingRef.current !== null) {
+      focusWorkspaceHeading();
+      return;
+    }
+    pendingHeadingFocusRef.current = true;
+    setSettingsTab("workspace");
   }
 
   function toggleConnection(id: ConnectionServiceId): void {
@@ -146,6 +257,8 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
   }
 
   async function handleConfirmReset(): Promise<void> {
+    pendingHeadingFocusRef.current = false;
+    setSettingsTab("workspace");
     resetFocusPendingRef.current = true;
     await flow.resetWorkspaceConfig();
   }
@@ -157,10 +270,6 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
           <h1 className="page-title" id="settings-title" tabIndex={-1}>
             설정
           </h1>
-          <p className="page-lead">
-            채널 연결 상태, 외부 호스팅, 워크스페이스 기본 형식·예약 슬롯·KRW 예산과 로컬 범위
-            초기화를 관리합니다.
-          </p>
         </div>
       </header>
 
@@ -179,7 +288,6 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
           <p>{snapshot.loadProblem.detail}</p>
           <div className="alert-actions">
             <Button
-              className="ctl"
               onClick={() => {
                 void flow.load();
               }}
@@ -192,12 +300,20 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
           </div>
         </Alert>
       ) : (
-        <form className="settings-form" noValidate onSubmit={handleSubmitSettings}>
-          <Alert className="alert-compact settings-notice" role="note" variant="info">
-            연결과 예산은 로컬 시뮬레이션이며 실제 로그인·청구·외부 전송은 없습니다.
-          </Alert>
-          <div className="settings-grid">
-            <div className="settings-main">
+        <Tabs
+          className="settings-tabs"
+          onValueChange={(value) => {
+            if (value === "workspace" || value === "account") setSettingsTab(value);
+          }}
+          value={settingsTab}
+        >
+          <TabsList aria-label="설정 구분">
+            <TabsTrigger value="workspace">워크스페이스</TabsTrigger>
+            <TabsTrigger value="account">계정</TabsTrigger>
+          </TabsList>
+
+          <TabsContent className="settings-panel" forceMount value="workspace">
+            <form className="settings-form" noValidate onSubmit={handleSubmitSettings}>
               <section className="flat-block" aria-labelledby="connections-title">
                 <div className="flat-block-head">
                   <h2 className="section-heading" id="connections-title">
@@ -208,20 +324,10 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                   {CONNECTION_ROWS.map((service) => {
                     const connected = draft.connections[service.id];
                     return (
-                      <div className="conn-row" key={service.id}>
-                        <div className="conn-main">
-                          <span aria-hidden="true" className="conn-mark">
-                            {service.mark}
-                          </span>
-                          <div className="conn-copy">
-                            <div className="conn-name">
-                              <span>{service.name}</span>
-                              <Badge variant={connected ? "success" : "neutral"}>
-                                {connected ? "연결됨" : "미연결"}
-                              </Badge>
-                            </div>
-                            <p className="conn-desc">{service.desc}</p>
-                          </div>
+                      <div className="switch-row conn-row" key={service.id}>
+                        <div className="switch-copy">
+                          <span className="switch-title">{service.name}</span>
+                          <p className="field-hint">{service.desc}</p>
                         </div>
                         <Toggle
                           aria-label={`${service.name} ${connected ? "연결 해제" : "연결"} (시뮬레이션)`}
@@ -237,12 +343,15 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                     );
                   })}
                 </div>
+                <p className="field-hint connections-note">
+                  연결은 시뮬레이션이며 실제 로그인이나 게시는 일어나지 않습니다.
+                </p>
               </section>
 
               <Separator className="section-sep" />
 
               <section className="flat-block" aria-labelledby="workspace-defaults-title">
-                <div className="form-head">
+                <div className="flat-block-head">
                   <h2
                     className="section-heading"
                     id="workspace-defaults-title"
@@ -251,9 +360,6 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                   >
                     워크스페이스 기본값
                   </h2>
-                  <div className="form-head-badges">
-                    {settingsDirty ? <Badge variant="warning">저장되지 않은 변경</Badge> : null}
-                  </div>
                 </div>
                 <div className="settings-fields">
                   <Field
@@ -272,7 +378,7 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                       }}
                       value={String(draft.scheduleSlotMinutes)}
                     >
-                      <SelectTrigger className="ctl-input" id="settings-slot">
+                      <SelectTrigger className="ctl-select" id="settings-slot">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -306,8 +412,7 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                       ))}
                     </div>
                     <p className="field-hint" id="settings-formats-hint">
-                      하나 이상 선택해야 저장할 수 있습니다. 선택 순서는 9:16 · 16:9 · 1:1 · 4:5
-                      순으로 정규화됩니다.
+                      하나 이상 선택해야 저장할 수 있습니다.
                     </p>
                   </fieldset>
 
@@ -319,7 +424,6 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                   >
                     <Input
                       autoComplete="off"
-                      className="ctl-input"
                       disabled={busy}
                       inputMode="numeric"
                       max={1000000000}
@@ -340,8 +444,11 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
               <section className="flat-block" aria-labelledby="settings-save-title">
                 <div className="flat-block-head">
                   <h2 className="section-heading" id="settings-save-title">
-                    변경 사항 저장
+                    저장
                   </h2>
+                  <div className="form-head-badges">
+                    {settingsDirty ? <Badge variant="warning">저장되지 않은 변경</Badge> : null}
+                  </div>
                 </div>
 
                 {snapshot.settingsProblem !== null ? (
@@ -362,7 +469,6 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                     {snapshot.settingsProblem.code === "conflict" ? (
                       <div className="alert-actions">
                         <Button
-                          className="ctl"
                           disabled={busy}
                           onClick={() => {
                             void handleReloadSettings();
@@ -396,37 +502,9 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                 ) : null}
 
                 <div className="form-actions">
-                  <Button className="ctl" disabled={busy} size="sm" type="submit" variant="primary">
-                    {snapshot.settingsSubmitting ? "저장 중…" : "워크스페이스 설정 저장"}
+                  <Button disabled={busy} size="sm" type="submit" variant="primary">
+                    {snapshot.settingsSubmitting ? "저장 중…" : "저장"}
                   </Button>
-                </div>
-              </section>
-            </div>
-
-            <div className="settings-col">
-              <section className="flat-block" aria-labelledby="hosting-title">
-                <div className="flat-block-head">
-                  <h2 className="section-heading" id="hosting-title">
-                    외부 호스팅
-                  </h2>
-                  <Badge variant="neutral">OFF · 고정</Badge>
-                </div>
-                <div className="switch-row">
-                  <div className="switch-copy">
-                    <Label className="switch-title" htmlFor="hostingToggle">
-                      외부 호스팅 사용
-                    </Label>
-                    <p className="field-hint" id="hostingHelp">
-                      외부 호스팅은 보안상 OFF로 고정되며 서버가 true 저장을 거부합니다. 실제 외부
-                      호스팅·게시·전송은 일어나지 않습니다.
-                    </p>
-                  </div>
-                  <Checkbox
-                    aria-describedby="hostingHelp"
-                    checked={false}
-                    disabled
-                    id="hostingToggle"
-                  />
                 </div>
               </section>
 
@@ -439,8 +517,8 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                   </h2>
                 </div>
                 <p className="body-copy">
-                  현재 워크스페이스의 브랜드 키트와 설정만 결정적 기본값으로 되돌립니다. 소스
-                  라이브러리와 다른 워크스페이스의 데이터는 유지되며 확인 후에만 실행됩니다.
+                  이 워크스페이스의 브랜드와 설정만 기본값으로 되돌립니다. 소스와 다른 워크스페이스
+                  데이터는 유지됩니다.
                 </p>
 
                 {snapshot.resetProblem !== null ? (
@@ -461,7 +539,6 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                     {snapshot.resetProblem.code === "conflict" ? (
                       <div className="alert-actions">
                         <Button
-                          className="ctl"
                           disabled={busy}
                           onClick={() => {
                             void handleReloadReset();
@@ -493,7 +570,6 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                 <AlertDialog>
                   <AlertDialogTrigger asChild>
                     <Button
-                      className="ctl"
                       disabled={busy}
                       ref={resetTriggerRef}
                       size="sm"
@@ -506,15 +582,12 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                   <AlertDialogContent className="dialog-panel">
                     <AlertDialogTitle>워크스페이스 브랜드·설정을 초기화할까요?</AlertDialogTitle>
                     <AlertDialogDescription>
-                      {workspaceName}의 브랜드 키트와 설정만 기본값으로 되돌립니다. 소스
-                      라이브러리와 다른 워크스페이스 데이터는 변경되지 않습니다.
+                      {workspaceName}의 브랜드와 설정만 기본값으로 되돌립니다. 소스와 다른
+                      워크스페이스 데이터는 변경되지 않습니다.
                     </AlertDialogDescription>
                     <div className="dialog-actions">
-                      <AlertDialogCancel className="ctl" type="button">
-                        취소
-                      </AlertDialogCancel>
+                      <AlertDialogCancel type="button">취소</AlertDialogCancel>
                       <AlertDialogAction
-                        className="ctl"
                         onClick={() => {
                           void handleConfirmReset();
                         }}
@@ -526,9 +599,126 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                   </AlertDialogContent>
                 </AlertDialog>
               </section>
+            </form>
+          </TabsContent>
+
+          <TabsContent className="settings-panel" forceMount value="account">
+            <div className="settings-account">
+              <section className="flat-block" aria-labelledby="account-title">
+                <div className="flat-block-head">
+                  <h2 className="section-heading" id="account-title">
+                    계정
+                  </h2>
+                </div>
+                <dl className="detail-list">
+                  <div className="detail-row">
+                    <dt>이메일</dt>
+                    <dd>{currentUser.email}</dd>
+                  </div>
+                  <div className="detail-row">
+                    <dt>역할</dt>
+                    <dd>{isAdmin ? "관리자" : "사용자"}</dd>
+                  </div>
+                </dl>
+              </section>
+
+              {isAdmin ? (
+                <>
+                  <Separator className="section-sep" />
+                  <section className="flat-block" aria-labelledby="admin-auth-title">
+                    <div className="flat-block-head">
+                      <h2 className="section-heading" id="admin-auth-title">
+                        관리자
+                      </h2>
+                    </div>
+                    {adminVisibility.showError ? (
+                      <Alert
+                        className="alert-compact"
+                        role="alert"
+                        title="관리자 설정을 불러오지 못했습니다"
+                        variant="danger"
+                      >
+                        <p>{adminError ?? "관리자 설정을 불러오지 못했습니다."}</p>
+                        <div className="alert-actions">
+                          <Button
+                            onClick={() => {
+                              void loadAdminSettings();
+                            }}
+                            size="sm"
+                            type="button"
+                            variant="secondary"
+                          >
+                            다시 시도
+                          </Button>
+                        </div>
+                      </Alert>
+                    ) : null}
+                    {adminState.status === "loading" ? (
+                      <div aria-busy="true" className="state-box" role="status">
+                        <Spinner label="관리자 설정을 불러오는 중" />
+                      </div>
+                    ) : null}
+                    {adminVisibility.showSwitch &&
+                    adminState.allowSignup !== null &&
+                    adminState.users !== null ? (
+                      <div className="admin-panel">
+                        <div className="switch-row">
+                          <div className="switch-copy">
+                            <Label className="switch-title" htmlFor="allowSignupToggle">
+                              신규 회원가입 허용
+                            </Label>
+                            <p className="field-hint" id="allowSignupHelp">
+                              끄면 기존 계정만 로그인할 수 있습니다.
+                            </p>
+                          </div>
+                          <Switch
+                            aria-describedby="allowSignupHelp"
+                            checked={adminState.allowSignup}
+                            disabled={adminSaving}
+                            id="allowSignupToggle"
+                            onCheckedChange={(checked) => {
+                              void handleToggleSignup(checked);
+                            }}
+                          />
+                        </div>
+
+                        {adminError !== null ? (
+                          <Alert className="alert-compact" role="alert" variant="danger">
+                            {adminError}
+                          </Alert>
+                        ) : null}
+
+                        {adminNotice !== null ? (
+                          <Alert className="alert-compact" role="status" variant="success">
+                            {adminNotice}
+                          </Alert>
+                        ) : null}
+
+                        <Separator className="section-sep-tight" />
+
+                        {adminVisibility.showUserList ? (
+                          <div className="admin-users">
+                            <h3 className="copy-title">등록된 계정 ({adminState.users.length})</h3>
+                            <ul className="admin-user-list">
+                              {adminState.users.map((user) => (
+                                <li className="admin-user-row" key={user.id}>
+                                  <span className="admin-user-email">{user.email}</span>
+                                  <Badge variant={user.role === "admin" ? "brand" : "neutral"}>
+                                    {user.role === "admin" ? "관리자" : "사용자"}
+                                  </Badge>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </section>
+                </>
+              ) : null}
             </div>
-          </div>
-        </form>
+          </TabsContent>
+        </Tabs>
       )}
     </section>
   );
