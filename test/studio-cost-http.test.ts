@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { describe, it } from "node:test";
-import { createAuthService, SESSION_COOKIE_NAME } from "../server/auth.ts";
+import { createAuthService } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioHttpServer } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
@@ -17,6 +17,7 @@ import type {
   StudioErrorResponse,
 } from "../src/studio.ts";
 import { COST_MOCK_TOTAL_KRW, isCostApprovalId, isCostEstimateId } from "../src/studio.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 
 function createTempDir(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "adfuse-cost-http-"));
@@ -42,12 +43,10 @@ async function startServer(
   const db = openStudioDatabase(dbPath);
   const service = createStudioService(db, now ? { now } : {});
   const authService = createAuthService(db);
-  const reg = authService.register({ email: TEST_EMAIL, password: TEST_PASSWORD });
-  const authResult = reg.ok
-    ? reg
-    : authService.login({ email: TEST_EMAIL, password: TEST_PASSWORD });
-  const token = authResult.ok ? authResult.token : "";
-  const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`;
+  const { cookie } = createAuthenticatedSession(authService, {
+    email: TEST_EMAIL,
+    password: TEST_PASSWORD,
+  });
   const server = createStudioHttpServer({ service, authService });
   const { origin } = await server.listen(0);
   let closed = false;

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { describe, it } from "node:test";
 import { createStudioClient, StudioClientError } from "../frontend/src/sources/client.ts";
-import { createAuthService, SESSION_COOKIE_NAME } from "../server/auth.ts";
+import { createAuthService } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioHttpServer, type StudioHttpServer } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
@@ -21,6 +21,7 @@ import type {
   StudioErrorResponse,
 } from "../src/studio.ts";
 import { BRAND_TONES } from "../src/studio.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 
 function createTempDir(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "adfuse-storyboard-http-"));
@@ -43,12 +44,10 @@ async function startServer(t: TestContext, dbPath: string): Promise<RunningServe
   const db = openStudioDatabase(dbPath);
   const service = createStudioService(db);
   const authService = createAuthService(db);
-  const reg = authService.register({ email: TEST_EMAIL, password: TEST_PASSWORD });
-  const token = reg.ok
-    ? reg.token
-    : authService.login({ email: TEST_EMAIL, password: TEST_PASSWORD });
-  const sessionToken = typeof token === "string" ? token : token.ok ? token.token : "";
-  const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionToken)}`;
+  const { cookie } = createAuthenticatedSession(authService, {
+    email: TEST_EMAIL,
+    password: TEST_PASSWORD,
+  });
   const server: StudioHttpServer = createStudioHttpServer({ service, authService });
   const { origin } = await server.listen(0);
   let closed = false;

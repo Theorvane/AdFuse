@@ -951,4 +951,40 @@ describe("StudioClient cost approval and ledger contract", () => {
         error.message.includes("Unexpected response"),
     );
   });
+
+  it("preserves unauthorized and forbidden codes and invokes onUnauthorized for cost requests", async () => {
+    let unauthorizedCalls = 0;
+    const stub = createFetchStub([
+      jsonResponse(401, { error: { code: "unauthorized", message: "로그인이 필요합니다." } }),
+      jsonResponse(403, { error: { code: "forbidden", message: "관리자 권한이 필요합니다." } }),
+      new Response("unauthorized", { status: 401 }),
+    ]);
+    const client = createStudioClient({
+      fetch: stub.fetchFn,
+      apiBase: "./api/",
+      documentBase: "http://127.0.0.1:4173/",
+      onUnauthorized: () => {
+        unauthorizedCalls += 1;
+      },
+    });
+    await assert.rejects(
+      () => client.getCostStudio("growth"),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    await assert.rejects(
+      () => client.getCostStudio("growth"),
+      (error: unknown) => error instanceof StudioClientError && error.code === "forbidden",
+    );
+    await assert.rejects(
+      () =>
+        client.createCostEstimate("growth", {
+          jobId: JOB_ID,
+          expectedJobRevision: 1,
+          expectedDraftRevision: 1,
+          expectedBrandRevision: 1,
+        }),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    assert.equal(unauthorizedCalls, 2);
+  });
 });

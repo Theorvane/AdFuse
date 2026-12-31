@@ -513,9 +513,22 @@ describe("composer Chromium keyboard regressions", () => {
       source: `
         const originalFetch = window.fetch.bind(window);
         window.writes = [];
+        window.draftSaveAttempts = 0;
+        window.forceUnauthorizedNextDraftSave = false;
         window.fetch = async (url, init) => {
           if (init?.method !== "POST") return originalFetch(url, init);
           window.writes.push(String(url));
+          if (
+            window.forceUnauthorizedNextDraftSave &&
+            String(url).endsWith("/workspaces/growth/drafts")
+          ) {
+            window.forceUnauthorizedNextDraftSave = false;
+            window.draftSaveAttempts += 1;
+            return new Response(
+              JSON.stringify({ error: { code: "unauthorized", message: "로그인이 필요합니다." } }),
+              { status: 401, headers: { "Content-Type": "application/json" } },
+            );
+          }
           const response = await originalFetch(url, init);
           if (String(url).endsWith("/composer")) {
             window.selectionStatus = response.status;
@@ -902,6 +915,71 @@ describe("composer Chromium keyboard regressions", () => {
     assert.equal(
       await evaluate(`document.getElementById("composer-draft-name")?.value`),
       "Tab Unsaved Draft",
+    );
+
+    // Mid-session 401 keeps the dirty workspace mounted, asks for re-auth, and never retries the write.
+    await evaluate(
+      `window.forceUnauthorizedNextDraftSave = true; window.draftSaveAttempts = 0; void 0`,
+    );
+    await evaluate(`document.querySelector(".composer-editor button[type='submit']").click()`);
+    await waitFor(`document.querySelector('[role="dialog"]') !== null`, "reauth dialog");
+    assert.equal(
+      await evaluate(`document.getElementById("reauth-email")?.value`),
+      "e2e@example.com",
+      "reauth email is prefilled",
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("reauth-password") !== null`),
+      true,
+      "reauth password field exists",
+    );
+    assert.equal(await evaluate("window.draftSaveAttempts"), 1);
+    assert.equal(await evaluate(`document.getElementById("view-composer") !== null`), true);
+    assert.equal(
+      await evaluate(`document.getElementById("composer-draft-name")?.value`),
+      "Tab Unsaved Draft",
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("scene-hook-title")?.value`),
+      "Tab Unsaved Scene",
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("copy-youtube-title")?.value`),
+      "Tab Unsaved Copy",
+    );
+    await sleep(250);
+    assert.equal(
+      await evaluate("window.draftSaveAttempts"),
+      1,
+      "failed Composer write is not retried automatically",
+    );
+    await key("Escape");
+    await sleep(80);
+    assert.equal(
+      await evaluate(`document.querySelector('[role="dialog"]') !== null`),
+      true,
+      "reauth dialog stays open on Escape",
+    );
+    await setInput("reauth-password", "e2e-password-1");
+    await evaluate(`document.querySelector('[role="dialog"] form button[type="submit"]').click()`);
+    await waitFor(`document.querySelector('[role="dialog"]') === null`, "reauth dialog closed");
+    await waitFor(
+      `document.getElementById("composer-draft-name")?.value === "Tab Unsaved Draft"`,
+      "dirty value kept after reauth",
+    );
+    assert.equal(
+      await evaluate("window.draftSaveAttempts"),
+      1,
+      "failed Composer write is not retried after reauth",
+    );
+    assert.equal(await evaluate(`document.getElementById("view-composer") !== null`), true);
+    assert.equal(
+      await evaluate(`document.getElementById("scene-hook-title")?.value`),
+      "Tab Unsaved Scene",
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("copy-youtube-title")?.value`),
+      "Tab Unsaved Copy",
     );
 
     // Leaving for Sources with a dirty draft warns; cancel keeps route/value, confirm lands on Sources.

@@ -76,6 +76,7 @@ import {
   type SourceKind,
   STORY_CHANNELS,
   STORYBOARD_SCENE_ROLES,
+  STUDIO_ERROR_CODES,
   type StoryboardChannelCopies,
   type StoryboardDraft,
   type StoryboardDraftInput,
@@ -194,6 +195,7 @@ export interface StudioClientOptions {
   readonly fetch: typeof fetch;
   readonly apiBase?: string | undefined;
   readonly documentBase: string;
+  readonly onUnauthorized?: () => void;
 }
 
 function normalizeApiBase(configuredBase: string | undefined, documentBase: string): URL {
@@ -1385,7 +1387,9 @@ function parseCostApprovalActionResponse(
 function parseApiError(value: unknown): StudioApiError | null {
   if (!isRecord(value) || !isRecord(value.error)) return null;
   const { code, message, issues } = value.error;
-  if (code !== "invalid" && code !== "conflict" && code !== "unavailable") return null;
+  if (typeof code !== "string" || !(STUDIO_ERROR_CODES as readonly string[]).includes(code)) {
+    return null;
+  }
   if (typeof message !== "string" || message.length === 0) return null;
   if (
     issues !== undefined &&
@@ -1393,19 +1397,29 @@ function parseApiError(value: unknown): StudioApiError | null {
   ) {
     return null;
   }
-  return issues === undefined ? { code, message } : { code, message, issues };
+  const parsedCode = code as StudioErrorCode;
+  return issues === undefined
+    ? { code: parsedCode, message }
+    : { code: parsedCode, message, issues };
 }
 
 function unexpectedResponse(): StudioClientError {
   return new StudioClientError("unavailable", "Unexpected response from the local Studio service.");
 }
 
-async function requestJson(fetchFn: typeof fetch, url: URL, init: RequestInit): Promise<unknown> {
+async function requestJson(
+  options: StudioClientOptions,
+  url: URL,
+  init: RequestInit,
+): Promise<unknown> {
   let response: Response;
   try {
-    response = await fetchFn(url.toString(), init);
+    response = await options.fetch(url.toString(), init);
   } catch {
     throw new StudioClientError("unavailable", "Unable to reach the local Studio service.");
+  }
+  if (response.status === 401) {
+    options.onUnauthorized?.();
   }
 
   let payload: unknown;
@@ -1424,6 +1438,12 @@ async function requestJson(fetchFn: typeof fetch, url: URL, init: RequestInit): 
     const apiError = parsed ? parseApiError(payload) : null;
     if (apiError !== null) {
       throw new StudioClientError(apiError.code, apiError.message, apiError.issues);
+    }
+    if (response.status === 401) {
+      throw new StudioClientError("unauthorized", "로그인이 필요합니다.");
+    }
+    if (response.status === 403) {
+      throw new StudioClientError("forbidden", "접근 권한이 없습니다.");
     }
     if (response.status === 409) {
       throw new StudioClientError("conflict", "Revision conflict.");
@@ -1449,15 +1469,11 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
 
   return {
     async listSources(workspaceId) {
-      const payload = await requestJson(
-        options.fetch,
-        workspaceResourceUrl(workspaceId, "sources"),
-        {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          credentials: "same-origin",
-        },
-      );
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "sources"), {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+      });
       if (!isRecord(payload) || !Array.isArray(payload.sources)) throw unexpectedResponse();
       const sources: Source[] = [];
       for (const candidate of payload.sources) {
@@ -1477,16 +1493,12 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
           : { expectedRevision: saveOptions.expectedRevision }),
         ...(saveOptions?.useSample === undefined ? {} : { useSample: saveOptions.useSample }),
       };
-      const payload = await requestJson(
-        options.fetch,
-        workspaceResourceUrl(workspaceId, "sources"),
-        {
-          method: "POST",
-          headers: { Accept: "application/json", "Content-Type": "application/json" },
-          credentials: "same-origin",
-          body: JSON.stringify(request),
-        },
-      );
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "sources"), {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(request),
+      });
       if (!isRecord(payload)) throw unexpectedResponse();
       const source = parseSource(payload.source);
       if (source === null || source.workspaceId !== workspaceId) throw unexpectedResponse();
@@ -1507,7 +1519,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
     },
 
     async getBrandKit(workspaceId) {
-      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "brand"), {
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "brand"), {
         method: "GET",
         headers: { Accept: "application/json" },
         credentials: "same-origin",
@@ -1523,7 +1535,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         expectedRevision: saveOptions.expectedRevision,
         input,
       };
-      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "brand"), {
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "brand"), {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json" },
         credentials: "same-origin",
@@ -1543,15 +1555,11 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
     },
 
     async getSettings(workspaceId) {
-      const payload = await requestJson(
-        options.fetch,
-        workspaceResourceUrl(workspaceId, "settings"),
-        {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          credentials: "same-origin",
-        },
-      );
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "settings"), {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+      });
       if (!isRecord(payload)) throw unexpectedResponse();
       const settings = parseWorkspaceSettings(payload.settings);
       if (settings === null || settings.workspaceId !== workspaceId) throw unexpectedResponse();
@@ -1563,16 +1571,12 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         expectedRevision: saveOptions.expectedRevision,
         input,
       };
-      const payload = await requestJson(
-        options.fetch,
-        workspaceResourceUrl(workspaceId, "settings"),
-        {
-          method: "POST",
-          headers: { Accept: "application/json", "Content-Type": "application/json" },
-          credentials: "same-origin",
-          body: JSON.stringify(request),
-        },
-      );
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "settings"), {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(request),
+      });
       if (!isRecord(payload)) throw unexpectedResponse();
       const settings = parseWorkspaceSettings(payload.settings);
       if (
@@ -1591,7 +1595,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         expectedBrandRevision: resetOptions.expectedBrandRevision,
         expectedSettingsRevision: resetOptions.expectedSettingsRevision,
       };
-      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "reset"), {
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "reset"), {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json" },
         credentials: "same-origin",
@@ -1616,15 +1620,11 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
     },
 
     async listDrafts(workspaceId) {
-      const payload = await requestJson(
-        options.fetch,
-        workspaceResourceUrl(workspaceId, "drafts"),
-        {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          credentials: "same-origin",
-        },
-      );
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "drafts"), {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+      });
       if (!isRecord(payload) || !Array.isArray(payload.drafts)) throw unexpectedResponse();
       const drafts: StoryboardDraft[] = [];
       for (const candidate of payload.drafts) {
@@ -1640,16 +1640,12 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         sourceId: input.sourceId,
         ...(input.name === undefined ? {} : { name: input.name }),
       };
-      const payload = await requestJson(
-        options.fetch,
-        workspaceResourceUrl(workspaceId, "drafts"),
-        {
-          method: "POST",
-          headers: { Accept: "application/json", "Content-Type": "application/json" },
-          credentials: "same-origin",
-          body: JSON.stringify(request),
-        },
-      );
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "drafts"), {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(request),
+      });
       if (!isRecord(payload)) throw unexpectedResponse();
       const draft = parseStoryboardDraft(payload.draft);
       const composerState = parseComposerState(payload.composerState);
@@ -1674,16 +1670,12 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         expectedRevision: saveOptions.expectedRevision,
         input,
       };
-      const payload = await requestJson(
-        options.fetch,
-        workspaceResourceUrl(workspaceId, "drafts"),
-        {
-          method: "POST",
-          headers: { Accept: "application/json", "Content-Type": "application/json" },
-          credentials: "same-origin",
-          body: JSON.stringify(request),
-        },
-      );
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "drafts"), {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(request),
+      });
       if (!isRecord(payload)) throw unexpectedResponse();
       const draft = parseStoryboardDraft(payload.draft);
       if (
@@ -1705,16 +1697,12 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         expectedRevision: reapplyOptions.expectedRevision,
         reapplyBrand: true,
       };
-      const payload = await requestJson(
-        options.fetch,
-        workspaceResourceUrl(workspaceId, "drafts"),
-        {
-          method: "POST",
-          headers: { Accept: "application/json", "Content-Type": "application/json" },
-          credentials: "same-origin",
-          body: JSON.stringify(request),
-        },
-      );
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "drafts"), {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(request),
+      });
       if (!isRecord(payload)) throw unexpectedResponse();
       const draft = parseStoryboardDraft(payload.draft);
       if (
@@ -1730,15 +1718,11 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
     },
 
     async getComposerState(workspaceId) {
-      const payload = await requestJson(
-        options.fetch,
-        workspaceResourceUrl(workspaceId, "composer"),
-        {
-          method: "GET",
-          headers: { Accept: "application/json" },
-          credentials: "same-origin",
-        },
-      );
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "composer"), {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+      });
       if (!isRecord(payload)) throw unexpectedResponse();
       const composerState = parseComposerState(payload.composerState);
       if (composerState === null || composerState.workspaceId !== workspaceId) {
@@ -1752,16 +1736,12 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         expectedRevision: saveOptions.expectedRevision,
         input,
       };
-      const payload = await requestJson(
-        options.fetch,
-        workspaceResourceUrl(workspaceId, "composer"),
-        {
-          method: "POST",
-          headers: { Accept: "application/json", "Content-Type": "application/json" },
-          credentials: "same-origin",
-          body: JSON.stringify(request),
-        },
-      );
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "composer"), {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(request),
+      });
       if (!isRecord(payload)) throw unexpectedResponse();
       const composerState = parseComposerState(payload.composerState);
       if (
@@ -1780,7 +1760,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
     },
 
     async getVideoStudio(workspaceId) {
-      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "video"), {
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "video"), {
         method: "GET",
         headers: { Accept: "application/json" },
         credentials: "same-origin",
@@ -1845,7 +1825,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         expectedRevision: saveOptions.expectedRevision,
         input,
       };
-      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "video"), {
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "video"), {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json" },
         credentials: "same-origin",
@@ -1879,7 +1859,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         channel: input.channel,
       };
       const payload = await requestJson(
-        options.fetch,
+        options,
         new URL(`workspaces/${encodeURIComponent(workspaceId)}/video/jobs`, baseUrl),
         {
           method: "POST",
@@ -1924,7 +1904,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         bytesBase64: input.bytesBase64,
       };
       const payload = await requestJson(
-        options.fetch,
+        options,
         new URL(`workspaces/${encodeURIComponent(workspaceId)}/video/artifacts`, baseUrl),
         {
           method: "POST",
@@ -1980,6 +1960,9 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
       } catch {
         throw new StudioClientError("unavailable", "Unable to reach the local Studio service.");
       }
+      if (response.status === 401) {
+        options.onUnauthorized?.();
+      }
       if (!response.ok) {
         let payload: unknown;
         let parsed = false;
@@ -1995,6 +1978,12 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         const apiError = parsed ? parseApiError(payload) : null;
         if (apiError !== null) {
           throw new StudioClientError(apiError.code, apiError.message, apiError.issues);
+        }
+        if (response.status === 401) {
+          throw new StudioClientError("unauthorized", "로그인이 필요합니다.");
+        }
+        if (response.status === 403) {
+          throw new StudioClientError("forbidden", "접근 권한이 없습니다.");
         }
         if (response.status === 409) {
           throw new StudioClientError("conflict", "Revision conflict.");
@@ -2035,7 +2024,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
     },
 
     async getCostStudio(workspaceId) {
-      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "cost"), {
+      const payload = await requestJson(options, workspaceResourceUrl(workspaceId, "cost"), {
         method: "GET",
         headers: { Accept: "application/json" },
         credentials: "same-origin",
@@ -2053,7 +2042,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         expectedBrandRevision: input.expectedBrandRevision,
       };
       const payload = await requestJson(
-        options.fetch,
+        options,
         new URL(`workspaces/${encodeURIComponent(workspaceId)}/cost/estimates`, baseUrl),
         {
           method: "POST",
@@ -2089,7 +2078,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         confirmedTotalKrw: input.confirmedTotalKrw,
       };
       const payload = await requestJson(
-        options.fetch,
+        options,
         new URL(`workspaces/${encodeURIComponent(workspaceId)}/cost/approvals`, baseUrl),
         {
           method: "POST",
@@ -2128,7 +2117,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         executionMode: input.executionMode,
       };
       const payload = await requestJson(
-        options.fetch,
+        options,
         new URL(`workspaces/${encodeURIComponent(workspaceId)}/cost/consumptions`, baseUrl),
         {
           method: "POST",
@@ -2165,7 +2154,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         ...(input.disposition === undefined ? {} : { disposition: input.disposition }),
       };
       const payload = await requestJson(
-        options.fetch,
+        options,
         new URL(`workspaces/${encodeURIComponent(workspaceId)}/cost/releases`, baseUrl),
         {
           method: "POST",

@@ -387,12 +387,26 @@ textarea {
 
 .sidebar-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin-top: auto;
   padding: 12px 4px 0;
   border-top: 1px solid var(--app-hairline);
+}
+
+.logout-error {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  color: var(--tv-danger);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+  word-break: keep-all;
 }
 
 .account-meta {

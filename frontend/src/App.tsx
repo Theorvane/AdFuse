@@ -9,6 +9,10 @@ import {
   Avatar,
   AvatarFallback,
   Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -17,7 +21,9 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  Field,
   IconButton,
+  Input,
   Label,
   RadioGroup,
   RadioGroupItem,
@@ -34,9 +40,22 @@ import {
   TooltipTrigger,
 } from "@theorvane/design-system";
 import { applyTheme, type ThemeMode } from "@theorvane/design-system/themes";
-import { type ComponentType, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type ComponentType,
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import type { AuthSessionResponse, AuthUser } from "../../src/studio.ts";
 import { AuthScreen } from "./auth/AuthScreen.tsx";
+import {
+  applyLogoutOutcome,
+  authErrorMessage,
+  performLogout,
+  subscribeUnauthorized,
+} from "./auth/auth-actions.ts";
 import { type AuthClient, AuthClientError } from "./auth/auth-client.ts";
 import { Calendar } from "./calendar/Calendar.tsx";
 import {
@@ -153,6 +172,11 @@ export function App({
   const [allowSignup, setAllowSignup] = useState(true);
   const [hasUsers, setHasUsers] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [reauthPassword, setReauthPassword] = useState("");
+  const [reauthSubmitting, setReauthSubmitting] = useState(false);
+  const [reauthError, setReauthError] = useState<string | null>(null);
   const [seedNow] = useState(() => Date.now());
   const [now, setNow] = useState(seedNow);
   const [fixtures] = useState(() => createWorkspaceFixtures(seedNow));
@@ -182,6 +206,15 @@ export function App({
     leaveConfirmedRef.current = false;
     setPendingLeave(() => action);
   }, []);
+  useEffect(() => {
+    if (currentUser === null || sessionExpired) return;
+    return subscribeUnauthorized(() => {
+      setReauthPassword("");
+      setReauthError(null);
+      setSessionExpired(true);
+    });
+  }, [currentUser, sessionExpired]);
+
   const handleComposerDirtyChange = useCallback((dirty: boolean) => {
     composerDirtyRef.current = dirty;
   }, []);
@@ -343,22 +376,51 @@ export function App({
     setCurrentUser(session.user);
     setAllowSignup(session.allowSignup);
     setHasUsers(session.hasUsers);
+    setAuthError(null);
+    setLogoutError(null);
+    setSessionExpired(false);
+    setReauthPassword("");
+    setReauthError(null);
   }
 
   async function handleLogout(): Promise<void> {
     setLoggingOut(true);
+    setLogoutError(null);
     try {
-      await authClient.logout();
-      const status = await authClient.getStatus();
+      const outcome = await performLogout(authClient);
+      const transition = applyLogoutOutcome(outcome);
+      if (transition.signedIn) {
+        setLogoutError(transition.logoutError);
+        return;
+      }
       setCurrentUser(null);
-      setAllowSignup(status.allowSignup);
-      setHasUsers(status.hasUsers);
+      setLogoutError(transition.logoutError);
+      setAuthError(transition.authError);
+      setSessionExpired(false);
       setMobileMenuOpen(false);
-    } catch {
-      setCurrentUser(null);
-      setMobileMenuOpen(false);
+      setReauthPassword("");
+      setReauthError(null);
+      if (outcome.kind === "signed-out" && outcome.status !== null) {
+        setAllowSignup(outcome.status.allowSignup);
+        setHasUsers(outcome.status.hasUsers);
+      }
     } finally {
       setLoggingOut(false);
+    }
+  }
+
+  async function handleReauth(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (currentUser === null || reauthSubmitting) return;
+    setReauthSubmitting(true);
+    setReauthError(null);
+    try {
+      const session = await authClient.login(currentUser.email, reauthPassword);
+      handleAuthenticated(session);
+    } catch (error) {
+      setReauthError(authErrorMessage(error, "다시 로그인하지 못했습니다."));
+    } finally {
+      setReauthSubmitting(false);
     }
   }
 
@@ -507,6 +569,23 @@ export function App({
           </TooltipTrigger>
           <TooltipContent>로그아웃</TooltipContent>
         </Tooltip>
+        {logoutError !== null ? (
+          <div className="logout-error" role="alert">
+            <span>{logoutError}</span>
+            <Button
+              onClick={() => {
+                requestLeave(() => {
+                  void handleLogout();
+                });
+              }}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              다시 시도
+            </Button>
+          </div>
+        ) : null}
       </div>
     );
   }
@@ -746,6 +825,67 @@ export function App({
             </div>
           </AlertDialogContent>
         </AlertDialog>
+        {sessionExpired && currentUser !== null ? (
+          <Dialog open onOpenChange={() => undefined}>
+            <DialogContent
+              className="dialog-panel"
+              onEscapeKeyDown={(event) => {
+                event.preventDefault();
+              }}
+              onInteractOutside={(event) => {
+                event.preventDefault();
+              }}
+            >
+              <DialogTitle>세션이 만료되었습니다</DialogTitle>
+              <DialogDescription>
+                다시 로그인하면 현재 작업을 그대로 이어서 저장할 수 있습니다. 저장하지 않은 변경은
+                유지되며 실패한 요청은 자동으로 다시 보내지 않습니다.
+              </DialogDescription>
+              <form className="auth-form" noValidate onSubmit={handleReauth}>
+                <Field id="reauth-email" label="이메일">
+                  <Input autoComplete="username" readOnly value={currentUser.email} />
+                </Field>
+                <Field id="reauth-password" label="비밀번호" required>
+                  <Input
+                    autoComplete="current-password"
+                    disabled={reauthSubmitting}
+                    onChange={(event) => setReauthPassword(event.target.value)}
+                    type="password"
+                    value={reauthPassword}
+                  />
+                </Field>
+                {reauthError !== null ? (
+                  <Alert className="alert-compact" role="alert" variant="danger">
+                    {reauthError}
+                  </Alert>
+                ) : null}
+                <div className="dialog-actions">
+                  <Button
+                    disabled={loggingOut}
+                    onClick={() => {
+                      requestLeave(() => {
+                        void handleLogout();
+                      });
+                    }}
+                    size="sm"
+                    type="button"
+                    variant="secondary"
+                  >
+                    로그아웃
+                  </Button>
+                  <Button
+                    disabled={reauthSubmitting || reauthPassword.length === 0}
+                    size="sm"
+                    type="submit"
+                    variant="primary"
+                  >
+                    {reauthSubmitting ? "다시 로그인 중…" : "다시 로그인"}
+                  </Button>
+                </div>
+              </form>
+            </DialogContent>
+          </Dialog>
+        ) : null}
       </div>
     </TooltipProvider>
   );

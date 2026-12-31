@@ -27,7 +27,14 @@ import {
   TabsTrigger,
   Toggle,
 } from "@theorvane/design-system";
-import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   type AuthUser,
   type ConnectionServiceId,
@@ -39,6 +46,16 @@ import {
 } from "../../../src/studio.ts";
 import { type AuthClient, AuthClientError } from "../auth/auth-client.ts";
 import type { StudioClient } from "../sources/client.ts";
+import {
+  type AdminSettingsState,
+  adminSettingsLoaded,
+  adminSettingsLoadFailed,
+  adminSettingsLoading,
+  adminSettingsSaved,
+  adminSettingsSaveFailed,
+  adminSettingsVisibility,
+  initialAdminSettingsState,
+} from "./admin-settings-state.ts";
 import { restoreResetFocusIfUnclaimed } from "./reset-focus.ts";
 import { createWorkspaceConfigFlow } from "./workspace-config-flow.ts";
 
@@ -92,39 +109,42 @@ export function Settings({
   const pendingHeadingFocusRef = useRef(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("workspace");
   const isAdmin = currentUser.role === "admin";
-  const [adminLoading, setAdminLoading] = useState(isAdmin);
+  const [adminState, setAdminState] = useState<AdminSettingsState>(() =>
+    initialAdminSettingsState(),
+  );
   const [adminSaving, setAdminSaving] = useState(false);
-  const [adminAllowSignup, setAdminAllowSignup] = useState(true);
-  const [adminUsers, setAdminUsers] = useState<readonly AuthUser[]>([]);
   const [adminError, setAdminError] = useState<string | null>(null);
   const [adminNotice, setAdminNotice] = useState<string | null>(null);
+  const adminRequestIdRef = useRef(0);
+  const adminVisibility = adminSettingsVisibility(adminState);
+
+  const loadAdminSettings = useCallback(async (): Promise<void> => {
+    if (!isAdmin) return;
+    const requestId = adminRequestIdRef.current + 1;
+    adminRequestIdRef.current = requestId;
+    setAdminState((previous) => adminSettingsLoading(previous));
+    setAdminError(null);
+    try {
+      const res = await authClient.getAdminSettings();
+      if (adminRequestIdRef.current !== requestId) return;
+      setAdminState((previous) => adminSettingsLoaded(previous, res));
+      onSignupSettingChange(res.allowSignup);
+    } catch (error) {
+      if (adminRequestIdRef.current !== requestId) return;
+      setAdminState((previous) => adminSettingsLoadFailed(previous));
+      setAdminError(
+        error instanceof AuthClientError ? error.message : "관리자 설정을 불러오지 못했습니다.",
+      );
+    }
+  }, [authClient, isAdmin, onSignupSettingChange]);
 
   useEffect(() => {
     if (!isAdmin) return;
-    let active = true;
-    setAdminLoading(true);
-    setAdminError(null);
-    void authClient
-      .getAdminSettings()
-      .then((res) => {
-        if (!active) return;
-        setAdminAllowSignup(res.allowSignup);
-        setAdminUsers(res.users);
-        onSignupSettingChange(res.allowSignup);
-      })
-      .catch((error: unknown) => {
-        if (!active) return;
-        setAdminError(
-          error instanceof AuthClientError ? error.message : "관리자 설정을 불러오지 못했습니다.",
-        );
-      })
-      .finally(() => {
-        if (active) setAdminLoading(false);
-      });
+    void loadAdminSettings();
     return () => {
-      active = false;
+      adminRequestIdRef.current += 1;
     };
-  }, [authClient, isAdmin, onSignupSettingChange]);
+  }, [isAdmin, loadAdminSettings]);
 
   async function handleToggleSignup(nextAllowed: boolean): Promise<void> {
     setAdminSaving(true);
@@ -132,8 +152,7 @@ export function Settings({
     setAdminNotice(null);
     try {
       const updated = await authClient.updateAdminSettings(nextAllowed);
-      setAdminAllowSignup(updated.allowSignup);
-      setAdminUsers(updated.users);
+      setAdminState((previous) => adminSettingsSaved(previous, updated));
       onSignupSettingChange(updated.allowSignup);
       setAdminNotice(
         updated.allowSignup
@@ -141,6 +160,7 @@ export function Settings({
           : "회원가입이 차단되었습니다. 기존 계정만 로그인할 수 있습니다.",
       );
     } catch (error) {
+      setAdminState((previous) => adminSettingsSaveFailed(previous));
       setAdminError(
         error instanceof AuthClientError ? error.message : "회원가입 설정을 저장하지 못했습니다.",
       );
@@ -618,11 +638,36 @@ export function Settings({
                         관리자
                       </h2>
                     </div>
-                    {adminLoading ? (
+                    {adminVisibility.showError ? (
+                      <Alert
+                        className="alert-compact"
+                        role="alert"
+                        title="관리자 설정을 불러오지 못했습니다"
+                        variant="danger"
+                      >
+                        <p>{adminError ?? "관리자 설정을 불러오지 못했습니다."}</p>
+                        <div className="alert-actions">
+                          <Button
+                            onClick={() => {
+                              void loadAdminSettings();
+                            }}
+                            size="sm"
+                            type="button"
+                            variant="secondary"
+                          >
+                            다시 시도
+                          </Button>
+                        </div>
+                      </Alert>
+                    ) : null}
+                    {adminState.status === "loading" ? (
                       <div aria-busy="true" className="state-box" role="status">
                         <Spinner label="관리자 설정을 불러오는 중" />
                       </div>
-                    ) : (
+                    ) : null}
+                    {adminVisibility.showSwitch &&
+                    adminState.allowSignup !== null &&
+                    adminState.users !== null ? (
                       <div className="admin-panel">
                         <div className="switch-row">
                           <div className="switch-copy">
@@ -635,7 +680,7 @@ export function Settings({
                           </div>
                           <Switch
                             aria-describedby="allowSignupHelp"
-                            checked={adminAllowSignup}
+                            checked={adminState.allowSignup}
                             disabled={adminSaving}
                             id="allowSignupToggle"
                             onCheckedChange={(checked) => {
@@ -658,21 +703,23 @@ export function Settings({
 
                         <Separator className="section-sep-tight" />
 
-                        <div className="admin-users">
-                          <h3 className="copy-title">등록된 계정 ({adminUsers.length})</h3>
-                          <ul className="admin-user-list">
-                            {adminUsers.map((user) => (
-                              <li className="admin-user-row" key={user.id}>
-                                <span className="admin-user-email">{user.email}</span>
-                                <Badge variant={user.role === "admin" ? "brand" : "neutral"}>
-                                  {user.role === "admin" ? "관리자" : "사용자"}
-                                </Badge>
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
+                        {adminVisibility.showUserList ? (
+                          <div className="admin-users">
+                            <h3 className="copy-title">등록된 계정 ({adminState.users.length})</h3>
+                            <ul className="admin-user-list">
+                              {adminState.users.map((user) => (
+                                <li className="admin-user-row" key={user.id}>
+                                  <span className="admin-user-email">{user.email}</span>
+                                  <Badge variant={user.role === "admin" ? "brand" : "neutral"}>
+                                    {user.role === "admin" ? "관리자" : "사용자"}
+                                  </Badge>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : null}
                       </div>
-                    )}
+                    ) : null}
                   </section>
                 </>
               ) : null}

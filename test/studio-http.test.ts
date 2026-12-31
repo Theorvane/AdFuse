@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { describe, it } from "node:test";
 import { createStudioClient, StudioClientError } from "../frontend/src/sources/client.ts";
-import { createAuthService, SESSION_COOKIE_NAME } from "../server/auth.ts";
+import { createAuthService } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import {
   createStudioHttpServer,
@@ -25,6 +25,7 @@ import type {
   WorkspaceSettingsResponse,
 } from "../src/studio.ts";
 import { BRAND_PRESETS, BRAND_TONES } from "../src/studio.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 
 interface RunningServer {
   readonly port: number;
@@ -52,12 +53,10 @@ async function startServer(
   const db = openStudioDatabase(dbPath);
   const service = createStudioService(db);
   const authService = createAuthService(db);
-  const reg = authService.register({ email: TEST_USER_EMAIL, password: TEST_USER_PASSWORD });
-  const authResult = reg.ok
-    ? reg
-    : authService.login({ email: TEST_USER_EMAIL, password: TEST_USER_PASSWORD });
-  const token = authResult.ok ? authResult.token : "";
-  const cookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`;
+  const { cookie } = createAuthenticatedSession(authService, {
+    email: TEST_USER_EMAIL,
+    password: TEST_USER_PASSWORD,
+  });
   const server: StudioHttpServer = createStudioHttpServer(
     staticDir === undefined ? { service, authService } : { service, authService, staticDir },
   );

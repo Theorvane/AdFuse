@@ -560,4 +560,65 @@ describe("StudioClient local video studio contract", () => {
       },
     );
   });
+
+  it("preserves unauthorized and forbidden codes for video JSON and artifact content reads", async () => {
+    let unauthorizedCalls = 0;
+    const stub = createFetchStub([
+      jsonResponse(401, { error: { code: "unauthorized", message: "로그인이 필요합니다." } }),
+      jsonResponse(403, { error: { code: "forbidden", message: "접근 권한이 없습니다." } }),
+      new Response(Uint8Array.from(PNG_BYTES), { status: 401 }),
+      new Response(Uint8Array.from(PNG_BYTES), { status: 403 }),
+    ]);
+    const client = createStudioClient({
+      fetch: stub.fetchFn,
+      documentBase: "http://127.0.0.1:4173/",
+      onUnauthorized: () => {
+        unauthorizedCalls += 1;
+      },
+    });
+    await assert.rejects(
+      () => client.getVideoStudio("growth"),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    await assert.rejects(
+      () => client.getVideoStudio("growth"),
+      (error: unknown) => error instanceof StudioClientError && error.code === "forbidden",
+    );
+    await assert.rejects(
+      () => client.getVideoArtifactContent("growth", ARTIFACT_ID),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    await assert.rejects(
+      () => client.getVideoArtifactContent("growth", ARTIFACT_ID),
+      (error: unknown) => error instanceof StudioClientError && error.code === "forbidden",
+    );
+    assert.equal(unauthorizedCalls, 2);
+
+    let fallbackUnauthorizedCalls = 0;
+    const fallbackStub = createFetchStub([
+      new Response("unauthorized", { status: 401 }),
+      new Response("forbidden", { status: 403 }),
+      new Response("unauthorized", { status: 401 }),
+    ]);
+    const fallbackClient = createStudioClient({
+      fetch: fallbackStub.fetchFn,
+      documentBase: "http://127.0.0.1:4173/",
+      onUnauthorized: () => {
+        fallbackUnauthorizedCalls += 1;
+      },
+    });
+    await assert.rejects(
+      () => fallbackClient.getVideoStudio("growth"),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    await assert.rejects(
+      () => fallbackClient.getVideoArtifactContent("growth", ARTIFACT_ID),
+      (error: unknown) => error instanceof StudioClientError && error.code === "forbidden",
+    );
+    await assert.rejects(
+      () => fallbackClient.getVideoArtifactContent("growth", ARTIFACT_ID),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    assert.equal(fallbackUnauthorizedCalls, 2);
+  });
 });
