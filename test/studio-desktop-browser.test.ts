@@ -252,12 +252,27 @@ async function runDesktopBrowserChecks(t: TestContext): Promise<void> {
       ),
     );
   }
-  await evaluate(`document.querySelector(".host-status-trigger").focus()`);
-  await waitFor(
-    'document.querySelector(\'[role="tooltip"]\')?.textContent?.includes("preload IPC") === true',
-    "host status tooltip",
-  );
-  await evaluate("document.activeElement?.blur()");
+  const triggerCenter = await evaluate(`(() => {
+    const trigger = document.querySelector(".host-status-trigger");
+    if (!trigger) return null;
+    trigger.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const rect = trigger.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  assert.ok(triggerCenter !== null && typeof triggerCenter === "object");
+  if (triggerCenter !== null && typeof triggerCenter === "object") {
+    const point = triggerCenter as { readonly x: number; readonly y: number };
+    await send("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: point.x,
+      y: point.y,
+    });
+    await waitFor(
+      'document.querySelector(\'[role="tooltip"]\')?.textContent?.includes("preload IPC") === true',
+      "host status tooltip",
+    );
+    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+  }
   assert.ok(harness.invokedChannels.includes("studio:listSources"));
   assert.ok(harness.invokedChannels.includes("studio:getStatus"));
   assert.equal(
