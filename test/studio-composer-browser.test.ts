@@ -367,6 +367,7 @@ describe("composer Chromium keyboard regressions", () => {
     const serverOptions = viteConfig.server ?? {};
     vite = await createViteServer({
       ...viteConfig,
+      cacheDir: join(dir, "vite-cache"),
       logLevel: "error",
       server: { ...serverOptions, host: "127.0.0.1", port: 0, strictPort: false, hmr: false },
     });

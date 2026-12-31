@@ -159,6 +159,7 @@ async function startHarness(t: TestContext): Promise<{
   const serverOptions = viteConfig.server ?? {};
   const vite = await createViteServer({
     ...viteConfig,
+    cacheDir: join(dir, "vite-cache"),
     logLevel: "error",
     server: { ...serverOptions, host: "127.0.0.1", port: 0, strictPort: false, hmr: false },
   });

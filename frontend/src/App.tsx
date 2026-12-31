@@ -90,6 +90,8 @@ import {
 } from "./components/Icons.tsx";
 import { Composer } from "./composer/Composer.tsx";
 import { CostStudio } from "./cost/CostStudio.tsx";
+import { HostStatus } from "./host/HostStatus.tsx";
+import type { HostCapability } from "./host/host-capability.ts";
 import { BrandKit } from "./settings/BrandKit.tsx";
 import { Settings } from "./settings/Settings.tsx";
 import type { StudioClient } from "./sources/client.ts";
@@ -171,9 +173,11 @@ function hasStoredThemeOverride(): boolean {
 export function App({
   client,
   authClient,
+  hostCapability,
 }: {
   readonly client: StudioClient;
   readonly authClient: AuthClient;
+  readonly hostCapability: HostCapability;
 }) {
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -765,6 +769,7 @@ export function App({
               </div>
 
               <div className="topbar-actions">
+                <HostStatus capability={hostCapability} />
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <IconButton

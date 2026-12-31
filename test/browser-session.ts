@@ -104,6 +104,7 @@ export interface BrowserSession {
   key(key: string): Promise<void>;
   viewport(width: number, height: number): Promise<void>;
   navigate(url: string): Promise<void>;
+  onEvent(listener: (event: CdpEvent) => void): () => void;
   close(): Promise<void>;
   readonly events: readonly CdpEvent[];
 }
@@ -168,6 +169,7 @@ export async function launchBrowser(
     { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }
   >();
   const events: CdpEvent[] = [];
+  const listeners = new Set<(event: CdpEvent) => void>();
   ws.addEventListener("message", (event) => {
     const raw =
       typeof event.data === "string"
@@ -185,7 +187,15 @@ export async function launchBrowser(
       }
       return;
     }
-    events.push({ method: message.method, params: message.params });
+    const cdpEvent: CdpEvent = { method: message.method, params: message.params };
+    events.push(cdpEvent);
+    for (const listener of listeners) {
+      try {
+        listener(cdpEvent);
+      } catch {
+        // Listener failures must not break the CDP message loop.
+      }
+    }
   });
   function send(
     method: string,
@@ -246,6 +256,12 @@ export async function launchBrowser(
     await send("Page.navigate", { url });
     await sleep(120);
   }
+  function onEvent(listener: (event: CdpEvent) => void): () => void {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }
   async function close(): Promise<void> {
     try {
       await Promise.race([send("Browser.close"), sleep(400)]);
@@ -263,5 +279,5 @@ export async function launchBrowser(
     await closed;
     clearTimeout(forceClose);
   }
-  return { send, evaluate, key, viewport, navigate, close, events };
+  return { send, evaluate, key, viewport, navigate, onEvent, close, events };
 }
