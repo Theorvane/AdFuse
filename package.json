@@ -20,7 +20,7 @@
     "check": "node scripts/check.mjs"
   },
   "dependencies": {
-    "@theorvane/design-system": "https://github.com/Theorvane/design-system/releases/download/v2.4.0/theorvane-design-system-2.4.0.tgz",
+    "@theorvane/design-system": "https://github.com/Theorvane/design-system/releases/download/v2.5.0/theorvane-design-system-2.5.0.tgz",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

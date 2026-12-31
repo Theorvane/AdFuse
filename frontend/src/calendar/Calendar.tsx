@@ -16,6 +16,8 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
+  ToggleGroup,
+  ToggleGroupItem,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -125,6 +127,18 @@ export function Calendar({
   const pendingTrayJobs = unscheduledJobs(visibleJobs);
   const allFiltersOff = filtersAllOff(filters);
   const noVisibleJobs = visibleJobs.length === 0;
+  const activePlatforms = PLATFORM_FILTERS.filter((platform) => filters[platform.id]).map(
+    (platform) => platform.id,
+  );
+
+  function changePlatformFilters(next: string[]): void {
+    const nextSet = new Set(next);
+    for (const platform of PLATFORM_FILTERS) {
+      if (nextSet.has(platform.id) !== filters[platform.id]) {
+        onTogglePlatform(platform.id);
+      }
+    }
+  }
 
   useEffect(() => {
     if (focusRequest === null) return;
@@ -334,29 +348,34 @@ export function Calendar({
             확인합니다. 모든 시간은 Asia/Seoul(KST) 기준이며 외부 전송은 없습니다.
           </p>
         </div>
-        <fieldset aria-label="채널 필터" className="channel-filters">
+        <ToggleGroup
+          aria-label="채널 필터"
+          className="channel-filters"
+          onValueChange={changePlatformFilters}
+          type="multiple"
+          value={activePlatforms}
+        >
           {PLATFORM_FILTERS.map((platform) => {
             const active = filters[platform.id];
             const count = platformCounts(fixture.jobs, platform.id);
             return (
               <Tooltip key={platform.id}>
                 <TooltipTrigger asChild>
-                  <Button
+                  <ToggleGroupItem
                     aria-pressed={active}
                     className="filter-chip ctl"
-                    onClick={() => onTogglePlatform(platform.id)}
-                    size="sm"
-                    variant="secondary"
+                    data-state={active ? "on" : "off"}
+                    value={platform.id}
                   >
                     <span>{platform.label}</span>
                     <span className="filter-count">{count}</span>
-                  </Button>
+                  </ToggleGroupItem>
                 </TooltipTrigger>
                 <TooltipContent>{platform.title}</TooltipContent>
               </Tooltip>
             );
           })}
-        </fieldset>
+        </ToggleGroup>
       </header>
 
       <section className="calendar-panel" aria-labelledby="calendar-panel-title">

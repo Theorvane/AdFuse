@@ -1149,6 +1149,9 @@ export function VideoStudio({ client, workspaceId }: VideoStudioProps) {
             aria-label="타임라인 위치"
             className="video-slider"
             disabled={busy}
+            getValueText={(value) =>
+              `경과 ${formatVideoTime(value)} / 전체 ${formatVideoTime(totalDuration)}`
+            }
             max={Math.max(totalDuration, 0.01)}
             min={0}
             onValueChange={(values) => {
