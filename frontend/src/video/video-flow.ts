@@ -16,6 +16,7 @@ import { composerWriteSnapshot } from "../composer/composer-flow.ts";
 import { configWriteSnapshot } from "../settings/workspace-config-flow.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
 import { sourceWriteSnapshot } from "../sources/sources-flow.ts";
+import { targetWriteSnapshot } from "../targets/target-writes.ts";
 
 export interface VideoFocusTarget {
   readonly disabled: boolean;
@@ -135,6 +136,7 @@ function trackVideoWrite(
 export function videoWriteSnapshot(
   client: StudioClient,
   workspaceId: string,
+  excludeTargetOwner?: symbol,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
   const own = videoWritesByClient.get(client)?.get(workspaceId);
   const ownPending = own?.pending ?? new Set<Promise<void>>();
@@ -142,14 +144,21 @@ export function videoWriteSnapshot(
   const sourceWrites = sourceWriteSnapshot(client, workspaceId);
   const configWrites = configWriteSnapshot(client, workspaceId);
   const composerWrites = composerWriteSnapshot(client, workspaceId);
+  const targetWrites = targetWriteSnapshot(client, workspaceId, excludeTargetOwner);
   return {
     pending: new Set<Promise<void>>([
       ...ownPending,
       ...sourceWrites.pending,
       ...configWrites.pending,
       ...composerWrites.pending,
+      ...targetWrites.pending,
     ]),
-    version: ownVersion + sourceWrites.version + configWrites.version + composerWrites.version,
+    version:
+      ownVersion +
+      sourceWrites.version +
+      configWrites.version +
+      composerWrites.version +
+      targetWrites.version,
   };
 }
 

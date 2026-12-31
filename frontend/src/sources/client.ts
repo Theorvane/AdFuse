@@ -24,6 +24,7 @@ import {
   type CreateCostEstimateRequest,
   type CreateStoryboardDraftRequest,
   type CreateStoryboardDraftResponse,
+  type CreateTargetRequest,
   type CreateVideoRenderJobRequest,
   type CreateVideoRenderJobResponse,
   type DeliveryFormat,
@@ -42,12 +43,19 @@ import {
   isHexColor,
   isIncrementableRevision,
   isKstMonthKey,
+  isKstSlotAligned,
   isMediaAssetKind,
   isPositiveSafeRevision,
   isScheduleSlotMinutes,
   isSourceProvenance,
   isStoryboardSceneRole,
   isStoryChannel,
+  isTargetAccount,
+  isTargetApprovalId,
+  isTargetApprovalStatus,
+  isTargetId,
+  isTargetRevokeReason,
+  isTargetStatus,
   isVideoArtifactId,
   isVideoArtifactKind,
   isVideoArtifactMimeType,
@@ -55,17 +63,21 @@ import {
   isVideoJobStatus,
   isWorkspaceId,
   kstMonthBoundsFor,
+  kstScheduleFromUtc,
+  kstScheduleToUtc,
   MAX_VIDEO_ARTIFACT_BYTES,
   type MediaAsset,
   type MediaAssetKind,
   type ReapplyBrandSnapshotRequest,
   type ReleaseCostApprovalRequest,
   type ResetWorkspaceConfigRequest,
+  type ReviewTarget,
   type SaveBrandKitRequest,
   type SaveComposerStateRequest,
   type SaveSourceOptions,
   type SaveSourceRequest,
   type SaveStoryboardDraftRequest,
+  type SaveTargetRequest,
   type SaveVideoArtifactRequest,
   type SaveVideoArtifactResponse,
   type SaveVideoStudioStateRequest,
@@ -85,6 +97,15 @@ import {
   type StoryChannelCopy,
   type StudioApiError,
   type StudioErrorCode,
+  TARGET_CAPTION_MAX_LENGTH,
+  TARGET_TITLE_MAX_LENGTH,
+  type TargetApproval,
+  type TargetApprovalRequest,
+  type TargetInput,
+  type TargetMutationResponse,
+  type TargetRevocationRequest,
+  type TargetStudioData,
+  targetBindingSha256,
   type VideoArtifact,
   type VideoArtifactInput,
   type VideoArtifactKind,
@@ -188,6 +209,14 @@ export interface StudioClient {
     workspaceId: string,
     input: ReleaseCostApprovalRequest,
   ): Promise<CostApprovalActionResponse>;
+  getTargetStudio(workspaceId: string): Promise<TargetStudioData>;
+  createTarget(workspaceId: string, input: CreateTargetRequest): Promise<TargetMutationResponse>;
+  saveTarget(workspaceId: string, input: SaveTargetRequest): Promise<TargetMutationResponse>;
+  approveTarget(workspaceId: string, input: TargetApprovalRequest): Promise<TargetMutationResponse>;
+  revokeTarget(
+    workspaceId: string,
+    input: TargetRevocationRequest,
+  ): Promise<TargetMutationResponse>;
 }
 
 export interface StudioClientOptions {
@@ -1382,6 +1411,374 @@ function parseCostApprovalActionResponse(
   return { ...data, estimate, approval, ledgerEntry };
 }
 
+function parseReviewTarget(value: unknown): ReviewTarget | null {
+  if (!isRecord(value)) return null;
+  const {
+    id,
+    workspaceId,
+    jobId,
+    jobRevision,
+    draftId,
+    draftRevision,
+    brandRevision,
+    artifactId,
+    mediaSha256,
+    mediaByteSize,
+    mediaKind,
+    mediaMimeType,
+    mediaFilename,
+    format,
+    channel,
+    account,
+    title,
+    caption,
+    scheduledDate,
+    scheduledTime,
+    scheduledTimezone,
+    scheduledAt,
+    status,
+    bindingSha256,
+    approvalId,
+    revision,
+    approvedAt,
+    revokedAt,
+    revokedReason,
+    createdAt,
+    updatedAt,
+  } = value;
+  if (
+    !isTargetId(id) ||
+    !isWorkspaceId(workspaceId) ||
+    !isVideoJobId(jobId) ||
+    !isPositiveSafeRevision(jobRevision) ||
+    !isResourceId(draftId) ||
+    !isPositiveSafeRevision(draftRevision) ||
+    !isPositiveSafeRevision(brandRevision) ||
+    !isVideoArtifactId(artifactId) ||
+    typeof mediaSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(mediaSha256) ||
+    typeof mediaByteSize !== "number" ||
+    !Number.isSafeInteger(mediaByteSize) ||
+    mediaByteSize <= 0 ||
+    !isVideoArtifactKind(mediaKind) ||
+    !isVideoArtifactMimeType(mediaMimeType) ||
+    typeof mediaFilename !== "string" ||
+    !isCanonicalText(mediaFilename, 160) ||
+    !isDeliveryFormat(format) ||
+    !isStoryChannel(channel) ||
+    !isTargetAccount(account) ||
+    !isCanonicalText(title, TARGET_TITLE_MAX_LENGTH) ||
+    !isCanonicalText(caption, TARGET_CAPTION_MAX_LENGTH) ||
+    scheduledTimezone !== "Asia/Seoul" ||
+    !isTargetStatus(status) ||
+    typeof bindingSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(bindingSha256) ||
+    (approvalId !== null && !isTargetApprovalId(approvalId)) ||
+    !isPositiveSafeRevision(revision) ||
+    !isCanonicalIsoTimestamp(createdAt) ||
+    !isCanonicalIsoTimestamp(updatedAt) ||
+    !isCanonicalIsoTimestamp(scheduledAt) ||
+    (approvedAt !== null && !isCanonicalIsoTimestamp(approvedAt)) ||
+    (revokedAt !== null && !isCanonicalIsoTimestamp(revokedAt)) ||
+    (revokedReason !== null && !isTargetRevokeReason(revokedReason))
+  ) {
+    return null;
+  }
+  if (!isVideoArtifactFilename(mediaFilename, mediaKind, mediaMimeType)) return null;
+  if (typeof scheduledDate !== "string" || typeof scheduledTime !== "string") return null;
+  const schedule = kstScheduleFromUtc(scheduledAt);
+  const canonicalSchedule = kstScheduleToUtc(scheduledDate, scheduledTime);
+  if (
+    schedule === null ||
+    canonicalSchedule === null ||
+    schedule.scheduledDate !== scheduledDate ||
+    schedule.scheduledTime !== scheduledTime ||
+    canonicalSchedule.scheduledAt !== scheduledAt ||
+    !isKstSlotAligned(scheduledTime, 15)
+  ) {
+    return null;
+  }
+  const createdAtMs = Date.parse(createdAt);
+  const updatedAtMs = Date.parse(updatedAt);
+  if (updatedAtMs < createdAtMs) return null;
+  if (status === "draft") {
+    if (
+      approvalId !== null ||
+      approvedAt !== null ||
+      revokedAt !== null ||
+      revokedReason !== null
+    ) {
+      return null;
+    }
+  } else if (status === "approved") {
+    if (
+      approvalId === null ||
+      approvedAt === null ||
+      revokedAt !== null ||
+      revokedReason !== null ||
+      updatedAt !== approvedAt ||
+      revision < 2 ||
+      Date.parse(approvedAt) < createdAtMs
+    ) {
+      return null;
+    }
+  } else if (approvalId === null) {
+    if (
+      approvedAt !== null ||
+      revokedAt === null ||
+      revokedReason === null ||
+      updatedAt !== revokedAt ||
+      revision < 2 ||
+      Date.parse(revokedAt) < createdAtMs
+    ) {
+      return null;
+    }
+  } else {
+    if (
+      approvedAt === null ||
+      revokedAt === null ||
+      revokedReason === null ||
+      revision < 3 ||
+      Date.parse(approvedAt) < createdAtMs ||
+      Date.parse(revokedAt) < Date.parse(approvedAt) ||
+      updatedAtMs < Date.parse(revokedAt)
+    ) {
+      return null;
+    }
+  }
+  const target: ReviewTarget = {
+    id,
+    workspaceId,
+    jobId,
+    jobRevision,
+    draftId,
+    draftRevision,
+    brandRevision,
+    artifactId,
+    mediaSha256,
+    mediaByteSize,
+    mediaKind,
+    mediaMimeType,
+    mediaFilename,
+    format,
+    channel,
+    account,
+    title,
+    caption,
+    scheduledDate,
+    scheduledTime,
+    scheduledTimezone: "Asia/Seoul",
+    scheduledAt,
+    status,
+    bindingSha256,
+    approvalId,
+    revision,
+    approvedAt,
+    revokedAt,
+    revokedReason,
+    createdAt,
+    updatedAt,
+  };
+  if (targetBindingSha256(target) !== target.bindingSha256) return null;
+  return target;
+}
+
+function parseTargetApproval(value: unknown): TargetApproval | null {
+  if (!isRecord(value)) return null;
+  const {
+    id,
+    workspaceId,
+    targetId,
+    targetRevision,
+    bindingSha256,
+    status,
+    revokeReason,
+    approvedAt,
+    revokedAt,
+    createdAt,
+    updatedAt,
+  } = value;
+  if (
+    !isTargetApprovalId(id) ||
+    !isWorkspaceId(workspaceId) ||
+    !isTargetId(targetId) ||
+    !isPositiveSafeRevision(targetRevision) ||
+    targetRevision < 2 ||
+    typeof bindingSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(bindingSha256) ||
+    !isTargetApprovalStatus(status) ||
+    (revokeReason !== null && !isTargetRevokeReason(revokeReason)) ||
+    !isCanonicalIsoTimestamp(approvedAt) ||
+    !isCanonicalIsoTimestamp(createdAt) ||
+    !isCanonicalIsoTimestamp(updatedAt) ||
+    (revokedAt !== null && !isCanonicalIsoTimestamp(revokedAt)) ||
+    createdAt !== approvedAt
+  ) {
+    return null;
+  }
+  if (status === "approved") {
+    if (revokedAt !== null || revokeReason !== null || updatedAt !== approvedAt) {
+      return null;
+    }
+  } else if (
+    revokedAt === null ||
+    revokeReason === null ||
+    updatedAt !== revokedAt ||
+    Date.parse(revokedAt) < Date.parse(approvedAt)
+  ) {
+    return null;
+  }
+  return {
+    id,
+    workspaceId,
+    targetId,
+    targetRevision,
+    bindingSha256,
+    status,
+    revokeReason,
+    approvedAt,
+    revokedAt,
+    createdAt,
+    updatedAt,
+  };
+}
+
+function parseTargetStudioData(value: unknown, workspaceId: string): TargetStudioData | null {
+  if (!isRecord(value) || !Array.isArray(value.targets) || !Array.isArray(value.approvals)) {
+    return null;
+  }
+  const targets: ReviewTarget[] = [];
+  const targetsById = new Map<string, ReviewTarget>();
+  for (const candidate of value.targets) {
+    const target = parseReviewTarget(candidate);
+    if (target === null || target.workspaceId !== workspaceId || targetsById.has(target.id)) {
+      return null;
+    }
+    targets.push(target);
+    targetsById.set(target.id, target);
+  }
+  const approvals: TargetApproval[] = [];
+  const approvalsById = new Map<string, TargetApproval>();
+  const revisionKeys = new Set<string>();
+  const approvalRevisionsByTarget = new Map<string, number[]>();
+  for (const candidate of value.approvals) {
+    const approval = parseTargetApproval(candidate);
+    if (
+      approval === null ||
+      approval.workspaceId !== workspaceId ||
+      approvalsById.has(approval.id)
+    ) {
+      return null;
+    }
+    const target = targetsById.get(approval.targetId);
+    if (target === undefined) return null;
+    if (
+      (approval.status === "approved" &&
+        (target.status !== "approved" ||
+          target.approvalId !== approval.id ||
+          approval.targetRevision !== target.revision ||
+          approval.bindingSha256 !== target.bindingSha256)) ||
+      (approval.status === "revoked" && approval.targetRevision >= target.revision)
+    ) {
+      return null;
+    }
+    const revisionKey = `${approval.targetId}:${approval.targetRevision}`;
+    if (revisionKeys.has(revisionKey)) return null;
+    revisionKeys.add(revisionKey);
+    const revisions = approvalRevisionsByTarget.get(approval.targetId) ?? [];
+    revisions.push(approval.targetRevision);
+    approvalRevisionsByTarget.set(approval.targetId, revisions);
+    approvals.push(approval);
+    approvalsById.set(approval.id, approval);
+  }
+  for (const revisions of approvalRevisionsByTarget.values()) {
+    const sorted = [...revisions].sort((left, right) => left - right);
+    for (let index = 1; index < sorted.length; index += 1) {
+      if ((sorted[index] ?? 0) - (sorted[index - 1] ?? 0) < 2) return null;
+    }
+  }
+  for (const target of targets) {
+    if (target.status === "draft") {
+      if (target.approvalId !== null) return null;
+      continue;
+    }
+    if (target.status === "revoked" && target.approvalId === null) continue;
+    const approval = target.approvalId === null ? undefined : approvalsById.get(target.approvalId);
+    if (approval === undefined || approval.targetId !== target.id) return null;
+    if (target.approvedAt !== approval.approvedAt) return null;
+    if (target.status === "approved") {
+      if (
+        approval.status !== "approved" ||
+        approval.targetRevision !== target.revision ||
+        approval.bindingSha256 !== target.bindingSha256
+      ) {
+        return null;
+      }
+    } else if (
+      approval.status !== "revoked" ||
+      approval.revokedAt !== target.revokedAt ||
+      approval.revokeReason !== target.revokedReason
+    ) {
+      return null;
+    }
+  }
+  return { targets, approvals };
+}
+
+function parseTargetMutationResponse(
+  value: unknown,
+  workspaceId: string,
+): TargetMutationResponse | null {
+  if (!isRecord(value)) return null;
+  const data = parseTargetStudioData(value, workspaceId);
+  if (data === null) return null;
+  const target = parseReviewTarget(value.target);
+  if (target === null || target.workspaceId !== workspaceId) return null;
+  const stored = data.targets.find((candidate) => candidate.id === target.id);
+  if (stored === undefined || !sameJsonValue(stored, target)) return null;
+  const approval = value.approval === null ? null : parseTargetApproval(value.approval);
+  if (value.approval !== null && approval === null) return null;
+  if (approval !== null) {
+    if (approval.workspaceId !== workspaceId) return null;
+    const storedApproval = data.approvals.find((candidate) => candidate.id === approval.id);
+    if (
+      storedApproval === undefined ||
+      !sameJsonValue(storedApproval, approval) ||
+      approval.targetId !== target.id ||
+      target.approvalId !== approval.id
+    ) {
+      return null;
+    }
+  } else if (target.approvalId !== null) {
+    return null;
+  }
+  return { ...data, target, approval };
+}
+
+function validateTargetInputInput(input: TargetInput): string {
+  if (
+    !isRecord(input) ||
+    !isVideoArtifactId(input.artifactId) ||
+    !isDeliveryFormat(input.format) ||
+    !isStoryChannel(input.channel) ||
+    !isTargetAccount(input.account) ||
+    !isCanonicalText(input.title, TARGET_TITLE_MAX_LENGTH) ||
+    !isCanonicalText(input.caption, TARGET_CAPTION_MAX_LENGTH) ||
+    typeof input.scheduledDate !== "string" ||
+    typeof input.scheduledTime !== "string"
+  ) {
+    throw new StudioClientError("invalid", "Target input is invalid.");
+  }
+  const schedule = kstScheduleToUtc(input.scheduledDate, input.scheduledTime);
+  if (schedule === null || !isKstSlotAligned(input.scheduledTime, 15)) {
+    throw new StudioClientError(
+      "invalid",
+      "Scheduled date and time must be a valid future-aligned KST slot.",
+    );
+  }
+  return schedule.scheduledAt;
+}
+
 function parseApiError(value: unknown): StudioApiError | null {
   if (!isRecord(value) || !isRecord(value.error)) return null;
   const { code, message, issues } = value.error;
@@ -1442,7 +1839,16 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
 
   function workspaceResourceUrl(
     workspaceId: string,
-    resource: "sources" | "brand" | "settings" | "reset" | "drafts" | "composer" | "video" | "cost",
+    resource:
+      | "sources"
+      | "brand"
+      | "settings"
+      | "reset"
+      | "drafts"
+      | "composer"
+      | "video"
+      | "cost"
+      | "targets",
   ): URL {
     return new URL(`workspaces/${encodeURIComponent(workspaceId)}/${resource}`, baseUrl);
   }
@@ -2185,6 +2591,234 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         response.estimate.approvalId !== response.approval.id ||
         response.ledgerEntry.entryType !== "release" ||
         response.ledgerEntry.approvalId !== response.approval.id
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
+    },
+
+    async getTargetStudio(workspaceId) {
+      const payload = await requestJson(
+        options.fetch,
+        workspaceResourceUrl(workspaceId, "targets"),
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          credentials: "same-origin",
+        },
+      );
+      const data = parseTargetStudioData(payload, workspaceId);
+      if (data === null) throw unexpectedResponse();
+      return data;
+    },
+
+    async createTarget(workspaceId, input) {
+      if (!isVideoJobId(input.jobId)) {
+        throw new StudioClientError("invalid", "jobId must be a valid video job id.");
+      }
+      if (
+        !isIncrementableRevision(input.expectedJobRevision) ||
+        !isIncrementableRevision(input.expectedDraftRevision) ||
+        !isIncrementableRevision(input.expectedBrandRevision)
+      ) {
+        throw new StudioClientError(
+          "invalid",
+          "Expected snapshot revisions must be positive safe integers.",
+        );
+      }
+      const scheduledAt = validateTargetInputInput(input.input);
+      const request: CreateTargetRequest = {
+        jobId: input.jobId,
+        expectedJobRevision: input.expectedJobRevision,
+        expectedDraftRevision: input.expectedDraftRevision,
+        expectedBrandRevision: input.expectedBrandRevision,
+        input: {
+          artifactId: input.input.artifactId,
+          format: input.input.format,
+          channel: input.input.channel,
+          account: input.input.account,
+          title: input.input.title,
+          caption: input.input.caption,
+          scheduledDate: input.input.scheduledDate,
+          scheduledTime: input.input.scheduledTime,
+        },
+      };
+      const payload = await requestJson(
+        options.fetch,
+        workspaceResourceUrl(workspaceId, "targets"),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseTargetMutationResponse(payload, workspaceId);
+      if (
+        response === null ||
+        response.approval !== null ||
+        response.target.jobId !== input.jobId ||
+        response.target.jobRevision !== input.expectedJobRevision ||
+        response.target.draftRevision !== input.expectedDraftRevision ||
+        response.target.brandRevision !== input.expectedBrandRevision ||
+        response.target.artifactId !== input.input.artifactId ||
+        response.target.format !== input.input.format ||
+        response.target.channel !== input.input.channel ||
+        response.target.account !== input.input.account ||
+        response.target.title !== input.input.title ||
+        response.target.caption !== input.input.caption ||
+        response.target.scheduledDate !== input.input.scheduledDate ||
+        response.target.scheduledTime !== input.input.scheduledTime ||
+        response.target.scheduledAt !== scheduledAt ||
+        response.target.status !== "draft" ||
+        response.target.revision !== 1 ||
+        response.target.approvalId !== null ||
+        !response.targets.some((target) => target.id === response.target.id)
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
+    },
+
+    async saveTarget(workspaceId, input) {
+      if (!isTargetId(input.targetId) || !isIncrementableRevision(input.expectedRevision)) {
+        throw new StudioClientError("invalid", "Target id or expected revision is invalid.");
+      }
+      const scheduledAt = validateTargetInputInput(input.input);
+      const request: SaveTargetRequest = {
+        targetId: input.targetId,
+        expectedRevision: input.expectedRevision,
+        input: {
+          artifactId: input.input.artifactId,
+          format: input.input.format,
+          channel: input.input.channel,
+          account: input.input.account,
+          title: input.input.title,
+          caption: input.input.caption,
+          scheduledDate: input.input.scheduledDate,
+          scheduledTime: input.input.scheduledTime,
+        },
+      };
+      const payload = await requestJson(
+        options.fetch,
+        workspaceResourceUrl(workspaceId, "targets"),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseTargetMutationResponse(payload, workspaceId);
+      if (
+        response === null ||
+        response.target.id !== input.targetId ||
+        response.target.revision !== input.expectedRevision + 1 ||
+        response.target.artifactId !== input.input.artifactId ||
+        response.target.format !== input.input.format ||
+        response.target.channel !== input.input.channel ||
+        response.target.account !== input.input.account ||
+        response.target.title !== input.input.title ||
+        response.target.caption !== input.input.caption ||
+        response.target.scheduledDate !== input.input.scheduledDate ||
+        response.target.scheduledTime !== input.input.scheduledTime ||
+        response.target.scheduledAt !== scheduledAt ||
+        response.target.status === "approved"
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
+    },
+
+    async approveTarget(workspaceId, input) {
+      if (
+        !isTargetId(input.targetId) ||
+        !isIncrementableRevision(input.expectedRevision) ||
+        typeof input.confirmedBindingSha256 !== "string" ||
+        !/^[0-9a-f]{64}$/.test(input.confirmedBindingSha256)
+      ) {
+        throw new StudioClientError("invalid", "Target approval request is invalid.");
+      }
+      const request: TargetApprovalRequest = {
+        targetId: input.targetId,
+        expectedRevision: input.expectedRevision,
+        confirmedBindingSha256: input.confirmedBindingSha256,
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/targets/approvals`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseTargetMutationResponse(payload, workspaceId);
+      if (
+        response === null ||
+        response.approval === null ||
+        response.target.id !== input.targetId ||
+        response.target.revision !== input.expectedRevision + 1 ||
+        response.target.status !== "approved" ||
+        response.target.approvalId !== response.approval.id ||
+        response.approval.status !== "approved" ||
+        response.approval.targetId !== response.target.id ||
+        response.approval.targetRevision !== response.target.revision ||
+        response.approval.bindingSha256 !== response.target.bindingSha256 ||
+        response.approval.bindingSha256 !== input.confirmedBindingSha256 ||
+        response.approval.approvedAt !== response.target.approvedAt ||
+        response.target.revokedAt !== null ||
+        response.target.revokedReason !== null
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
+    },
+
+    async revokeTarget(workspaceId, input) {
+      if (!isTargetId(input.targetId) || !isIncrementableRevision(input.expectedRevision)) {
+        throw new StudioClientError("invalid", "Target revocation request is invalid.");
+      }
+      const request: TargetRevocationRequest = {
+        targetId: input.targetId,
+        expectedRevision: input.expectedRevision,
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/targets/revocations`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseTargetMutationResponse(payload, workspaceId);
+      if (
+        response === null ||
+        response.target.id !== input.targetId ||
+        response.target.revision !== input.expectedRevision + 1 ||
+        response.target.status !== "revoked" ||
+        response.target.revokedReason !== "manual"
+      ) {
+        throw unexpectedResponse();
+      }
+      if (response.approval === null) {
+        if (
+          response.target.approvalId !== null ||
+          response.target.approvedAt !== null ||
+          response.target.revokedAt === null
+        ) {
+          throw unexpectedResponse();
+        }
+      } else if (
+        response.target.approvalId !== response.approval.id ||
+        response.approval.status !== "revoked" ||
+        response.approval.revokeReason !== "manual" ||
+        response.approval.targetId !== response.target.id ||
+        response.approval.targetRevision !== input.expectedRevision ||
+        response.approval.revokedAt !== response.target.revokedAt
       ) {
         throw unexpectedResponse();
       }
