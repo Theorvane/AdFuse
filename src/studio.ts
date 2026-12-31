@@ -1124,6 +1124,445 @@ export interface TargetStudioDataInput {
   readonly approvals: readonly TargetApproval[];
 }
 
+export const PUBLISH_OUTCOMES = [
+  "uploaded",
+  "published",
+  "inbox-draft",
+  "failed",
+  "unknown",
+] as const;
+export type PublishOutcome = (typeof PUBLISH_OUTCOMES)[number];
+
+export const PUBLISH_RESOLUTION_OUTCOMES = [
+  "uploaded",
+  "published",
+  "inbox-draft",
+  "failed",
+] as const;
+export type PublishResolutionOutcome = (typeof PUBLISH_RESOLUTION_OUTCOMES)[number];
+
+export const PUBLISH_ATTEMPT_STATUSES = ["completed", "failed", "unknown"] as const;
+export type PublishAttemptStatus = (typeof PUBLISH_ATTEMPT_STATUSES)[number];
+
+export const PUBLISH_EVENT_KINDS = [
+  "attempt-claimed",
+  "attempt-retried",
+  "receipt-recorded",
+  "receipt-reconciled",
+] as const;
+export type PublishEventKind = (typeof PUBLISH_EVENT_KINDS)[number];
+
+export const PUBLISH_MAX_ATTEMPTS = 3;
+export const PUBLISH_REFERENCE_MAX_LENGTH = 160;
+export const PUBLISH_MESSAGE_MAX_LENGTH = 500;
+
+export function isPublishAttemptId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^att_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isPublishReceiptId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^rcp_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isPublishEventId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^evt_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isPublishReceiptReference(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^sim_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isPublishIdempotencyKey(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 12 &&
+    value.length <= 80 &&
+    /^idem_[A-Za-z0-9][A-Za-z0-9._-]{6,74}$/.test(value)
+  );
+}
+
+export function isPublishOutcome(value: unknown): value is PublishOutcome {
+  return typeof value === "string" && (PUBLISH_OUTCOMES as readonly string[]).includes(value);
+}
+
+export function isPublishResolutionOutcome(value: unknown): value is PublishResolutionOutcome {
+  return (
+    typeof value === "string" && (PUBLISH_RESOLUTION_OUTCOMES as readonly string[]).includes(value)
+  );
+}
+
+export function isPublishAttemptStatus(value: unknown): value is PublishAttemptStatus {
+  return (
+    typeof value === "string" && (PUBLISH_ATTEMPT_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isPublishEventKind(value: unknown): value is PublishEventKind {
+  return typeof value === "string" && (PUBLISH_EVENT_KINDS as readonly string[]).includes(value);
+}
+
+export function kstDateKeyForIso(value: string): string | null {
+  if (typeof value !== "string") return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return null;
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString() !== value) return null;
+  const kst = new Date(timestamp + KST_UTC_OFFSET_MS);
+  const year = String(kst.getUTCFullYear()).padStart(4, "0");
+  const month = String(kst.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(kst.getUTCDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/** Deterministic offline simulator outcome used when no explicit outcome is requested. */
+export function publishDefaultOutcomeForChannel(channel: StoryChannel): PublishOutcome {
+  if (channel === "youtube") return "published";
+  if (channel === "instagram") return "uploaded";
+  return "inbox-draft";
+}
+
+export function publishAttemptStatusForOutcome(outcome: PublishOutcome): PublishAttemptStatus {
+  if (outcome === "unknown") return "unknown";
+  if (outcome === "failed") return "failed";
+  return "completed";
+}
+
+export function isPublishSuccessOutcome(
+  outcome: PublishOutcome,
+): outcome is Exclude<PublishOutcome, "failed" | "unknown"> {
+  return outcome === "uploaded" || outcome === "published" || outcome === "inbox-draft";
+}
+
+export interface PublishAttempt {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly targetId: string;
+  readonly parentAttemptId: string | null;
+  readonly targetRevision: number;
+  readonly bindingSha256: string;
+  readonly channel: StoryChannel;
+  readonly format: DeliveryFormat;
+  readonly title: string;
+  readonly account: string;
+  readonly idempotencyKey: string;
+  readonly attemptNumber: number;
+  readonly status: PublishAttemptStatus;
+  readonly simulatedOnly: true;
+  readonly revision: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface PublishReceipt {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly attemptId: string;
+  readonly targetId: string;
+  readonly targetRevision: number;
+  readonly bindingSha256: string;
+  readonly channel: StoryChannel;
+  readonly format: DeliveryFormat;
+  readonly title: string;
+  readonly account: string;
+  readonly idempotencyKey: string;
+  readonly outcome: PublishOutcome;
+  readonly retryable: boolean;
+  readonly simulatedOnly: true;
+  readonly reference: string;
+  readonly message: string;
+  readonly reconciledFromUnknown: boolean;
+  readonly reconciledAt: string | null;
+  readonly reconciliationIdempotencyKey: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface PublishEvent {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly attemptId: string;
+  readonly targetId: string;
+  readonly kind: PublishEventKind;
+  readonly outcome: PublishOutcome;
+  readonly message: string;
+  readonly occurredAt: string;
+}
+
+export const PUBLISH_ANALYTICS_SERIES_BASIS = "receipt-created-at-kst-date" as const;
+export type PublishAnalyticsSeriesBasis = typeof PUBLISH_ANALYTICS_SERIES_BASIS;
+
+export interface PublishOutcomeCounts {
+  readonly uploaded: number;
+  readonly published: number;
+  readonly "inbox-draft": number;
+  readonly failed: number;
+  readonly unknown: number;
+}
+
+export interface PublishChannelAnalytics {
+  readonly channel: StoryChannel;
+  readonly totalAttempts: number;
+  readonly totalReceipts: number;
+  readonly totalRetries: number;
+  readonly totalReconciliations: number;
+  readonly pendingUnknown: number;
+  readonly outcomes: PublishOutcomeCounts;
+}
+
+export interface PublishDailySeriesPoint {
+  /** KST calendar date of receipt.createdAt ("receipt day"), not event/reconciledAt day. */
+  readonly date: string;
+  readonly channel: StoryChannel;
+  readonly totalAttempts: number;
+  readonly totalReceipts: number;
+  readonly totalRetries: number;
+  readonly totalReconciliations: number;
+  readonly pendingUnknown: number;
+  readonly outcomes: PublishOutcomeCounts;
+}
+
+export interface PublishAnalytics {
+  readonly workspaceId: WorkspaceId;
+  readonly generatedAt: string;
+  /** All daily series values are aggregated on receipt creation KST date (receipt day). */
+  readonly seriesBasis: PublishAnalyticsSeriesBasis;
+  readonly totalAttempts: number;
+  readonly totalReceipts: number;
+  readonly totalRetries: number;
+  readonly totalReconciliations: number;
+  readonly pendingUnknown: number;
+  readonly outcomes: PublishOutcomeCounts;
+  readonly channels: readonly PublishChannelAnalytics[];
+  readonly series: readonly PublishDailySeriesPoint[];
+}
+
+function emptyPublishOutcomeCounts(): {
+  uploaded: number;
+  published: number;
+  "inbox-draft": number;
+  failed: number;
+  unknown: number;
+} {
+  return { uploaded: 0, published: 0, "inbox-draft": 0, failed: 0, unknown: 0 };
+}
+
+function countPublishOutcome(
+  counts: Record<PublishOutcome, number>,
+  outcome: PublishOutcome,
+): void {
+  counts[outcome] += 1;
+}
+
+/**
+ * Derive local analytics strictly from validated local attempts, receipts, and
+ * events. Daily series are receipt-day (receipt-created-at KST date) buckets:
+ * every attempt/retry/receipt/outcome/reconciliation count is attributed to the
+ * receipt creation KST date, never to the reconciliation event date even when
+ * reconciledAt falls on a later KST day. Events are validated audit history for
+ * lifecycle detail and are not re-bucketed into event-day analytics series.
+ */
+export function computePublishAnalytics(
+  workspaceId: WorkspaceId,
+  attempts: readonly PublishAttempt[],
+  receipts: readonly PublishReceipt[],
+  _events: readonly PublishEvent[],
+  generatedAt: string,
+): PublishAnalytics {
+  const totals = emptyPublishOutcomeCounts();
+  const channelMap = new Map<
+    StoryChannel,
+    {
+      totalAttempts: number;
+      totalReceipts: number;
+      totalRetries: number;
+      totalReconciliations: number;
+      pendingUnknown: number;
+      outcomes: Record<PublishOutcome, number>;
+    }
+  >();
+  for (const channel of STORY_CHANNELS) {
+    channelMap.set(channel, {
+      totalAttempts: 0,
+      totalReceipts: 0,
+      totalRetries: 0,
+      totalReconciliations: 0,
+      pendingUnknown: 0,
+      outcomes: emptyPublishOutcomeCounts(),
+    });
+  }
+  const seriesMap = new Map<
+    string,
+    {
+      date: string;
+      channel: StoryChannel;
+      totalAttempts: number;
+      totalReceipts: number;
+      totalRetries: number;
+      totalReconciliations: number;
+      pendingUnknown: number;
+      outcomes: Record<PublishOutcome, number>;
+    }
+  >();
+  const seriesKey = (date: string, channel: StoryChannel) => `${date}|${channel}`;
+  const ensureSeries = (date: string, channel: StoryChannel) => {
+    const key = seriesKey(date, channel);
+    let entry = seriesMap.get(key);
+    if (entry === undefined) {
+      entry = {
+        date,
+        channel,
+        totalAttempts: 0,
+        totalReceipts: 0,
+        totalRetries: 0,
+        totalReconciliations: 0,
+        pendingUnknown: 0,
+        outcomes: emptyPublishOutcomeCounts(),
+      };
+      seriesMap.set(key, entry);
+    }
+    return entry;
+  };
+  let totalRetries = 0;
+  for (const attempt of attempts) {
+    const channel = channelMap.get(attempt.channel);
+    if (channel !== undefined) channel.totalAttempts += 1;
+    const date = kstDateKeyForIso(attempt.createdAt);
+    if (date !== null) ensureSeries(date, attempt.channel).totalAttempts += 1;
+    if (attempt.attemptNumber > 1) {
+      totalRetries += 1;
+      if (channel !== undefined) channel.totalRetries += 1;
+      if (date !== null) ensureSeries(date, attempt.channel).totalRetries += 1;
+    }
+  }
+  let totalReconciliations = 0;
+  let pendingUnknown = 0;
+  for (const receipt of receipts) {
+    countPublishOutcome(totals, receipt.outcome);
+    const channel = channelMap.get(receipt.channel);
+    if (channel !== undefined) {
+      channel.totalReceipts += 1;
+      countPublishOutcome(channel.outcomes, receipt.outcome);
+      if (receipt.outcome === "unknown") channel.pendingUnknown += 1;
+    }
+    if (receipt.outcome === "unknown") pendingUnknown += 1;
+    if (receipt.reconciledFromUnknown) {
+      totalReconciliations += 1;
+      if (channel !== undefined) channel.totalReconciliations += 1;
+    }
+    // Receipt-day bucket: final outcome and reconciliation counts stay on the
+    // receipt creation KST date rather than moving to receipt.reconciledAt day.
+    const date = kstDateKeyForIso(receipt.createdAt);
+    if (date !== null) {
+      const entry = ensureSeries(date, receipt.channel);
+      entry.totalReceipts += 1;
+      countPublishOutcome(entry.outcomes, receipt.outcome);
+      if (receipt.outcome === "unknown") entry.pendingUnknown += 1;
+      if (receipt.reconciledFromUnknown) entry.totalReconciliations += 1;
+    }
+  }
+  const channels: PublishChannelAnalytics[] = STORY_CHANNELS.map((channel) => {
+    const entry = channelMap.get(channel);
+    if (entry === undefined) {
+      return {
+        channel,
+        totalAttempts: 0,
+        totalReceipts: 0,
+        totalRetries: 0,
+        totalReconciliations: 0,
+        pendingUnknown: 0,
+        outcomes: emptyPublishOutcomeCounts(),
+      };
+    }
+    return {
+      channel,
+      totalAttempts: entry.totalAttempts,
+      totalReceipts: entry.totalReceipts,
+      totalRetries: entry.totalRetries,
+      totalReconciliations: entry.totalReconciliations,
+      pendingUnknown: entry.pendingUnknown,
+      outcomes: entry.outcomes,
+    };
+  });
+  const channelOrder = new Map(STORY_CHANNELS.map((channel, index) => [channel, index]));
+  const series: PublishDailySeriesPoint[] = [...seriesMap.values()]
+    .sort(
+      (left, right) =>
+        left.date.localeCompare(right.date) ||
+        (channelOrder.get(left.channel) ?? 0) - (channelOrder.get(right.channel) ?? 0),
+    )
+    .map((entry) => ({
+      date: entry.date,
+      channel: entry.channel,
+      totalAttempts: entry.totalAttempts,
+      totalReceipts: entry.totalReceipts,
+      totalRetries: entry.totalRetries,
+      totalReconciliations: entry.totalReconciliations,
+      pendingUnknown: entry.pendingUnknown,
+      outcomes: entry.outcomes,
+    }));
+  return {
+    workspaceId,
+    generatedAt,
+    seriesBasis: PUBLISH_ANALYTICS_SERIES_BASIS,
+    totalAttempts: attempts.length,
+    totalReceipts: receipts.length,
+    totalRetries,
+    totalReconciliations,
+    pendingUnknown,
+    outcomes: totals,
+    channels,
+    series,
+  };
+}
+
+export interface ClaimPublishRequest {
+  readonly targetId: string;
+  readonly expectedRevision: number;
+  readonly confirmedBindingSha256: string;
+  readonly idempotencyKey: string;
+  readonly simulatedOutcome?: PublishOutcome;
+}
+
+export interface RetryPublishRequest {
+  readonly attemptId: string;
+  readonly expectedAttemptRevision: number;
+  readonly idempotencyKey: string;
+  readonly simulatedOutcome?: PublishOutcome;
+}
+
+export interface ReconcilePublishRequest {
+  readonly attemptId: string;
+  readonly expectedAttemptRevision: number;
+  readonly idempotencyKey: string;
+  readonly resolvedOutcome: PublishResolutionOutcome;
+}
+
+export interface QueueStudioData {
+  readonly attempts: readonly PublishAttempt[];
+  readonly receipts: readonly PublishReceipt[];
+  readonly events: readonly PublishEvent[];
+  readonly analytics: PublishAnalytics;
+}
+
+export type AnalyticsStudioData = QueueStudioData;
+
+export interface QueueMutationResponse extends QueueStudioData {
+  readonly attempt: PublishAttempt;
+  readonly receipt: PublishReceipt;
+  readonly applied: boolean;
+}
+
 export const STUDIO_ERROR_CODES = ["invalid", "conflict", "unavailable"] as const;
 export type StudioErrorCode = (typeof STUDIO_ERROR_CODES)[number];
 

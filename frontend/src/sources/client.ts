@@ -1,4 +1,5 @@
 import {
+  type AnalyticsStudioData,
   type ApproveCostEstimateRequest,
   type BrandKit,
   type BrandKitInput,
@@ -6,6 +7,7 @@ import {
   type BudgetLedgerEntry,
   brandPresetFor,
   type ChannelConnections,
+  type ClaimPublishRequest,
   COST_ESTIMATE_TTL_MS,
   COST_EXECUTION_MODE,
   COST_MOCK_LINE_ITEMS,
@@ -27,6 +29,7 @@ import {
   type CreateTargetRequest,
   type CreateVideoRenderJobRequest,
   type CreateVideoRenderJobResponse,
+  computePublishAnalytics,
   type DeliveryFormat,
   isBrandPresetId,
   isBrandTone,
@@ -46,6 +49,15 @@ import {
   isKstSlotAligned,
   isMediaAssetKind,
   isPositiveSafeRevision,
+  isPublishAttemptId,
+  isPublishAttemptStatus,
+  isPublishEventId,
+  isPublishEventKind,
+  isPublishIdempotencyKey,
+  isPublishOutcome,
+  isPublishReceiptId,
+  isPublishReceiptReference,
+  isPublishResolutionOutcome,
   isScheduleSlotMinutes,
   isSourceProvenance,
   isStoryboardSceneRole,
@@ -68,9 +80,26 @@ import {
   MAX_VIDEO_ARTIFACT_BYTES,
   type MediaAsset,
   type MediaAssetKind,
+  PUBLISH_ANALYTICS_SERIES_BASIS,
+  PUBLISH_MAX_ATTEMPTS,
+  PUBLISH_MESSAGE_MAX_LENGTH,
+  type PublishAnalytics,
+  type PublishAttempt,
+  type PublishChannelAnalytics,
+  type PublishDailySeriesPoint,
+  type PublishEvent,
+  type PublishEventKind,
+  type PublishOutcomeCounts,
+  type PublishReceipt,
+  publishAttemptStatusForOutcome,
+  publishDefaultOutcomeForChannel,
+  type QueueMutationResponse,
+  type QueueStudioData,
   type ReapplyBrandSnapshotRequest,
+  type ReconcilePublishRequest,
   type ReleaseCostApprovalRequest,
   type ResetWorkspaceConfigRequest,
+  type RetryPublishRequest,
   type ReviewTarget,
   type SaveBrandKitRequest,
   type SaveComposerStateRequest,
@@ -217,6 +246,20 @@ export interface StudioClient {
     workspaceId: string,
     input: TargetRevocationRequest,
   ): Promise<TargetMutationResponse>;
+  getQueueStudio(workspaceId: string): Promise<QueueStudioData>;
+  claimPublishTarget(
+    workspaceId: string,
+    input: ClaimPublishRequest,
+  ): Promise<QueueMutationResponse>;
+  retryPublishAttempt(
+    workspaceId: string,
+    input: RetryPublishRequest,
+  ): Promise<QueueMutationResponse>;
+  reconcilePublishAttempt(
+    workspaceId: string,
+    input: ReconcilePublishRequest,
+  ): Promise<QueueMutationResponse>;
+  getAnalyticsStudio(workspaceId: string): Promise<AnalyticsStudioData>;
 }
 
 export interface StudioClientOptions {
@@ -1755,6 +1798,547 @@ function parseTargetMutationResponse(
   return { ...data, target, approval };
 }
 
+function parsePublishAttempt(value: unknown): PublishAttempt | null {
+  if (!isRecord(value)) return null;
+  const {
+    id,
+    workspaceId,
+    targetId,
+    parentAttemptId,
+    targetRevision,
+    bindingSha256,
+    channel,
+    format,
+    title,
+    account,
+    idempotencyKey,
+    attemptNumber,
+    status,
+    simulatedOnly,
+    revision,
+    createdAt,
+    updatedAt,
+  } = value;
+  if (
+    !isPublishAttemptId(id) ||
+    !isWorkspaceId(workspaceId) ||
+    !isTargetId(targetId) ||
+    (parentAttemptId !== null && !isPublishAttemptId(parentAttemptId)) ||
+    !isPositiveSafeRevision(targetRevision) ||
+    typeof bindingSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(bindingSha256) ||
+    !isStoryChannel(channel) ||
+    !isDeliveryFormat(format) ||
+    !isCanonicalText(title, TARGET_TITLE_MAX_LENGTH) ||
+    !isTargetAccount(account) ||
+    !isPublishIdempotencyKey(idempotencyKey) ||
+    typeof attemptNumber !== "number" ||
+    !Number.isSafeInteger(attemptNumber) ||
+    attemptNumber < 1 ||
+    attemptNumber > PUBLISH_MAX_ATTEMPTS ||
+    !isPublishAttemptStatus(status) ||
+    simulatedOnly !== true ||
+    !isPositiveSafeRevision(revision) ||
+    !isCanonicalIsoTimestamp(createdAt) ||
+    !isCanonicalIsoTimestamp(updatedAt)
+  ) {
+    return null;
+  }
+  if (Date.parse(updatedAt) < Date.parse(createdAt)) return null;
+  if ((attemptNumber === 1) !== (parentAttemptId === null)) return null;
+  return {
+    id,
+    workspaceId,
+    targetId,
+    parentAttemptId,
+    targetRevision,
+    bindingSha256,
+    channel,
+    format,
+    title,
+    account,
+    idempotencyKey,
+    attemptNumber,
+    status,
+    simulatedOnly: true,
+    revision,
+    createdAt,
+    updatedAt,
+  };
+}
+
+function parsePublishReceipt(value: unknown): PublishReceipt | null {
+  if (!isRecord(value)) return null;
+  const {
+    id,
+    workspaceId,
+    attemptId,
+    targetId,
+    targetRevision,
+    bindingSha256,
+    channel,
+    format,
+    title,
+    account,
+    idempotencyKey,
+    outcome,
+    retryable,
+    simulatedOnly,
+    reference,
+    message,
+    reconciledFromUnknown,
+    reconciledAt,
+    reconciliationIdempotencyKey,
+    createdAt,
+    updatedAt,
+  } = value;
+  if (
+    !isPublishReceiptId(id) ||
+    !isWorkspaceId(workspaceId) ||
+    !isPublishAttemptId(attemptId) ||
+    !isTargetId(targetId) ||
+    !isPositiveSafeRevision(targetRevision) ||
+    typeof bindingSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(bindingSha256) ||
+    !isStoryChannel(channel) ||
+    !isDeliveryFormat(format) ||
+    !isCanonicalText(title, TARGET_TITLE_MAX_LENGTH) ||
+    !isTargetAccount(account) ||
+    !isPublishIdempotencyKey(idempotencyKey) ||
+    !isPublishOutcome(outcome) ||
+    typeof retryable !== "boolean" ||
+    simulatedOnly !== true ||
+    !isPublishReceiptReference(reference) ||
+    !isCanonicalText(message, PUBLISH_MESSAGE_MAX_LENGTH) ||
+    typeof reconciledFromUnknown !== "boolean" ||
+    (reconciledAt !== null && !isCanonicalIsoTimestamp(reconciledAt)) ||
+    (reconciliationIdempotencyKey !== null &&
+      !isPublishIdempotencyKey(reconciliationIdempotencyKey)) ||
+    !isCanonicalIsoTimestamp(createdAt) ||
+    !isCanonicalIsoTimestamp(updatedAt)
+  ) {
+    return null;
+  }
+  if (Date.parse(updatedAt) < Date.parse(createdAt)) return null;
+  if (retryable !== (outcome === "failed")) return null;
+  if (reconciledFromUnknown) {
+    if (
+      outcome === "unknown" ||
+      reconciledAt === null ||
+      reconciliationIdempotencyKey === null ||
+      updatedAt !== reconciledAt ||
+      Date.parse(reconciledAt) < Date.parse(createdAt)
+    ) {
+      return null;
+    }
+  } else if (
+    reconciledAt !== null ||
+    reconciliationIdempotencyKey !== null ||
+    updatedAt !== createdAt
+  ) {
+    return null;
+  }
+  return {
+    id,
+    workspaceId,
+    attemptId,
+    targetId,
+    targetRevision,
+    bindingSha256,
+    channel,
+    format,
+    title,
+    account,
+    idempotencyKey,
+    outcome,
+    retryable,
+    simulatedOnly: true,
+    reference,
+    message,
+    reconciledFromUnknown,
+    reconciledAt,
+    reconciliationIdempotencyKey,
+    createdAt,
+    updatedAt,
+  };
+}
+
+function parsePublishEvent(value: unknown): PublishEvent | null {
+  if (!isRecord(value)) return null;
+  const { id, workspaceId, attemptId, targetId, kind, outcome, message, occurredAt } = value;
+  if (
+    !isPublishEventId(id) ||
+    !isWorkspaceId(workspaceId) ||
+    !isPublishAttemptId(attemptId) ||
+    !isTargetId(targetId) ||
+    !isPublishEventKind(kind) ||
+    !isPublishOutcome(outcome) ||
+    !isCanonicalText(message, PUBLISH_MESSAGE_MAX_LENGTH) ||
+    !isCanonicalIsoTimestamp(occurredAt)
+  ) {
+    return null;
+  }
+  return { id, workspaceId, attemptId, targetId, kind, outcome, message, occurredAt };
+}
+
+function parsePublishOutcomeCounts(value: unknown): PublishOutcomeCounts | null {
+  if (!isRecord(value)) return null;
+  const { uploaded, published, failed, unknown } = value;
+  const inboxDraft = value["inbox-draft"];
+  const counts = [uploaded, published, inboxDraft, failed, unknown];
+  if (
+    !counts.every((count) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0)
+  ) {
+    return null;
+  }
+  return {
+    uploaded: uploaded as number,
+    published: published as number,
+    "inbox-draft": inboxDraft as number,
+    failed: failed as number,
+    unknown: unknown as number,
+  };
+}
+
+function parseNonNegativeCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function parsePublishAnalytics(
+  value: unknown,
+  workspaceId: string,
+  attempts: readonly PublishAttempt[],
+  receipts: readonly PublishReceipt[],
+  events: readonly PublishEvent[],
+): PublishAnalytics | null {
+  if (!isRecord(value) || !isWorkspaceId(value.workspaceId)) return null;
+  if (
+    value.workspaceId !== workspaceId ||
+    !isCanonicalIsoTimestamp(value.generatedAt) ||
+    value.seriesBasis !== PUBLISH_ANALYTICS_SERIES_BASIS
+  ) {
+    return null;
+  }
+  const totalAttempts = parseNonNegativeCount(value.totalAttempts);
+  const totalReceipts = parseNonNegativeCount(value.totalReceipts);
+  const totalRetries = parseNonNegativeCount(value.totalRetries);
+  const totalReconciliations = parseNonNegativeCount(value.totalReconciliations);
+  const pendingUnknown = parseNonNegativeCount(value.pendingUnknown);
+  const outcomes = parsePublishOutcomeCounts(value.outcomes);
+  if (
+    totalAttempts === null ||
+    totalReceipts === null ||
+    totalRetries === null ||
+    totalReconciliations === null ||
+    pendingUnknown === null ||
+    outcomes === null ||
+    !Array.isArray(value.channels) ||
+    !Array.isArray(value.series)
+  ) {
+    return null;
+  }
+  const channels: PublishChannelAnalytics[] = [];
+  for (const candidate of value.channels) {
+    if (!isRecord(candidate) || !isStoryChannel(candidate.channel)) return null;
+    const channelAttempts = parseNonNegativeCount(candidate.totalAttempts);
+    const channelReceipts = parseNonNegativeCount(candidate.totalReceipts);
+    const channelRetries = parseNonNegativeCount(candidate.totalRetries);
+    const channelReconciliations = parseNonNegativeCount(candidate.totalReconciliations);
+    const channelUnknown = parseNonNegativeCount(candidate.pendingUnknown);
+    const channelOutcomes = parsePublishOutcomeCounts(candidate.outcomes);
+    if (
+      channelAttempts === null ||
+      channelReceipts === null ||
+      channelRetries === null ||
+      channelReconciliations === null ||
+      channelUnknown === null ||
+      channelOutcomes === null
+    ) {
+      return null;
+    }
+    channels.push({
+      channel: candidate.channel,
+      totalAttempts: channelAttempts,
+      totalReceipts: channelReceipts,
+      totalRetries: channelRetries,
+      totalReconciliations: channelReconciliations,
+      pendingUnknown: channelUnknown,
+      outcomes: channelOutcomes,
+    });
+  }
+  const series: PublishDailySeriesPoint[] = [];
+  for (const candidate of value.series) {
+    if (
+      !isRecord(candidate) ||
+      typeof candidate.date !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(candidate.date) ||
+      !isStoryChannel(candidate.channel)
+    ) {
+      return null;
+    }
+    const pointAttempts = parseNonNegativeCount(candidate.totalAttempts);
+    const pointReceipts = parseNonNegativeCount(candidate.totalReceipts);
+    const pointRetries = parseNonNegativeCount(candidate.totalRetries);
+    const pointReconciliations = parseNonNegativeCount(candidate.totalReconciliations);
+    const pointUnknown = parseNonNegativeCount(candidate.pendingUnknown);
+    const pointOutcomes = parsePublishOutcomeCounts(candidate.outcomes);
+    if (
+      pointAttempts === null ||
+      pointReceipts === null ||
+      pointRetries === null ||
+      pointReconciliations === null ||
+      pointUnknown === null ||
+      pointOutcomes === null
+    ) {
+      return null;
+    }
+    series.push({
+      date: candidate.date,
+      channel: candidate.channel,
+      totalAttempts: pointAttempts,
+      totalReceipts: pointReceipts,
+      totalRetries: pointRetries,
+      totalReconciliations: pointReconciliations,
+      pendingUnknown: pointUnknown,
+      outcomes: pointOutcomes,
+    });
+  }
+  const analytics: PublishAnalytics = {
+    workspaceId,
+    generatedAt: value.generatedAt,
+    seriesBasis: PUBLISH_ANALYTICS_SERIES_BASIS,
+    totalAttempts,
+    totalReceipts,
+    totalRetries,
+    totalReconciliations,
+    pendingUnknown,
+    outcomes,
+    channels,
+    series,
+  };
+  if (!sameJsonValue(value, analytics)) return null;
+  const computed = computePublishAnalytics(
+    workspaceId,
+    attempts,
+    receipts,
+    events,
+    value.generatedAt,
+  );
+  if (!sameJsonValue(analytics, computed)) return null;
+  return analytics;
+}
+
+function parseQueueStudioData(value: unknown, workspaceId: string): QueueStudioData | null {
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.attempts) ||
+    !Array.isArray(value.receipts) ||
+    !Array.isArray(value.events)
+  ) {
+    return null;
+  }
+  const attempts: PublishAttempt[] = [];
+  const attemptsById = new Map<string, PublishAttempt>();
+  const attemptsByKey = new Map<string, PublishAttempt>();
+  for (const candidate of value.attempts) {
+    const attempt = parsePublishAttempt(candidate);
+    if (
+      attempt === null ||
+      attempt.workspaceId !== workspaceId ||
+      attemptsById.has(attempt.id) ||
+      attemptsByKey.has(attempt.idempotencyKey)
+    ) {
+      return null;
+    }
+    attempts.push(attempt);
+    attemptsById.set(attempt.id, attempt);
+    attemptsByKey.set(attempt.idempotencyKey, attempt);
+  }
+  const receipts: PublishReceipt[] = [];
+  const receiptsById = new Map<string, PublishReceipt>();
+  const receiptsByAttemptId = new Map<string, PublishReceipt>();
+  const receiptsByReconciliationKey = new Map<string, PublishReceipt>();
+  for (const candidate of value.receipts) {
+    const receipt = parsePublishReceipt(candidate);
+    if (
+      receipt === null ||
+      receipt.workspaceId !== workspaceId ||
+      receiptsById.has(receipt.id) ||
+      receiptsByAttemptId.has(receipt.attemptId) ||
+      (receipt.reconciliationIdempotencyKey !== null &&
+        receiptsByReconciliationKey.has(receipt.reconciliationIdempotencyKey))
+    ) {
+      return null;
+    }
+    const attempt = attemptsById.get(receipt.attemptId);
+    if (
+      attempt === undefined ||
+      receipt.targetId !== attempt.targetId ||
+      receipt.targetRevision !== attempt.targetRevision ||
+      receipt.bindingSha256 !== attempt.bindingSha256 ||
+      receipt.channel !== attempt.channel ||
+      receipt.format !== attempt.format ||
+      receipt.title !== attempt.title ||
+      receipt.account !== attempt.account ||
+      receipt.idempotencyKey !== attempt.idempotencyKey ||
+      receipt.createdAt !== attempt.createdAt ||
+      attempt.status !== publishAttemptStatusForOutcome(receipt.outcome)
+    ) {
+      return null;
+    }
+    if (receipt.reconciledFromUnknown) {
+      if (
+        attempt.revision !== 2 ||
+        attempt.updatedAt !== receipt.updatedAt ||
+        attempt.updatedAt !== receipt.reconciledAt
+      ) {
+        return null;
+      }
+    } else if (
+      attempt.revision !== 1 ||
+      attempt.updatedAt !== attempt.createdAt ||
+      receipt.updatedAt !== receipt.createdAt
+    ) {
+      return null;
+    }
+    receipts.push(receipt);
+    receiptsById.set(receipt.id, receipt);
+    receiptsByAttemptId.set(receipt.attemptId, receipt);
+    if (receipt.reconciliationIdempotencyKey !== null) {
+      receiptsByReconciliationKey.set(receipt.reconciliationIdempotencyKey, receipt);
+    }
+  }
+  if (receipts.length !== attempts.length) return null;
+  const attemptGroups = new Map<string, PublishAttempt[]>();
+  for (const attempt of attempts) {
+    const key = `${attempt.targetId}|${attempt.targetRevision}`;
+    const group = attemptGroups.get(key);
+    if (group === undefined) attemptGroups.set(key, [attempt]);
+    else group.push(attempt);
+  }
+  for (const group of attemptGroups.values()) {
+    const sorted = [...group].sort((left, right) => left.attemptNumber - right.attemptNumber);
+    const reference = sorted[0];
+    if (reference === undefined) return null;
+    for (const [index, attempt] of sorted.entries()) {
+      const expectedNumber = index + 1;
+      if (
+        attempt.attemptNumber !== expectedNumber ||
+        expectedNumber > PUBLISH_MAX_ATTEMPTS ||
+        attempt.channel !== reference.channel ||
+        attempt.format !== reference.format ||
+        attempt.title !== reference.title ||
+        attempt.account !== reference.account ||
+        attempt.bindingSha256 !== reference.bindingSha256
+      ) {
+        return null;
+      }
+      if (expectedNumber === 1) {
+        if (attempt.parentAttemptId !== null) return null;
+        continue;
+      }
+      const parent = sorted[index - 1];
+      const parentReceipt = parent === undefined ? undefined : receiptsByAttemptId.get(parent.id);
+      if (
+        parent === undefined ||
+        parentReceipt === undefined ||
+        attempt.parentAttemptId !== parent.id ||
+        parent.status !== "failed" ||
+        parentReceipt.outcome !== "failed" ||
+        Date.parse(attempt.createdAt) < Date.parse(parent.createdAt) ||
+        Date.parse(attempt.createdAt) < Date.parse(parent.updatedAt) ||
+        (parentReceipt.reconciledFromUnknown &&
+          (parentReceipt.reconciledAt === null ||
+            Date.parse(attempt.createdAt) < Date.parse(parentReceipt.reconciledAt)))
+      ) {
+        return null;
+      }
+    }
+  }
+  const events: PublishEvent[] = [];
+  const eventsById = new Map<string, PublishEvent>();
+  const eventsByAttemptId = new Map<string, Map<PublishEventKind, PublishEvent>>();
+  for (const candidate of value.events) {
+    const event = parsePublishEvent(candidate);
+    if (
+      event === null ||
+      event.workspaceId !== workspaceId ||
+      eventsById.has(event.id) ||
+      attemptsById.get(event.attemptId)?.targetId !== event.targetId
+    ) {
+      return null;
+    }
+    const byKind = eventsByAttemptId.get(event.attemptId) ?? new Map();
+    if (byKind.has(event.kind)) return null;
+    byKind.set(event.kind, event);
+    eventsByAttemptId.set(event.attemptId, byKind);
+    events.push(event);
+    eventsById.set(event.id, event);
+  }
+  for (const attempt of attempts) {
+    const receipt = receiptsByAttemptId.get(attempt.id);
+    const byKind = eventsByAttemptId.get(attempt.id);
+    if (receipt === undefined || byKind === undefined) return null;
+    const creationKind: PublishEventKind =
+      attempt.attemptNumber === 1 ? "attempt-claimed" : "attempt-retried";
+    const initialOutcome = receipt.reconciledFromUnknown ? "unknown" : receipt.outcome;
+    const expectedCount = receipt.reconciledFromUnknown ? 3 : 2;
+    const claimed = byKind.get(creationKind);
+    const recorded = byKind.get("receipt-recorded");
+    const reconciled = byKind.get("receipt-reconciled");
+    if (
+      byKind.size !== expectedCount ||
+      claimed === undefined ||
+      claimed.outcome !== initialOutcome ||
+      claimed.occurredAt !== attempt.createdAt ||
+      recorded === undefined ||
+      recorded.outcome !== initialOutcome ||
+      recorded.occurredAt !== receipt.createdAt
+    ) {
+      return null;
+    }
+    if (receipt.reconciledFromUnknown) {
+      if (
+        reconciled === undefined ||
+        receipt.reconciledAt === null ||
+        reconciled.outcome !== receipt.outcome ||
+        reconciled.occurredAt !== receipt.reconciledAt
+      ) {
+        return null;
+      }
+    } else if (reconciled !== undefined) {
+      return null;
+    }
+  }
+  const analytics = parsePublishAnalytics(value.analytics, workspaceId, attempts, receipts, events);
+  if (analytics === null) return null;
+  return { attempts, receipts, events, analytics };
+}
+
+function parseQueueMutationResponse(
+  value: unknown,
+  workspaceId: string,
+): QueueMutationResponse | null {
+  if (!isRecord(value) || typeof value.applied !== "boolean") return null;
+  const data = parseQueueStudioData(value, workspaceId);
+  if (data === null) return null;
+  const attempt = parsePublishAttempt(value.attempt);
+  const receipt = parsePublishReceipt(value.receipt);
+  if (attempt === null || receipt === null || attempt.workspaceId !== workspaceId) return null;
+  const storedAttempt = data.attempts.find((candidate) => candidate.id === attempt.id);
+  const storedReceipt = data.receipts.find((candidate) => candidate.id === receipt.id);
+  if (
+    storedAttempt === undefined ||
+    storedReceipt === undefined ||
+    !sameJsonValue(storedAttempt, attempt) ||
+    !sameJsonValue(storedReceipt, receipt) ||
+    receipt.attemptId !== attempt.id
+  ) {
+    return null;
+  }
+  return { ...data, attempt, receipt, applied: value.applied };
+}
+
 function validateTargetInputInput(input: TargetInput): string {
   if (
     !isRecord(input) ||
@@ -1848,7 +2432,9 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
       | "composer"
       | "video"
       | "cost"
-      | "targets",
+      | "targets"
+      | "queue"
+      | "analytics",
   ): URL {
     return new URL(`workspaces/${encodeURIComponent(workspaceId)}/${resource}`, baseUrl);
   }
@@ -2819,6 +3405,228 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         response.approval.targetId !== response.target.id ||
         response.approval.targetRevision !== input.expectedRevision ||
         response.approval.revokedAt !== response.target.revokedAt
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
+    },
+
+    async getQueueStudio(workspaceId) {
+      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "queue"), {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+      });
+      const data = parseQueueStudioData(payload, workspaceId);
+      if (data === null) throw unexpectedResponse();
+      return data;
+    },
+
+    async getAnalyticsStudio(workspaceId) {
+      const payload = await requestJson(
+        options.fetch,
+        workspaceResourceUrl(workspaceId, "analytics"),
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          credentials: "same-origin",
+        },
+      );
+      const data = parseQueueStudioData(payload, workspaceId);
+      if (data === null) throw unexpectedResponse();
+      return data;
+    },
+
+    async claimPublishTarget(workspaceId, input) {
+      if (
+        !isTargetId(input.targetId) ||
+        !isIncrementableRevision(input.expectedRevision) ||
+        typeof input.confirmedBindingSha256 !== "string" ||
+        !/^[0-9a-f]{64}$/.test(input.confirmedBindingSha256) ||
+        !isPublishIdempotencyKey(input.idempotencyKey)
+      ) {
+        throw new StudioClientError("invalid", "Publish claim request is invalid.");
+      }
+      if (input.simulatedOutcome !== undefined && !isPublishOutcome(input.simulatedOutcome)) {
+        throw new StudioClientError("invalid", "Publish simulated outcome is invalid.");
+      }
+      const request: ClaimPublishRequest = {
+        targetId: input.targetId,
+        expectedRevision: input.expectedRevision,
+        confirmedBindingSha256: input.confirmedBindingSha256,
+        idempotencyKey: input.idempotencyKey,
+        ...(input.simulatedOutcome === undefined
+          ? {}
+          : { simulatedOutcome: input.simulatedOutcome }),
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/queue/claims`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseQueueMutationResponse(payload, workspaceId);
+      const expectedOutcome =
+        input.simulatedOutcome ??
+        publishDefaultOutcomeForChannel(response?.receipt.channel ?? "youtube");
+      if (
+        response === null ||
+        response.attempt.targetId !== input.targetId ||
+        response.attempt.targetRevision !== input.expectedRevision ||
+        response.attempt.bindingSha256 !== input.confirmedBindingSha256 ||
+        response.attempt.idempotencyKey !== input.idempotencyKey ||
+        response.attempt.attemptNumber !== 1 ||
+        response.attempt.parentAttemptId !== null ||
+        response.receipt.attemptId !== response.attempt.id ||
+        response.receipt.targetId !== response.attempt.targetId ||
+        response.receipt.targetRevision !== response.attempt.targetRevision ||
+        response.receipt.bindingSha256 !== response.attempt.bindingSha256 ||
+        response.receipt.idempotencyKey !== input.idempotencyKey ||
+        response.attempt.status !== publishAttemptStatusForOutcome(response.receipt.outcome) ||
+        response.attempt.title !== response.receipt.title ||
+        response.attempt.account !== response.receipt.account ||
+        response.attempt.channel !== response.receipt.channel ||
+        response.attempt.format !== response.receipt.format ||
+        response.attempt.createdAt !== response.receipt.createdAt ||
+        expectedOutcome !==
+          (response.receipt.reconciledFromUnknown ? "unknown" : response.receipt.outcome) ||
+        (response.applied &&
+          (response.attempt.revision !== 1 || response.receipt.reconciledFromUnknown))
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
+    },
+
+    async retryPublishAttempt(workspaceId, input) {
+      if (
+        !isPublishAttemptId(input.attemptId) ||
+        !isIncrementableRevision(input.expectedAttemptRevision) ||
+        input.expectedAttemptRevision > 2 ||
+        !isPublishIdempotencyKey(input.idempotencyKey)
+      ) {
+        throw new StudioClientError("invalid", "Publish retry request is invalid.");
+      }
+      if (input.simulatedOutcome !== undefined && !isPublishOutcome(input.simulatedOutcome)) {
+        throw new StudioClientError("invalid", "Publish simulated outcome is invalid.");
+      }
+      const request: RetryPublishRequest = {
+        attemptId: input.attemptId,
+        expectedAttemptRevision: input.expectedAttemptRevision,
+        idempotencyKey: input.idempotencyKey,
+        ...(input.simulatedOutcome === undefined
+          ? {}
+          : { simulatedOutcome: input.simulatedOutcome }),
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/queue/retries`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseQueueMutationResponse(payload, workspaceId);
+      if (response === null) throw unexpectedResponse();
+      const parent = response.attempts.find((attempt) => attempt.id === input.attemptId);
+      const parentReceipt =
+        parent === undefined
+          ? undefined
+          : response.receipts.find((receipt) => receipt.attemptId === parent.id);
+      const expectedOutcome =
+        input.simulatedOutcome ?? publishDefaultOutcomeForChannel(response.receipt.channel);
+      if (
+        response.attempt.parentAttemptId !== input.attemptId ||
+        response.attempt.attemptNumber < 2 ||
+        response.attempt.attemptNumber > PUBLISH_MAX_ATTEMPTS ||
+        response.attempt.idempotencyKey !== input.idempotencyKey ||
+        parent === undefined ||
+        parentReceipt === undefined ||
+        parent.revision !== input.expectedAttemptRevision ||
+        parent.status !== "failed" ||
+        parentReceipt.outcome !== "failed" ||
+        (parentReceipt.reconciledFromUnknown &&
+          parentReceipt.reconciledAt !== null &&
+          Date.parse(response.attempt.createdAt) < Date.parse(parentReceipt.reconciledAt)) ||
+        Date.parse(response.attempt.createdAt) < Date.parse(parent.updatedAt) ||
+        response.attempt.targetId !== parent.targetId ||
+        response.attempt.targetRevision !== parent.targetRevision ||
+        response.attempt.bindingSha256 !== parent.bindingSha256 ||
+        response.attempt.channel !== parent.channel ||
+        response.attempt.format !== parent.format ||
+        response.attempt.title !== parent.title ||
+        response.attempt.account !== parent.account ||
+        response.attempt.attemptNumber !== parent.attemptNumber + 1 ||
+        response.receipt.attemptId !== response.attempt.id ||
+        response.receipt.idempotencyKey !== input.idempotencyKey ||
+        response.attempt.status !== publishAttemptStatusForOutcome(response.receipt.outcome) ||
+        response.attempt.title !== response.receipt.title ||
+        response.attempt.account !== response.receipt.account ||
+        response.attempt.channel !== response.receipt.channel ||
+        response.attempt.format !== response.receipt.format ||
+        response.attempt.createdAt !== response.receipt.createdAt ||
+        response.attempt.updatedAt !== response.receipt.updatedAt ||
+        response.attempt.revision !== (response.receipt.reconciledFromUnknown ? 2 : 1) ||
+        expectedOutcome !==
+          (response.receipt.reconciledFromUnknown ? "unknown" : response.receipt.outcome) ||
+        (response.applied &&
+          (response.attempt.revision !== 1 || response.receipt.reconciledFromUnknown))
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
+    },
+
+    async reconcilePublishAttempt(workspaceId, input) {
+      if (
+        !isPublishAttemptId(input.attemptId) ||
+        !isIncrementableRevision(input.expectedAttemptRevision) ||
+        input.expectedAttemptRevision !== 1 ||
+        !isPublishIdempotencyKey(input.idempotencyKey) ||
+        !isPublishResolutionOutcome(input.resolvedOutcome)
+      ) {
+        throw new StudioClientError("invalid", "Publish reconciliation request is invalid.");
+      }
+      const request: ReconcilePublishRequest = {
+        attemptId: input.attemptId,
+        expectedAttemptRevision: input.expectedAttemptRevision,
+        idempotencyKey: input.idempotencyKey,
+        resolvedOutcome: input.resolvedOutcome,
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/queue/reconciliations`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseQueueMutationResponse(payload, workspaceId);
+      if (
+        response === null ||
+        response.attempt.id !== input.attemptId ||
+        response.receipt.attemptId !== response.attempt.id ||
+        response.receipt.reconciledFromUnknown !== true ||
+        response.receipt.outcome !== input.resolvedOutcome ||
+        response.receipt.reconciliationIdempotencyKey !== input.idempotencyKey ||
+        response.receipt.reconciledAt !== response.receipt.updatedAt ||
+        response.receipt.reconciledAt !== response.attempt.updatedAt ||
+        response.attempt.status !== publishAttemptStatusForOutcome(input.resolvedOutcome) ||
+        response.attempt.revision !== 2 ||
+        response.attempt.revision !== input.expectedAttemptRevision + 1 ||
+        response.attempt.title !== response.receipt.title ||
+        response.attempt.account !== response.receipt.account ||
+        response.attempt.channel !== response.receipt.channel ||
+        response.attempt.format !== response.receipt.format ||
+        response.attempt.createdAt !== response.receipt.createdAt
       ) {
         throw unexpectedResponse();
       }

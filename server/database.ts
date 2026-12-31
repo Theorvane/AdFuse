@@ -19,6 +19,7 @@ import {
   type CostLineItem,
   type CostLineItemKind,
   type CostReleaseDisposition,
+  computePublishAnalytics,
   type DeliveryFormat,
   isBrandPresetId,
   isBrandTone,
@@ -36,6 +37,14 @@ import {
   isKstSlotAligned,
   isMediaAssetKind,
   isPositiveSafeRevision,
+  isPublishAttemptId,
+  isPublishAttemptStatus,
+  isPublishEventId,
+  isPublishEventKind,
+  isPublishIdempotencyKey,
+  isPublishOutcome,
+  isPublishReceiptId,
+  isPublishReceiptReference,
   isStoryboardSceneRole,
   isStoryChannel,
   isTargetAccount,
@@ -55,6 +64,17 @@ import {
   kstScheduleFromUtc,
   MAX_VIDEO_ARTIFACT_BYTES,
   type MediaAsset,
+  PUBLISH_MAX_ATTEMPTS,
+  PUBLISH_MESSAGE_MAX_LENGTH,
+  type PublishAnalytics,
+  type PublishAttempt,
+  type PublishEvent,
+  type PublishEventKind,
+  type PublishOutcome,
+  type PublishReceipt,
+  type PublishResolutionOutcome,
+  publishAttemptStatusForOutcome,
+  publishDefaultOutcomeForChannel,
   type ReviewTarget,
   type ScheduleSlotMinutes,
   SOURCE_KINDS,
@@ -591,6 +611,85 @@ Step 3: Approve the exact creative and schedule before publishing.',
 
       CREATE INDEX target_approvals_workspace_created_idx
         ON target_approvals (workspace_id, created_at DESC, id ASC);
+    `,
+  },
+  {
+    id: "008_publish_queue_receipts_analytics_schema",
+    sql: `
+      CREATE TABLE publish_attempts (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        target_id TEXT NOT NULL REFERENCES review_targets(id) ON DELETE RESTRICT,
+        parent_attempt_id TEXT REFERENCES publish_attempts(id) ON DELETE RESTRICT,
+        target_revision INTEGER NOT NULL CHECK (target_revision >= 1),
+        binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64),
+        channel TEXT NOT NULL CHECK (channel IN ('youtube', 'instagram', 'tiktok')),
+        format TEXT NOT NULL CHECK (format IN ('9:16', '16:9', '1:1', '4:5')),
+        title TEXT NOT NULL,
+        account TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL CHECK (attempt_number BETWEEN 1 AND 3),
+        status TEXT NOT NULL CHECK (status IN ('completed', 'failed', 'unknown')),
+        simulated_only INTEGER NOT NULL CHECK (simulated_only = 1),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (workspace_id, idempotency_key),
+        UNIQUE (target_id, target_revision, attempt_number)
+      );
+
+      CREATE INDEX publish_attempts_workspace_created_idx
+        ON publish_attempts (workspace_id, created_at DESC, id ASC);
+
+      CREATE INDEX publish_attempts_target_idx
+        ON publish_attempts (workspace_id, target_id, target_revision);
+
+      CREATE TABLE publish_receipts (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        attempt_id TEXT NOT NULL UNIQUE REFERENCES publish_attempts(id) ON DELETE RESTRICT,
+        target_id TEXT NOT NULL REFERENCES review_targets(id) ON DELETE RESTRICT,
+        target_revision INTEGER NOT NULL CHECK (target_revision >= 1),
+        binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64),
+        channel TEXT NOT NULL CHECK (channel IN ('youtube', 'instagram', 'tiktok')),
+        format TEXT NOT NULL CHECK (format IN ('9:16', '16:9', '1:1', '4:5')),
+        title TEXT NOT NULL,
+        account TEXT NOT NULL,
+        idempotency_key TEXT NOT NULL,
+        outcome TEXT NOT NULL CHECK (outcome IN ('uploaded', 'published', 'inbox-draft', 'failed', 'unknown')),
+        retryable INTEGER NOT NULL CHECK (retryable IN (0, 1)),
+        simulated_only INTEGER NOT NULL CHECK (simulated_only = 1),
+        reference TEXT NOT NULL,
+        message TEXT NOT NULL,
+        reconciled_from_unknown INTEGER NOT NULL CHECK (reconciled_from_unknown IN (0, 1)),
+        reconciled_at TEXT,
+        reconciliation_idempotency_key TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (workspace_id, idempotency_key),
+        UNIQUE (workspace_id, reconciliation_idempotency_key)
+      );
+
+      CREATE INDEX publish_receipts_workspace_created_idx
+        ON publish_receipts (workspace_id, created_at DESC, id ASC);
+
+      CREATE INDEX publish_receipts_target_idx
+        ON publish_receipts (workspace_id, target_id, target_revision);
+
+      CREATE TABLE publish_events (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        attempt_id TEXT NOT NULL REFERENCES publish_attempts(id) ON DELETE RESTRICT,
+        target_id TEXT NOT NULL REFERENCES review_targets(id) ON DELETE RESTRICT,
+        kind TEXT NOT NULL CHECK (kind IN ('attempt-claimed', 'attempt-retried', 'receipt-recorded', 'receipt-reconciled')),
+        outcome TEXT NOT NULL CHECK (outcome IN ('uploaded', 'published', 'inbox-draft', 'failed', 'unknown')),
+        message TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        UNIQUE (attempt_id, kind)
+      );
+
+      CREATE INDEX publish_events_workspace_occurred_idx
+        ON publish_events (workspace_id, occurred_at DESC, id ASC);
     `,
   },
 ];
@@ -5247,6 +5346,1929 @@ export function revokeStudioTarget(
     }
     return targetFailure(
       "Target revocation conflicted with concurrent or damaged workspace state. Reload and try again.",
+    );
+  }
+}
+
+const PUBLISH_ATTEMPT_COLUMNS = `
+  id, workspace_id, target_id, parent_attempt_id, target_revision, binding_sha256,
+  channel, format, title, account, idempotency_key, attempt_number, status,
+  simulated_only, revision, created_at, updated_at
+`;
+
+const PUBLISH_RECEIPT_COLUMNS = `
+  id, workspace_id, attempt_id, target_id, target_revision, binding_sha256,
+  channel, format, title, account, idempotency_key, outcome, retryable,
+  simulated_only, reference, message, reconciled_from_unknown, reconciled_at,
+  reconciliation_idempotency_key, created_at, updated_at
+`;
+
+const PUBLISH_EVENT_COLUMNS = `
+  id, workspace_id, attempt_id, target_id, kind, outcome, message, occurred_at
+`;
+
+const PUBLISH_ATTEMPT_SCHEMA_COLUMNS = [
+  ["id", "TEXT", 0, 1],
+  ["workspace_id", "TEXT", 1, 0],
+  ["target_id", "TEXT", 1, 0],
+  ["parent_attempt_id", "TEXT", 0, 0],
+  ["target_revision", "INTEGER", 1, 0],
+  ["binding_sha256", "TEXT", 1, 0],
+  ["channel", "TEXT", 1, 0],
+  ["format", "TEXT", 1, 0],
+  ["title", "TEXT", 1, 0],
+  ["account", "TEXT", 1, 0],
+  ["idempotency_key", "TEXT", 1, 0],
+  ["attempt_number", "INTEGER", 1, 0],
+  ["status", "TEXT", 1, 0],
+  ["simulated_only", "INTEGER", 1, 0],
+  ["revision", "INTEGER", 1, 0],
+  ["created_at", "TEXT", 1, 0],
+  ["updated_at", "TEXT", 1, 0],
+] as const;
+
+const PUBLISH_RECEIPT_SCHEMA_COLUMNS = [
+  ["id", "TEXT", 0, 1],
+  ["workspace_id", "TEXT", 1, 0],
+  ["attempt_id", "TEXT", 1, 0],
+  ["target_id", "TEXT", 1, 0],
+  ["target_revision", "INTEGER", 1, 0],
+  ["binding_sha256", "TEXT", 1, 0],
+  ["channel", "TEXT", 1, 0],
+  ["format", "TEXT", 1, 0],
+  ["title", "TEXT", 1, 0],
+  ["account", "TEXT", 1, 0],
+  ["idempotency_key", "TEXT", 1, 0],
+  ["outcome", "TEXT", 1, 0],
+  ["retryable", "INTEGER", 1, 0],
+  ["simulated_only", "INTEGER", 1, 0],
+  ["reference", "TEXT", 1, 0],
+  ["message", "TEXT", 1, 0],
+  ["reconciled_from_unknown", "INTEGER", 1, 0],
+  ["reconciled_at", "TEXT", 0, 0],
+  ["reconciliation_idempotency_key", "TEXT", 0, 0],
+  ["created_at", "TEXT", 1, 0],
+  ["updated_at", "TEXT", 1, 0],
+] as const;
+
+const PUBLISH_EVENT_SCHEMA_COLUMNS = [
+  ["id", "TEXT", 0, 1],
+  ["workspace_id", "TEXT", 1, 0],
+  ["attempt_id", "TEXT", 1, 0],
+  ["target_id", "TEXT", 1, 0],
+  ["kind", "TEXT", 1, 0],
+  ["outcome", "TEXT", 1, 0],
+  ["message", "TEXT", 1, 0],
+  ["occurred_at", "TEXT", 1, 0],
+] as const;
+
+const EXPECTED_PUBLISH_ATTEMPTS_TABLE_SQL =
+  "CREATE TABLE publish_attempts ( id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, target_id TEXT NOT NULL REFERENCES review_targets(id) ON DELETE RESTRICT, parent_attempt_id TEXT REFERENCES publish_attempts(id) ON DELETE RESTRICT, target_revision INTEGER NOT NULL CHECK (target_revision >= 1), binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64), channel TEXT NOT NULL CHECK (channel IN ('youtube', 'instagram', 'tiktok')), format TEXT NOT NULL CHECK (format IN ('9:16', '16:9', '1:1', '4:5')), title TEXT NOT NULL, account TEXT NOT NULL, idempotency_key TEXT NOT NULL, attempt_number INTEGER NOT NULL CHECK (attempt_number BETWEEN 1 AND 3), status TEXT NOT NULL CHECK (status IN ('completed', 'failed', 'unknown')), simulated_only INTEGER NOT NULL CHECK (simulated_only = 1), revision INTEGER NOT NULL CHECK (revision >= 1), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (workspace_id, idempotency_key), UNIQUE (target_id, target_revision, attempt_number) )";
+
+const EXPECTED_PUBLISH_RECEIPTS_TABLE_SQL =
+  "CREATE TABLE publish_receipts ( id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, attempt_id TEXT NOT NULL UNIQUE REFERENCES publish_attempts(id) ON DELETE RESTRICT, target_id TEXT NOT NULL REFERENCES review_targets(id) ON DELETE RESTRICT, target_revision INTEGER NOT NULL CHECK (target_revision >= 1), binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64), channel TEXT NOT NULL CHECK (channel IN ('youtube', 'instagram', 'tiktok')), format TEXT NOT NULL CHECK (format IN ('9:16', '16:9', '1:1', '4:5')), title TEXT NOT NULL, account TEXT NOT NULL, idempotency_key TEXT NOT NULL, outcome TEXT NOT NULL CHECK (outcome IN ('uploaded', 'published', 'inbox-draft', 'failed', 'unknown')), retryable INTEGER NOT NULL CHECK (retryable IN (0, 1)), simulated_only INTEGER NOT NULL CHECK (simulated_only = 1), reference TEXT NOT NULL, message TEXT NOT NULL, reconciled_from_unknown INTEGER NOT NULL CHECK (reconciled_from_unknown IN (0, 1)), reconciled_at TEXT, reconciliation_idempotency_key TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (workspace_id, idempotency_key), UNIQUE (workspace_id, reconciliation_idempotency_key) )";
+
+const EXPECTED_PUBLISH_EVENTS_TABLE_SQL =
+  "CREATE TABLE publish_events ( id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, attempt_id TEXT NOT NULL REFERENCES publish_attempts(id) ON DELETE RESTRICT, target_id TEXT NOT NULL REFERENCES review_targets(id) ON DELETE RESTRICT, kind TEXT NOT NULL CHECK (kind IN ('attempt-claimed', 'attempt-retried', 'receipt-recorded', 'receipt-reconciled')), outcome TEXT NOT NULL CHECK (outcome IN ('uploaded', 'published', 'inbox-draft', 'failed', 'unknown')), message TEXT NOT NULL, occurred_at TEXT NOT NULL, UNIQUE (attempt_id, kind) )";
+
+const EXPECTED_PUBLISH_ATTEMPT_INDEXES: readonly ExpectedIndexSpec[] = [
+  {
+    name: "publish_attempts_workspace_created_idx",
+    sql: "CREATE INDEX publish_attempts_workspace_created_idx ON publish_attempts (workspace_id, created_at DESC, id ASC)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "created_at", desc: true },
+      { name: "id", desc: false },
+    ],
+  },
+  {
+    name: "publish_attempts_target_idx",
+    sql: "CREATE INDEX publish_attempts_target_idx ON publish_attempts (workspace_id, target_id, target_revision)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "target_id", desc: false },
+      { name: "target_revision", desc: false },
+    ],
+  },
+];
+
+const EXPECTED_PUBLISH_RECEIPT_INDEXES: readonly ExpectedIndexSpec[] = [
+  {
+    name: "publish_receipts_workspace_created_idx",
+    sql: "CREATE INDEX publish_receipts_workspace_created_idx ON publish_receipts (workspace_id, created_at DESC, id ASC)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "created_at", desc: true },
+      { name: "id", desc: false },
+    ],
+  },
+  {
+    name: "publish_receipts_target_idx",
+    sql: "CREATE INDEX publish_receipts_target_idx ON publish_receipts (workspace_id, target_id, target_revision)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "target_id", desc: false },
+      { name: "target_revision", desc: false },
+    ],
+  },
+];
+
+const EXPECTED_PUBLISH_EVENT_INDEXES: readonly ExpectedIndexSpec[] = [
+  {
+    name: "publish_events_workspace_occurred_idx",
+    sql: "CREATE INDEX publish_events_workspace_occurred_idx ON publish_events (workspace_id, occurred_at DESC, id ASC)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "occurred_at", desc: true },
+      { name: "id", desc: false },
+    ],
+  },
+];
+
+function publishAttemptsSchemaIsExpected(db: DatabaseSync, sql: string): boolean {
+  if (!targetTableColumnsMatch(db, "publish_attempts", PUBLISH_ATTEMPT_SCHEMA_COLUMNS)) {
+    return false;
+  }
+  if (
+    !targetTableForeignKeysMatch(db, "publish_attempts", [
+      {
+        from: "workspace_id",
+        table: "workspaces",
+        to: "id",
+        onDelete: "CASCADE",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "target_id",
+        table: "review_targets",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "parent_attempt_id",
+        table: "publish_attempts",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
+    ])
+  ) {
+    return false;
+  }
+  if (!targetExplicitIndexesMatch(db, "publish_attempts", EXPECTED_PUBLISH_ATTEMPT_INDEXES)) {
+    return false;
+  }
+  return (
+    targetTableHasIndex(db, "publish_attempts", {
+      unique: true,
+      partial: false,
+      columns: [
+        { name: "workspace_id", desc: false },
+        { name: "idempotency_key", desc: false },
+      ],
+    }) &&
+    targetTableHasIndex(db, "publish_attempts", {
+      unique: true,
+      partial: false,
+      columns: [
+        { name: "target_id", desc: false },
+        { name: "target_revision", desc: false },
+        { name: "attempt_number", desc: false },
+      ],
+    }) &&
+    normalizedSchemaSql(sql) === EXPECTED_PUBLISH_ATTEMPTS_TABLE_SQL
+  );
+}
+
+function publishReceiptsSchemaIsExpected(db: DatabaseSync, sql: string): boolean {
+  if (!targetTableColumnsMatch(db, "publish_receipts", PUBLISH_RECEIPT_SCHEMA_COLUMNS)) {
+    return false;
+  }
+  if (
+    !targetTableForeignKeysMatch(db, "publish_receipts", [
+      {
+        from: "workspace_id",
+        table: "workspaces",
+        to: "id",
+        onDelete: "CASCADE",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "attempt_id",
+        table: "publish_attempts",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "target_id",
+        table: "review_targets",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
+    ])
+  ) {
+    return false;
+  }
+  if (!targetExplicitIndexesMatch(db, "publish_receipts", EXPECTED_PUBLISH_RECEIPT_INDEXES)) {
+    return false;
+  }
+  return (
+    targetTableHasIndex(db, "publish_receipts", {
+      unique: true,
+      partial: false,
+      columns: [{ name: "attempt_id", desc: false }],
+    }) &&
+    targetTableHasIndex(db, "publish_receipts", {
+      unique: true,
+      partial: false,
+      columns: [
+        { name: "workspace_id", desc: false },
+        { name: "idempotency_key", desc: false },
+      ],
+    }) &&
+    targetTableHasIndex(db, "publish_receipts", {
+      unique: true,
+      partial: false,
+      columns: [
+        { name: "workspace_id", desc: false },
+        { name: "reconciliation_idempotency_key", desc: false },
+      ],
+    }) &&
+    normalizedSchemaSql(sql) === EXPECTED_PUBLISH_RECEIPTS_TABLE_SQL
+  );
+}
+
+function publishEventsSchemaIsExpected(db: DatabaseSync, sql: string): boolean {
+  if (!targetTableColumnsMatch(db, "publish_events", PUBLISH_EVENT_SCHEMA_COLUMNS)) {
+    return false;
+  }
+  if (
+    !targetTableForeignKeysMatch(db, "publish_events", [
+      {
+        from: "workspace_id",
+        table: "workspaces",
+        to: "id",
+        onDelete: "CASCADE",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "attempt_id",
+        table: "publish_attempts",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "target_id",
+        table: "review_targets",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
+    ])
+  ) {
+    return false;
+  }
+  if (!targetExplicitIndexesMatch(db, "publish_events", EXPECTED_PUBLISH_EVENT_INDEXES)) {
+    return false;
+  }
+  return (
+    targetTableHasIndex(db, "publish_events", {
+      unique: true,
+      partial: false,
+      columns: [
+        { name: "attempt_id", desc: false },
+        { name: "kind", desc: false },
+      ],
+    }) && normalizedSchemaSql(sql) === EXPECTED_PUBLISH_EVENTS_TABLE_SQL
+  );
+}
+
+type QueueSchemaStatus = "absent" | "valid" | "damaged";
+
+function queueSchemaStatus(db: DatabaseSync): QueueSchemaStatus {
+  try {
+    const migrationTableExists =
+      db
+        .prepare(
+          "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+        )
+        .get() !== undefined;
+    const migration008Applied =
+      migrationTableExists &&
+      db
+        .prepare("SELECT 1 AS present FROM schema_migrations WHERE id = ?")
+        .get("008_publish_queue_receipts_analytics_schema") !== undefined;
+    const attempts = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish_attempts'")
+      .get() as unknown as { readonly sql?: string } | undefined;
+    const receipts = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish_receipts'")
+      .get() as unknown as { readonly sql?: string } | undefined;
+    const events = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish_events'")
+      .get() as unknown as { readonly sql?: string } | undefined;
+    if (!migration008Applied) {
+      return attempts === undefined && receipts === undefined && events === undefined
+        ? "absent"
+        : "damaged";
+    }
+    if (
+      attempts === undefined ||
+      receipts === undefined ||
+      events === undefined ||
+      typeof attempts.sql !== "string" ||
+      typeof receipts.sql !== "string" ||
+      typeof events.sql !== "string"
+    ) {
+      return "damaged";
+    }
+    if (
+      !publishAttemptsSchemaIsExpected(db, attempts.sql) ||
+      !publishReceiptsSchemaIsExpected(db, receipts.sql) ||
+      !publishEventsSchemaIsExpected(db, events.sql)
+    ) {
+      return "damaged";
+    }
+    return "valid";
+  } catch {
+    return "damaged";
+  }
+}
+
+interface PublishAttemptRow {
+  readonly id?: unknown;
+  readonly workspace_id?: unknown;
+  readonly target_id?: unknown;
+  readonly parent_attempt_id?: unknown;
+  readonly target_revision?: unknown;
+  readonly binding_sha256?: unknown;
+  readonly channel?: unknown;
+  readonly format?: unknown;
+  readonly title?: unknown;
+  readonly account?: unknown;
+  readonly idempotency_key?: unknown;
+  readonly attempt_number?: unknown;
+  readonly status?: unknown;
+  readonly simulated_only?: unknown;
+  readonly revision?: unknown;
+  readonly created_at?: unknown;
+  readonly updated_at?: unknown;
+}
+
+interface PublishReceiptRow {
+  readonly id?: unknown;
+  readonly workspace_id?: unknown;
+  readonly attempt_id?: unknown;
+  readonly target_id?: unknown;
+  readonly target_revision?: unknown;
+  readonly binding_sha256?: unknown;
+  readonly channel?: unknown;
+  readonly format?: unknown;
+  readonly title?: unknown;
+  readonly account?: unknown;
+  readonly idempotency_key?: unknown;
+  readonly outcome?: unknown;
+  readonly retryable?: unknown;
+  readonly simulated_only?: unknown;
+  readonly reference?: unknown;
+  readonly message?: unknown;
+  readonly reconciled_from_unknown?: unknown;
+  readonly reconciled_at?: unknown;
+  readonly reconciliation_idempotency_key?: unknown;
+  readonly created_at?: unknown;
+  readonly updated_at?: unknown;
+}
+
+interface PublishEventRow {
+  readonly id?: unknown;
+  readonly workspace_id?: unknown;
+  readonly attempt_id?: unknown;
+  readonly target_id?: unknown;
+  readonly kind?: unknown;
+  readonly outcome?: unknown;
+  readonly message?: unknown;
+  readonly occurred_at?: unknown;
+}
+
+function rowToPublishAttempt(row: PublishAttemptRow): PublishAttempt | null {
+  const attemptNumber = row.attempt_number;
+  if (
+    !isPublishAttemptId(row.id) ||
+    !isWorkspaceId(row.workspace_id) ||
+    !isTargetId(row.target_id) ||
+    (row.parent_attempt_id !== null && !isPublishAttemptId(row.parent_attempt_id)) ||
+    !isPositiveSafeRevision(row.target_revision) ||
+    typeof row.binding_sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(row.binding_sha256) ||
+    !isStoryChannel(row.channel) ||
+    !isDeliveryFormat(row.format) ||
+    !isCanonicalTargetCopy(row.title, TARGET_TITLE_MAX_LENGTH) ||
+    !isTargetAccount(row.account) ||
+    !isPublishIdempotencyKey(row.idempotency_key) ||
+    typeof attemptNumber !== "number" ||
+    !Number.isSafeInteger(attemptNumber) ||
+    attemptNumber < 1 ||
+    attemptNumber > PUBLISH_MAX_ATTEMPTS ||
+    !isPublishAttemptStatus(row.status) ||
+    row.simulated_only !== 1 ||
+    !isPositiveSafeRevision(row.revision) ||
+    !isCanonicalIsoTimestamp(row.created_at) ||
+    !isCanonicalIsoTimestamp(row.updated_at)
+  ) {
+    return null;
+  }
+  if (Date.parse(row.updated_at) < Date.parse(row.created_at)) return null;
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    targetId: row.target_id,
+    parentAttemptId: row.parent_attempt_id,
+    targetRevision: row.target_revision,
+    bindingSha256: row.binding_sha256,
+    channel: row.channel,
+    format: row.format,
+    title: row.title,
+    account: row.account,
+    idempotencyKey: row.idempotency_key,
+    attemptNumber,
+    status: row.status,
+    simulatedOnly: true,
+    revision: row.revision,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToPublishReceipt(row: PublishReceiptRow): PublishReceipt | null {
+  if (
+    !isPublishReceiptId(row.id) ||
+    !isWorkspaceId(row.workspace_id) ||
+    !isPublishAttemptId(row.attempt_id) ||
+    !isTargetId(row.target_id) ||
+    !isPositiveSafeRevision(row.target_revision) ||
+    typeof row.binding_sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(row.binding_sha256) ||
+    !isStoryChannel(row.channel) ||
+    !isDeliveryFormat(row.format) ||
+    !isCanonicalTargetCopy(row.title, TARGET_TITLE_MAX_LENGTH) ||
+    !isTargetAccount(row.account) ||
+    !isPublishIdempotencyKey(row.idempotency_key) ||
+    !isPublishOutcome(row.outcome) ||
+    (row.retryable !== 0 && row.retryable !== 1) ||
+    row.simulated_only !== 1 ||
+    !isPublishReceiptReference(row.reference) ||
+    !isCanonicalTargetCopy(row.message, PUBLISH_MESSAGE_MAX_LENGTH) ||
+    (row.reconciled_from_unknown !== 0 && row.reconciled_from_unknown !== 1) ||
+    (row.reconciled_at !== null && !isCanonicalIsoTimestamp(row.reconciled_at)) ||
+    (row.reconciliation_idempotency_key !== null &&
+      !isPublishIdempotencyKey(row.reconciliation_idempotency_key)) ||
+    !isCanonicalIsoTimestamp(row.created_at) ||
+    !isCanonicalIsoTimestamp(row.updated_at)
+  ) {
+    return null;
+  }
+  if (Date.parse(row.updated_at) < Date.parse(row.created_at)) return null;
+  const reconciledFromUnknown = row.reconciled_from_unknown === 1;
+  const expectedRetryable = row.outcome === "failed" ? 1 : 0;
+  if (row.retryable !== expectedRetryable) return null;
+  if (reconciledFromUnknown) {
+    if (
+      row.outcome === "unknown" ||
+      row.reconciled_at === null ||
+      row.reconciliation_idempotency_key === null ||
+      row.updated_at !== row.reconciled_at ||
+      Date.parse(row.reconciled_at) < Date.parse(row.created_at)
+    ) {
+      return null;
+    }
+  } else if (
+    row.reconciled_at !== null ||
+    row.reconciliation_idempotency_key !== null ||
+    row.updated_at !== row.created_at
+  ) {
+    return null;
+  }
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    attemptId: row.attempt_id,
+    targetId: row.target_id,
+    targetRevision: row.target_revision,
+    bindingSha256: row.binding_sha256,
+    channel: row.channel,
+    format: row.format,
+    title: row.title,
+    account: row.account,
+    idempotencyKey: row.idempotency_key,
+    outcome: row.outcome,
+    retryable: row.retryable === 1,
+    simulatedOnly: true,
+    reference: row.reference,
+    message: row.message,
+    reconciledFromUnknown,
+    reconciledAt: row.reconciled_at,
+    reconciliationIdempotencyKey: row.reconciliation_idempotency_key,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToPublishEvent(row: PublishEventRow): PublishEvent | null {
+  if (
+    !isPublishEventId(row.id) ||
+    !isWorkspaceId(row.workspace_id) ||
+    !isPublishAttemptId(row.attempt_id) ||
+    !isTargetId(row.target_id) ||
+    !isPublishEventKind(row.kind) ||
+    !isPublishOutcome(row.outcome) ||
+    !isCanonicalTargetCopy(row.message, PUBLISH_MESSAGE_MAX_LENGTH) ||
+    !isCanonicalIsoTimestamp(row.occurred_at)
+  ) {
+    return null;
+  }
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    attemptId: row.attempt_id,
+    targetId: row.target_id,
+    kind: row.kind,
+    outcome: row.outcome,
+    message: row.message,
+    occurredAt: row.occurred_at,
+  };
+}
+
+type ValidatedQueueData =
+  | {
+      readonly ok: true;
+      readonly attempts: PublishAttempt[];
+      readonly receipts: PublishReceipt[];
+      readonly events: PublishEvent[];
+      readonly attemptsById: Map<string, PublishAttempt>;
+      readonly attemptsByIdempotencyKey: Map<string, PublishAttempt>;
+      readonly receiptsById: Map<string, PublishReceipt>;
+      readonly receiptsByAttemptId: Map<string, PublishReceipt>;
+      readonly receiptsByReconciliationKey: Map<string, PublishReceipt>;
+    }
+  | { readonly ok: false; readonly code: "conflict"; readonly message: string };
+
+function loadValidatedQueueData(db: DatabaseSync, workspaceId: WorkspaceId): ValidatedQueueData {
+  try {
+    if (queueSchemaStatus(db) !== "valid") {
+      return {
+        ok: false,
+        code: "conflict",
+        message:
+          "Publish queue schema failed integrity validation for the target workspace. Reload and try again.",
+      };
+    }
+    const targetData = loadValidatedTargetData(db, workspaceId);
+    if (!targetData.ok) {
+      return {
+        ok: false,
+        code: "conflict",
+        message:
+          "Publish queue target snapshots failed integrity validation for the target workspace. Reload and try again.",
+      };
+    }
+    const attemptRows = db
+      .prepare(
+        `SELECT ${PUBLISH_ATTEMPT_COLUMNS} FROM publish_attempts WHERE workspace_id = ? ORDER BY created_at DESC, id ASC`,
+      )
+      .all(workspaceId) as unknown as PublishAttemptRow[];
+    const receiptRows = db
+      .prepare(
+        `SELECT ${PUBLISH_RECEIPT_COLUMNS} FROM publish_receipts WHERE workspace_id = ? ORDER BY created_at DESC, id ASC`,
+      )
+      .all(workspaceId) as unknown as PublishReceiptRow[];
+    const eventRows = db
+      .prepare(
+        `SELECT ${PUBLISH_EVENT_COLUMNS} FROM publish_events WHERE workspace_id = ? ORDER BY occurred_at DESC, id ASC`,
+      )
+      .all(workspaceId) as unknown as PublishEventRow[];
+    const attempts: PublishAttempt[] = [];
+    const attemptsById = new Map<string, PublishAttempt>();
+    const attemptsByIdempotencyKey = new Map<string, PublishAttempt>();
+    for (const row of attemptRows) {
+      const attempt = rowToPublishAttempt(row);
+      if (attempt === null || attempt.workspaceId !== workspaceId) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Stored publish attempt row failed integrity validation for the target workspace.",
+        };
+      }
+      if (attemptsById.has(attempt.id) || attemptsByIdempotencyKey.has(attempt.idempotencyKey)) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Duplicate publish attempt identifier or idempotency key in the target workspace.",
+        };
+      }
+      const target = targetData.targetsById.get(attempt.targetId);
+      if (
+        target === undefined ||
+        target.workspaceId !== workspaceId ||
+        target.channel !== attempt.channel ||
+        target.format !== attempt.format
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored publish attempt target does not match the target workspace.",
+        };
+      }
+      if (
+        target.status === "approved" &&
+        target.revision === attempt.targetRevision &&
+        target.bindingSha256 === attempt.bindingSha256 &&
+        (target.title !== attempt.title || target.account !== attempt.account)
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Stored publish attempt metadata does not match its approved target revision snapshot.",
+        };
+      }
+      const approvalAnchor = [...targetData.approvalsById.values()].some(
+        (approval) =>
+          approval.workspaceId === workspaceId &&
+          approval.targetId === attempt.targetId &&
+          approval.targetRevision === attempt.targetRevision &&
+          approval.bindingSha256 === attempt.bindingSha256,
+      );
+      if (!approvalAnchor) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Stored publish attempt is not anchored to an approved target revision snapshot.",
+        };
+      }
+      attempts.push(attempt);
+      attemptsById.set(attempt.id, attempt);
+      attemptsByIdempotencyKey.set(attempt.idempotencyKey, attempt);
+    }
+    const receipts: PublishReceipt[] = [];
+    const receiptsById = new Map<string, PublishReceipt>();
+    const receiptsByAttemptId = new Map<string, PublishReceipt>();
+    const receiptsByReconciliationKey = new Map<string, PublishReceipt>();
+    for (const row of receiptRows) {
+      const receipt = rowToPublishReceipt(row);
+      if (receipt === null || receipt.workspaceId !== workspaceId) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Stored publish receipt row failed integrity validation for the target workspace.",
+        };
+      }
+      if (
+        receiptsById.has(receipt.id) ||
+        receiptsByAttemptId.has(receipt.attemptId) ||
+        (receipt.reconciliationIdempotencyKey !== null &&
+          receiptsByReconciliationKey.has(receipt.reconciliationIdempotencyKey))
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Duplicate publish receipt identifier or idempotency key in the target workspace.",
+        };
+      }
+      const attempt = attemptsById.get(receipt.attemptId);
+      if (
+        attempt === undefined ||
+        attempt.workspaceId !== workspaceId ||
+        receipt.targetId !== attempt.targetId ||
+        receipt.targetRevision !== attempt.targetRevision ||
+        receipt.bindingSha256 !== attempt.bindingSha256 ||
+        receipt.channel !== attempt.channel ||
+        receipt.format !== attempt.format ||
+        receipt.title !== attempt.title ||
+        receipt.account !== attempt.account ||
+        receipt.idempotencyKey !== attempt.idempotencyKey ||
+        receipt.createdAt !== attempt.createdAt
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Stored publish receipt does not match its attempt snapshot in the target workspace.",
+        };
+      }
+      const expectedStatus = publishAttemptStatusForOutcome(receipt.outcome);
+      if (attempt.status !== expectedStatus) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored publish attempt status does not match its receipt outcome.",
+        };
+      }
+      if (receipt.reconciledFromUnknown) {
+        if (
+          attempt.revision !== 2 ||
+          attempt.updatedAt !== receipt.updatedAt ||
+          attempt.updatedAt !== receipt.reconciledAt
+        ) {
+          return {
+            ok: false,
+            code: "conflict",
+            message: "Stored reconciled publish receipt does not match its attempt revision.",
+          };
+        }
+      } else if (
+        attempt.revision !== 1 ||
+        attempt.updatedAt !== attempt.createdAt ||
+        receipt.updatedAt !== receipt.createdAt
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored unreconciled publish attempt revision or timestamp is inconsistent.",
+        };
+      }
+      receipts.push(receipt);
+      receiptsById.set(receipt.id, receipt);
+      receiptsByAttemptId.set(receipt.attemptId, receipt);
+      if (receipt.reconciliationIdempotencyKey !== null) {
+        receiptsByReconciliationKey.set(receipt.reconciliationIdempotencyKey, receipt);
+      }
+    }
+    if (receipts.length !== attempts.length) {
+      return {
+        ok: false,
+        code: "conflict",
+        message:
+          "Every publish attempt must have exactly one durable receipt in the target workspace.",
+      };
+    }
+    const attemptGroups = new Map<string, PublishAttempt[]>();
+    for (const attempt of attempts) {
+      const key = `${attempt.targetId}|${attempt.targetRevision}`;
+      const group = attemptGroups.get(key);
+      if (group === undefined) attemptGroups.set(key, [attempt]);
+      else group.push(attempt);
+    }
+    for (const group of attemptGroups.values()) {
+      const sorted = [...group].sort((left, right) => left.attemptNumber - right.attemptNumber);
+      for (const [index, attempt] of sorted.entries()) {
+        const expectedNumber = index + 1;
+        if (attempt.attemptNumber !== expectedNumber || expectedNumber > PUBLISH_MAX_ATTEMPTS) {
+          return {
+            ok: false,
+            code: "conflict",
+            message:
+              "Stored publish attempt numbers are not contiguous and bounded for the target revision.",
+          };
+        }
+        const reference = sorted[0];
+        if (
+          reference === undefined ||
+          attempt.channel !== reference.channel ||
+          attempt.format !== reference.format ||
+          attempt.title !== reference.title ||
+          attempt.account !== reference.account ||
+          attempt.bindingSha256 !== reference.bindingSha256
+        ) {
+          return {
+            ok: false,
+            code: "conflict",
+            message:
+              "Stored publish attempts for one target revision disagree on snapshot metadata.",
+          };
+        }
+        if (expectedNumber === 1) {
+          if (attempt.parentAttemptId !== null) {
+            return {
+              ok: false,
+              code: "conflict",
+              message: "Initial publish attempt must not reference a parent attempt.",
+            };
+          }
+          continue;
+        }
+        const parent = sorted[index - 1];
+        const parentReceipt = parent === undefined ? undefined : receiptsByAttemptId.get(parent.id);
+        if (
+          parent === undefined ||
+          parentReceipt === undefined ||
+          attempt.parentAttemptId !== parent.id ||
+          parent.status !== "failed" ||
+          parentReceipt.outcome !== "failed" ||
+          Date.parse(attempt.createdAt) < Date.parse(parent.createdAt) ||
+          Date.parse(attempt.createdAt) < Date.parse(parent.updatedAt) ||
+          (parentReceipt.reconciledFromUnknown &&
+            (parentReceipt.reconciledAt === null ||
+              Date.parse(attempt.createdAt) < Date.parse(parentReceipt.reconciledAt)))
+        ) {
+          return {
+            ok: false,
+            code: "conflict",
+            message:
+              "Stored publish retry is not linked to a settled failed prior attempt of the same target revision.",
+          };
+        }
+      }
+    }
+    const events: PublishEvent[] = [];
+    const eventsById = new Map<string, PublishEvent>();
+    const eventsByAttemptId = new Map<string, Map<PublishEventKind, PublishEvent>>();
+    for (const row of eventRows) {
+      const event = rowToPublishEvent(row);
+      if (event === null || event.workspaceId !== workspaceId || eventsById.has(event.id)) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored publish event failed integrity validation for the target workspace.",
+        };
+      }
+      const attempt = attemptsById.get(event.attemptId);
+      if (
+        attempt === undefined ||
+        attempt.workspaceId !== workspaceId ||
+        attempt.targetId !== event.targetId
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Stored publish event references a missing attempt or target in the target workspace.",
+        };
+      }
+      const byKind = eventsByAttemptId.get(event.attemptId) ?? new Map();
+      if (byKind.has(event.kind)) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored publish event duplicates an attempt lifecycle event.",
+        };
+      }
+      byKind.set(event.kind, event);
+      eventsByAttemptId.set(event.attemptId, byKind);
+      events.push(event);
+      eventsById.set(event.id, event);
+    }
+    for (const attempt of attempts) {
+      const receipt = receiptsByAttemptId.get(attempt.id);
+      if (receipt === undefined) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored publish attempt is missing its receipt in the target workspace.",
+        };
+      }
+      const byKind = eventsByAttemptId.get(attempt.id);
+      const creationKind: PublishEventKind =
+        attempt.attemptNumber === 1 ? "attempt-claimed" : "attempt-retried";
+      const initialOutcome: PublishOutcome = receipt.reconciledFromUnknown
+        ? "unknown"
+        : receipt.outcome;
+      const expectedEventCount = receipt.reconciledFromUnknown ? 3 : 2;
+      const claimed = byKind?.get(creationKind);
+      const recorded = byKind?.get("receipt-recorded");
+      const reconciled = byKind?.get("receipt-reconciled");
+      if (
+        byKind === undefined ||
+        byKind.size !== expectedEventCount ||
+        claimed === undefined ||
+        claimed.outcome !== initialOutcome ||
+        claimed.occurredAt !== attempt.createdAt ||
+        recorded === undefined ||
+        recorded.outcome !== initialOutcome ||
+        recorded.occurredAt !== receipt.createdAt
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored publish attempt lifecycle events are incomplete or inconsistent.",
+        };
+      }
+      if (receipt.reconciledFromUnknown) {
+        if (
+          reconciled === undefined ||
+          receipt.reconciledAt === null ||
+          reconciled.outcome !== receipt.outcome ||
+          reconciled.occurredAt !== receipt.reconciledAt
+        ) {
+          return {
+            ok: false,
+            code: "conflict",
+            message: "Stored publish reconciliation event does not match its receipt.",
+          };
+        }
+      } else if (reconciled !== undefined) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored publish receipt has an unexpected reconciliation event.",
+        };
+      }
+    }
+    return {
+      ok: true,
+      attempts,
+      receipts,
+      events,
+      attemptsById,
+      attemptsByIdempotencyKey,
+      receiptsById,
+      receiptsByAttemptId,
+      receiptsByReconciliationKey,
+    };
+  } catch {
+    return {
+      ok: false,
+      code: "conflict",
+      message: "Stored publish queue rows could not be validated for the target workspace.",
+    };
+  }
+}
+
+export type StudioQueueStudioResult =
+  | {
+      readonly ok: true;
+      readonly attempts: PublishAttempt[];
+      readonly receipts: PublishReceipt[];
+      readonly events: PublishEvent[];
+      readonly analytics: PublishAnalytics;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "invalid" | "conflict";
+      readonly message: string;
+      readonly issues?: readonly string[];
+    };
+
+export type StudioQueueMutationResult =
+  | {
+      readonly ok: true;
+      readonly applied: boolean;
+      readonly attempt: PublishAttempt;
+      readonly receipt: PublishReceipt;
+      readonly attempts: PublishAttempt[];
+      readonly receipts: PublishReceipt[];
+      readonly events: PublishEvent[];
+      readonly analytics: PublishAnalytics;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "invalid" | "conflict";
+      readonly message: string;
+      readonly issues?: readonly string[];
+    };
+
+function queueFailure(
+  message: string,
+  code: "invalid" | "conflict" = "conflict",
+): { readonly ok: false; readonly code: "invalid" | "conflict"; readonly message: string } {
+  return { ok: false, code, message };
+}
+
+function queueResultFromData(
+  workspaceId: WorkspaceId,
+  data: Extract<ValidatedQueueData, { readonly ok: true }>,
+  nowIso: string,
+): StudioQueueStudioResult {
+  return {
+    ok: true,
+    attempts: data.attempts,
+    receipts: data.receipts,
+    events: data.events,
+    analytics: computePublishAnalytics(
+      workspaceId,
+      data.attempts,
+      data.receipts,
+      data.events,
+      nowIso,
+    ),
+  };
+}
+
+export function getStudioQueueStudioData(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  nowIso: string,
+): StudioQueueStudioResult {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return queueFailure("Local Studio publish queue is busy. Reload and try again.");
+  }
+  try {
+    const data = loadValidatedQueueData(db, workspaceId);
+    if (!data.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(data.message);
+    }
+    const result = queueResultFromData(workspaceId, data, nowIso);
+    db.exec("COMMIT");
+    return result;
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return queueFailure("Local Studio publish queue could not be read. Reload and try again.");
+  }
+}
+
+function publishTargetPreconditionFailure(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  targetData: Extract<ValidatedTargetData, { readonly ok: true }>,
+  targetId: string,
+  expectedRevision: number,
+  expectedBindingSha256: string,
+  nowIso: string,
+):
+  | { readonly ok: true; readonly target: ReviewTarget }
+  | {
+      readonly ok: false;
+      readonly code: "conflict";
+      readonly message: string;
+    } {
+  const target = targetData.targetsById.get(targetId);
+  if (
+    target === undefined ||
+    target.workspaceId !== workspaceId ||
+    target.status !== "approved" ||
+    target.revision !== expectedRevision ||
+    target.bindingSha256 !== expectedBindingSha256 ||
+    target.approvalId === null
+  ) {
+    return {
+      ok: false,
+      code: "conflict",
+      message:
+        "Publish target was not found in the target workspace, is not approved, or has a stale revision or snapshot binding. Reload and try again.",
+    };
+  }
+  const approval = targetData.approvalsById.get(target.approvalId);
+  if (
+    approval === undefined ||
+    approval.status !== "approved" ||
+    approval.targetId !== target.id ||
+    approval.targetRevision !== target.revision ||
+    approval.bindingSha256 !== target.bindingSha256 ||
+    approval.approvedAt !== target.approvedAt
+  ) {
+    return {
+      ok: false,
+      code: "conflict",
+      message:
+        "Publish target approval binding is no longer current for the target workspace. Reload and try again.",
+    };
+  }
+  if (targetCurrentSnapshotReason(db, workspaceId, target) !== null) {
+    return {
+      ok: false,
+      code: "conflict",
+      message:
+        "Publish target snapshot is no longer current for its render job, draft, brand, channel, or media artifact. Create and approve a fresh target.",
+    };
+  }
+  if (Date.parse(target.scheduledAt) > Date.parse(nowIso)) {
+    return {
+      ok: false,
+      code: "conflict",
+      message:
+        "Publish target KST slot is not due yet for simulated queue processing. Reload after the scheduled slot passes.",
+    };
+  }
+  return { ok: true, target };
+}
+
+function publishEventMessage(
+  kind: PublishEventKind,
+  attemptNumber: number,
+  outcome: PublishOutcome,
+  reference: string | null,
+): string {
+  if (kind === "attempt-claimed") {
+    return `Simulated publish claim for attempt ${attemptNumber} recorded outcome ${outcome}.`;
+  }
+  if (kind === "attempt-retried") {
+    return `Simulated bounded publish retry attempt ${attemptNumber} recorded outcome ${outcome}.`;
+  }
+  if (kind === "receipt-recorded") {
+    return `Simulated receipt ${reference ?? ""} recorded outcome ${outcome} (offline only).`.replace(
+      "  ",
+      " ",
+    );
+  }
+  return `Simulated unknown receipt reconciled to outcome ${outcome} (offline only).`;
+}
+
+function insertPublishAttemptRow(db: DatabaseSync, attempt: PublishAttempt): boolean {
+  const result = db
+    .prepare(
+      `INSERT INTO publish_attempts (
+         id, workspace_id, target_id, parent_attempt_id, target_revision, binding_sha256,
+         channel, format, title, account, idempotency_key, attempt_number, status,
+         simulated_only, revision, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+    )
+    .run(
+      attempt.id,
+      attempt.workspaceId,
+      attempt.targetId,
+      attempt.parentAttemptId,
+      attempt.targetRevision,
+      attempt.bindingSha256,
+      attempt.channel,
+      attempt.format,
+      attempt.title,
+      attempt.account,
+      attempt.idempotencyKey,
+      attempt.attemptNumber,
+      attempt.status,
+      attempt.revision,
+      attempt.createdAt,
+      attempt.updatedAt,
+    );
+  return Number(result.changes) === 1;
+}
+
+function insertPublishReceiptRow(db: DatabaseSync, receipt: PublishReceipt): boolean {
+  const result = db
+    .prepare(
+      `INSERT INTO publish_receipts (
+         id, workspace_id, attempt_id, target_id, target_revision, binding_sha256,
+         channel, format, title, account, idempotency_key, outcome, retryable,
+         simulated_only, reference, message, reconciled_from_unknown, reconciled_at,
+         reconciliation_idempotency_key, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      receipt.id,
+      receipt.workspaceId,
+      receipt.attemptId,
+      receipt.targetId,
+      receipt.targetRevision,
+      receipt.bindingSha256,
+      receipt.channel,
+      receipt.format,
+      receipt.title,
+      receipt.account,
+      receipt.idempotencyKey,
+      receipt.outcome,
+      receipt.retryable ? 1 : 0,
+      receipt.reference,
+      receipt.message,
+      receipt.reconciledFromUnknown ? 1 : 0,
+      receipt.reconciledAt,
+      receipt.reconciliationIdempotencyKey,
+      receipt.createdAt,
+      receipt.updatedAt,
+    );
+  return Number(result.changes) === 1;
+}
+
+function insertPublishEventRow(db: DatabaseSync, event: PublishEvent): boolean {
+  const result = db
+    .prepare(
+      `INSERT INTO publish_events (
+         id, workspace_id, attempt_id, target_id, kind, outcome, message, occurred_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      event.id,
+      event.workspaceId,
+      event.attemptId,
+      event.targetId,
+      event.kind,
+      event.outcome,
+      event.message,
+      event.occurredAt,
+    );
+  return Number(result.changes) === 1;
+}
+
+function makePublishAttempt(input: {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly target: ReviewTarget;
+  readonly parentAttemptId: string | null;
+  readonly attemptNumber: number;
+  readonly idempotencyKey: string;
+  readonly outcome: PublishOutcome;
+  readonly createdAt: string;
+}): PublishAttempt {
+  return {
+    id: input.id,
+    workspaceId: input.workspaceId,
+    targetId: input.target.id,
+    parentAttemptId: input.parentAttemptId,
+    targetRevision: input.target.revision,
+    bindingSha256: input.target.bindingSha256,
+    channel: input.target.channel,
+    format: input.target.format,
+    title: input.target.title,
+    account: input.target.account,
+    idempotencyKey: input.idempotencyKey,
+    attemptNumber: input.attemptNumber,
+    status: publishAttemptStatusForOutcome(input.outcome),
+    simulatedOnly: true,
+    revision: 1,
+    createdAt: input.createdAt,
+    updatedAt: input.createdAt,
+  };
+}
+
+function makePublishReceipt(input: {
+  readonly id: string;
+  readonly attempt: PublishAttempt;
+  readonly idempotencyKey: string;
+  readonly outcome: PublishOutcome;
+  readonly createdAt: string;
+}): PublishReceipt {
+  const reference = `sim_${randomUUID()}`;
+  const message = `Simulated offline publish receipt outcome ${input.outcome} for attempt ${input.attempt.attemptNumber}.`;
+  return {
+    id: input.id,
+    workspaceId: input.attempt.workspaceId,
+    attemptId: input.attempt.id,
+    targetId: input.attempt.targetId,
+    targetRevision: input.attempt.targetRevision,
+    bindingSha256: input.attempt.bindingSha256,
+    channel: input.attempt.channel,
+    format: input.attempt.format,
+    title: input.attempt.title,
+    account: input.attempt.account,
+    idempotencyKey: input.idempotencyKey,
+    outcome: input.outcome,
+    retryable: input.outcome === "failed",
+    simulatedOnly: true,
+    reference,
+    message,
+    reconciledFromUnknown: false,
+    reconciledAt: null,
+    reconciliationIdempotencyKey: null,
+    createdAt: input.createdAt,
+    updatedAt: input.createdAt,
+  };
+}
+
+function makePublishCreationEvents(input: {
+  readonly attempt: PublishAttempt;
+  readonly receipt: PublishReceipt;
+}): PublishEvent[] {
+  const creationKind: PublishEventKind =
+    input.attempt.attemptNumber === 1 ? "attempt-claimed" : "attempt-retried";
+  return [
+    {
+      id: `evt_${randomUUID()}`,
+      workspaceId: input.attempt.workspaceId,
+      attemptId: input.attempt.id,
+      targetId: input.attempt.targetId,
+      kind: creationKind,
+      outcome: input.receipt.outcome,
+      message: publishEventMessage(
+        creationKind,
+        input.attempt.attemptNumber,
+        input.receipt.outcome,
+        null,
+      ),
+      occurredAt: input.attempt.createdAt,
+    },
+    {
+      id: `evt_${randomUUID()}`,
+      workspaceId: input.attempt.workspaceId,
+      attemptId: input.attempt.id,
+      targetId: input.attempt.targetId,
+      kind: "receipt-recorded",
+      outcome: input.receipt.outcome,
+      message: publishEventMessage(
+        "receipt-recorded",
+        input.attempt.attemptNumber,
+        input.receipt.outcome,
+        input.receipt.reference,
+      ),
+      occurredAt: input.receipt.createdAt,
+    },
+  ];
+}
+
+interface QueueMutationSnapshot {
+  readonly attempt: PublishAttempt;
+  readonly receipt: PublishReceipt;
+}
+
+function queueMutationResult(
+  workspaceId: WorkspaceId,
+  data: Extract<ValidatedQueueData, { readonly ok: true }>,
+  mutation: QueueMutationSnapshot,
+  applied: boolean,
+  nowIso: string,
+): StudioQueueMutationResult {
+  return {
+    ok: true,
+    applied,
+    attempt: mutation.attempt,
+    receipt: mutation.receipt,
+    attempts: data.attempts,
+    receipts: data.receipts,
+    events: data.events,
+    analytics: computePublishAnalytics(
+      workspaceId,
+      data.attempts,
+      data.receipts,
+      data.events,
+      nowIso,
+    ),
+  };
+}
+
+export interface ClaimStudioPublishTargetInput {
+  readonly workspaceId: WorkspaceId;
+  readonly targetId: string;
+  readonly expectedRevision: number;
+  readonly confirmedBindingSha256: string;
+  readonly idempotencyKey: string;
+  readonly simulatedOutcome?: PublishOutcome;
+  readonly nowIso: string;
+}
+
+export function claimStudioPublishTarget(
+  db: DatabaseSync,
+  claim: ClaimStudioPublishTargetInput,
+): StudioQueueMutationResult {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return queueFailure("Local Studio publish queue is busy. Reload and try again.");
+  }
+  try {
+    const initial = loadValidatedQueueData(db, claim.workspaceId);
+    if (!initial.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(initial.message);
+    }
+    const existing = initial.attemptsByIdempotencyKey.get(claim.idempotencyKey);
+    if (existing !== undefined) {
+      const existingReceipt = initial.receiptsByAttemptId.get(existing.id);
+      if (existingReceipt === undefined) {
+        db.exec("ROLLBACK");
+        return queueFailure("Stored publish attempt is missing its durable receipt.");
+      }
+      const requestedOutcome =
+        claim.simulatedOutcome ?? publishDefaultOutcomeForChannel(existing.channel);
+      const initialOutcome = existingReceipt.reconciledFromUnknown
+        ? "unknown"
+        : existingReceipt.outcome;
+      if (
+        existing.attemptNumber !== 1 ||
+        existing.parentAttemptId !== null ||
+        existing.targetId !== claim.targetId ||
+        existing.targetRevision !== claim.expectedRevision ||
+        existing.bindingSha256 !== claim.confirmedBindingSha256 ||
+        requestedOutcome !== initialOutcome
+      ) {
+        db.exec("ROLLBACK");
+        return queueFailure(
+          "Publish idempotency key was already used for a different claim request. Reload and try again.",
+        );
+      }
+      const replay = queueMutationResult(
+        claim.workspaceId,
+        initial,
+        { attempt: existing, receipt: existingReceipt },
+        false,
+        claim.nowIso,
+      );
+      db.exec("COMMIT");
+      return replay;
+    }
+    const targetData = loadValidatedTargetData(db, claim.workspaceId);
+    if (!targetData.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(targetData.message);
+    }
+    const precondition = publishTargetPreconditionFailure(
+      db,
+      claim.workspaceId,
+      targetData,
+      claim.targetId,
+      claim.expectedRevision,
+      claim.confirmedBindingSha256,
+      claim.nowIso,
+    );
+    if (!precondition.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(precondition.message);
+    }
+    const duplicateRevision = initial.attempts.some(
+      (attempt) =>
+        attempt.targetId === claim.targetId && attempt.targetRevision === claim.expectedRevision,
+    );
+    if (duplicateRevision) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "This approved target revision already has a durable publish attempt. Use the bounded retry or reconciliation flow instead.",
+      );
+    }
+    const outcome =
+      claim.simulatedOutcome ?? publishDefaultOutcomeForChannel(precondition.target.channel);
+    const attempt = makePublishAttempt({
+      id: `att_${randomUUID()}`,
+      workspaceId: claim.workspaceId,
+      target: precondition.target,
+      parentAttemptId: null,
+      attemptNumber: 1,
+      idempotencyKey: claim.idempotencyKey,
+      outcome,
+      createdAt: claim.nowIso,
+    });
+    const receipt = makePublishReceipt({
+      id: `rcp_${randomUUID()}`,
+      attempt,
+      idempotencyKey: claim.idempotencyKey,
+      outcome,
+      createdAt: claim.nowIso,
+    });
+    const events = makePublishCreationEvents({ attempt, receipt });
+    if (
+      !insertPublishAttemptRow(db, attempt) ||
+      !insertPublishReceiptRow(db, receipt) ||
+      !events.every((event) => insertPublishEventRow(db, event))
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Simulated publish claim conflicted with concurrent workspace state. Reload and try again.",
+      );
+    }
+    const finalData = loadValidatedQueueData(db, claim.workspaceId);
+    if (!finalData.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(finalData.message);
+    }
+    const storedAttempt = finalData.attemptsById.get(attempt.id);
+    const storedReceipt = finalData.receiptsByAttemptId.get(attempt.id);
+    if (storedAttempt === undefined || storedReceipt === undefined) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Simulated publish claim could not be read back for the target workspace.",
+      );
+    }
+    db.exec("COMMIT");
+    return queueMutationResult(
+      claim.workspaceId,
+      finalData,
+      { attempt: storedAttempt, receipt: storedReceipt },
+      true,
+      claim.nowIso,
+    );
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return queueFailure(
+      "Simulated publish claim conflicted with concurrent or damaged workspace state. Reload and try again.",
+    );
+  }
+}
+
+export interface RetryStudioPublishAttemptInput {
+  readonly workspaceId: WorkspaceId;
+  readonly attemptId: string;
+  readonly expectedAttemptRevision: number;
+  readonly idempotencyKey: string;
+  readonly simulatedOutcome?: PublishOutcome;
+  readonly nowIso: string;
+}
+
+export function retryStudioPublishAttempt(
+  db: DatabaseSync,
+  retry: RetryStudioPublishAttemptInput,
+): StudioQueueMutationResult {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return queueFailure("Local Studio publish queue is busy. Reload and try again.");
+  }
+  try {
+    const initial = loadValidatedQueueData(db, retry.workspaceId);
+    if (!initial.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(initial.message);
+    }
+    const existing = initial.attemptsByIdempotencyKey.get(retry.idempotencyKey);
+    if (existing !== undefined) {
+      const existingReceipt = initial.receiptsByAttemptId.get(existing.id);
+      const parent = initial.attemptsById.get(retry.attemptId);
+      const parentReceipt =
+        parent === undefined ? undefined : initial.receiptsByAttemptId.get(parent.id);
+      if (
+        existingReceipt === undefined ||
+        parent === undefined ||
+        parentReceipt === undefined ||
+        existing.attemptNumber < 2 ||
+        existing.attemptNumber > PUBLISH_MAX_ATTEMPTS ||
+        existing.attemptNumber !== parent.attemptNumber + 1 ||
+        existing.parentAttemptId !== retry.attemptId ||
+        parent.revision !== retry.expectedAttemptRevision ||
+        parent.status !== "failed" ||
+        parentReceipt.outcome !== "failed" ||
+        (parentReceipt.reconciledFromUnknown &&
+          (parentReceipt.reconciledAt === null ||
+            Date.parse(existing.createdAt) < Date.parse(parentReceipt.reconciledAt))) ||
+        existing.targetId !== parent.targetId ||
+        existing.targetRevision !== parent.targetRevision ||
+        existing.bindingSha256 !== parent.bindingSha256 ||
+        existing.channel !== parent.channel ||
+        existing.format !== parent.format ||
+        existing.title !== parent.title ||
+        existing.account !== parent.account ||
+        (retry.simulatedOutcome ?? publishDefaultOutcomeForChannel(existing.channel)) !==
+          (existingReceipt.reconciledFromUnknown ? "unknown" : existingReceipt.outcome)
+      ) {
+        db.exec("ROLLBACK");
+        return queueFailure(
+          "Publish idempotency key was already used for a different retry request. Reload and try again.",
+        );
+      }
+      const replay = queueMutationResult(
+        retry.workspaceId,
+        initial,
+        { attempt: existing, receipt: existingReceipt },
+        false,
+        retry.nowIso,
+      );
+      db.exec("COMMIT");
+      return replay;
+    }
+    const parent = initial.attemptsById.get(retry.attemptId);
+    const parentReceipt =
+      parent === undefined ? undefined : initial.receiptsByAttemptId.get(parent.id);
+    if (
+      parent === undefined ||
+      parentReceipt === undefined ||
+      parent.workspaceId !== retry.workspaceId
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Publish attempt was not found in the target workspace. Reload and try again.",
+      );
+    }
+    if (parent.revision !== retry.expectedAttemptRevision) {
+      db.exec("ROLLBACK");
+      return queueFailure("Publish attempt has a stale revision. Reload and try again.");
+    }
+    if (parent.status === "unknown" || parentReceipt.outcome === "unknown") {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Unknown publish receipt must be reconciled before any bounded retry is allowed.",
+      );
+    }
+    if (parent.status !== "failed" || parentReceipt.outcome !== "failed") {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Only a failed simulated publish attempt with a failed receipt can be retried.",
+      );
+    }
+    if (
+      parentReceipt.reconciledFromUnknown &&
+      (parentReceipt.reconciledAt === null ||
+        Date.parse(retry.nowIso) < Date.parse(parentReceipt.reconciledAt))
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Unknown publish receipt must be reconciled to a settled failed state before any bounded retry is allowed.",
+      );
+    }
+    if (parent.attemptNumber >= PUBLISH_MAX_ATTEMPTS) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        `Bounded retry limit reached: at most ${PUBLISH_MAX_ATTEMPTS} publish attempts are allowed for an approved target revision.`,
+      );
+    }
+    if (
+      initial.attempts.some((attempt) => attempt.parentAttemptId === parent.id) ||
+      initial.attempts.some(
+        (attempt) =>
+          attempt.targetId === parent.targetId &&
+          attempt.targetRevision === parent.targetRevision &&
+          attempt.attemptNumber > parent.attemptNumber,
+      )
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "A later publish attempt already exists for this approved target revision. Reload and try again.",
+      );
+    }
+    const targetData = loadValidatedTargetData(db, retry.workspaceId);
+    if (!targetData.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(targetData.message);
+    }
+    const precondition = publishTargetPreconditionFailure(
+      db,
+      retry.workspaceId,
+      targetData,
+      parent.targetId,
+      parent.targetRevision,
+      parent.bindingSha256,
+      retry.nowIso,
+    );
+    if (!precondition.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(precondition.message);
+    }
+    if (
+      precondition.target.title !== parent.title ||
+      precondition.target.account !== parent.account ||
+      precondition.target.channel !== parent.channel ||
+      precondition.target.format !== parent.format ||
+      precondition.target.revision !== parent.targetRevision ||
+      precondition.target.bindingSha256 !== parent.bindingSha256
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Publish target snapshot metadata no longer matches the retried attempt snapshot.",
+      );
+    }
+    const outcome =
+      retry.simulatedOutcome ?? publishDefaultOutcomeForChannel(precondition.target.channel);
+    const attempt = makePublishAttempt({
+      id: `att_${randomUUID()}`,
+      workspaceId: retry.workspaceId,
+      target: precondition.target,
+      parentAttemptId: parent.id,
+      attemptNumber: parent.attemptNumber + 1,
+      idempotencyKey: retry.idempotencyKey,
+      outcome,
+      createdAt: retry.nowIso,
+    });
+    const receipt = makePublishReceipt({
+      id: `rcp_${randomUUID()}`,
+      attempt,
+      idempotencyKey: retry.idempotencyKey,
+      outcome,
+      createdAt: retry.nowIso,
+    });
+    const events = makePublishCreationEvents({ attempt, receipt });
+    if (
+      !insertPublishAttemptRow(db, attempt) ||
+      !insertPublishReceiptRow(db, receipt) ||
+      !events.every((event) => insertPublishEventRow(db, event))
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Simulated publish retry conflicted with concurrent workspace state. Reload and try again.",
+      );
+    }
+    const finalData = loadValidatedQueueData(db, retry.workspaceId);
+    if (!finalData.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(finalData.message);
+    }
+    const storedAttempt = finalData.attemptsById.get(attempt.id);
+    const storedReceipt = finalData.receiptsByAttemptId.get(attempt.id);
+    if (storedAttempt === undefined || storedReceipt === undefined) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Simulated publish retry could not be read back for the target workspace.",
+      );
+    }
+    db.exec("COMMIT");
+    return queueMutationResult(
+      retry.workspaceId,
+      finalData,
+      { attempt: storedAttempt, receipt: storedReceipt },
+      true,
+      retry.nowIso,
+    );
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return queueFailure(
+      "Simulated publish retry conflicted with concurrent or damaged workspace state. Reload and try again.",
+    );
+  }
+}
+
+export interface ReconcileStudioPublishAttemptInput {
+  readonly workspaceId: WorkspaceId;
+  readonly attemptId: string;
+  readonly expectedAttemptRevision: number;
+  readonly idempotencyKey: string;
+  readonly resolvedOutcome: PublishResolutionOutcome;
+  readonly nowIso: string;
+}
+
+export function reconcileStudioPublishAttempt(
+  db: DatabaseSync,
+  reconcile: ReconcileStudioPublishAttemptInput,
+): StudioQueueMutationResult {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return queueFailure("Local Studio publish queue is busy. Reload and try again.");
+  }
+  try {
+    const initial = loadValidatedQueueData(db, reconcile.workspaceId);
+    if (!initial.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(initial.message);
+    }
+    const existingReceipt = initial.receiptsByReconciliationKey.get(reconcile.idempotencyKey);
+    if (existingReceipt !== undefined) {
+      const existingAttempt = initial.attemptsById.get(existingReceipt.attemptId);
+      if (
+        existingAttempt === undefined ||
+        !existingReceipt.reconciledFromUnknown ||
+        existingAttempt.revision !== 2 ||
+        reconcile.expectedAttemptRevision !== existingAttempt.revision - 1 ||
+        existingAttempt.workspaceId !== reconcile.workspaceId ||
+        existingReceipt.attemptId !== reconcile.attemptId ||
+        existingReceipt.outcome !== reconcile.resolvedOutcome ||
+        existingReceipt.title !== existingAttempt.title ||
+        existingReceipt.account !== existingAttempt.account ||
+        existingReceipt.channel !== existingAttempt.channel ||
+        existingReceipt.format !== existingAttempt.format
+      ) {
+        db.exec("ROLLBACK");
+        return queueFailure(
+          "Publish reconciliation idempotency key was already used for a different reconciliation request. Reload and try again.",
+        );
+      }
+      const replay = queueMutationResult(
+        reconcile.workspaceId,
+        initial,
+        { attempt: existingAttempt, receipt: existingReceipt },
+        false,
+        reconcile.nowIso,
+      );
+      db.exec("COMMIT");
+      return replay;
+    }
+    const attempt = initial.attemptsById.get(reconcile.attemptId);
+    const receipt = attempt === undefined ? undefined : initial.receiptsByAttemptId.get(attempt.id);
+    if (
+      attempt === undefined ||
+      receipt === undefined ||
+      attempt.workspaceId !== reconcile.workspaceId
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Publish attempt was not found in the target workspace. Reload and try again.",
+      );
+    }
+    if (reconcile.expectedAttemptRevision !== 1) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Publish attempt has an impossible reconciliation revision. Reload and try again.",
+      );
+    }
+    if (attempt.revision !== reconcile.expectedAttemptRevision) {
+      db.exec("ROLLBACK");
+      return queueFailure("Publish attempt has a stale revision. Reload and try again.");
+    }
+    if (attempt.status !== "unknown" || receipt.outcome !== "unknown") {
+      db.exec("ROLLBACK");
+      return queueFailure("Only an unknown simulated publish receipt can be reconciled.");
+    }
+    const targetData = loadValidatedTargetData(db, reconcile.workspaceId);
+    if (!targetData.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(targetData.message);
+    }
+    const precondition = publishTargetPreconditionFailure(
+      db,
+      reconcile.workspaceId,
+      targetData,
+      attempt.targetId,
+      attempt.targetRevision,
+      attempt.bindingSha256,
+      reconcile.nowIso,
+    );
+    if (!precondition.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(precondition.message);
+    }
+    if (
+      precondition.target.title !== attempt.title ||
+      precondition.target.account !== attempt.account ||
+      precondition.target.channel !== attempt.channel ||
+      precondition.target.format !== attempt.format ||
+      precondition.target.revision !== attempt.targetRevision ||
+      precondition.target.bindingSha256 !== attempt.bindingSha256
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Publish target snapshot metadata no longer matches the reconciled attempt snapshot.",
+      );
+    }
+    const status = publishAttemptStatusForOutcome(reconcile.resolvedOutcome);
+    const retryable = reconcile.resolvedOutcome === "failed" ? 1 : 0;
+    const receiptUpdate = db
+      .prepare(
+        `UPDATE publish_receipts
+         SET outcome = ?, retryable = ?, reconciled_from_unknown = 1, reconciled_at = ?,
+             reconciliation_idempotency_key = ?, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND outcome = 'unknown'
+           AND reconciled_from_unknown = 0`,
+      )
+      .run(
+        reconcile.resolvedOutcome,
+        retryable,
+        reconcile.nowIso,
+        reconcile.idempotencyKey,
+        reconcile.nowIso,
+        reconcile.workspaceId,
+        receipt.id,
+      );
+    const attemptUpdate = db
+      .prepare(
+        `UPDATE publish_attempts
+         SET status = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND revision = ? AND status = 'unknown'`,
+      )
+      .run(
+        status,
+        reconcile.nowIso,
+        reconcile.workspaceId,
+        attempt.id,
+        reconcile.expectedAttemptRevision,
+      );
+    const reconcileEvent: PublishEvent = {
+      id: `evt_${randomUUID()}`,
+      workspaceId: reconcile.workspaceId,
+      attemptId: attempt.id,
+      targetId: attempt.targetId,
+      kind: "receipt-reconciled",
+      outcome: reconcile.resolvedOutcome,
+      message: publishEventMessage(
+        "receipt-reconciled",
+        attempt.attemptNumber,
+        reconcile.resolvedOutcome,
+        null,
+      ),
+      occurredAt: reconcile.nowIso,
+    };
+    if (
+      Number(receiptUpdate.changes) !== 1 ||
+      Number(attemptUpdate.changes) !== 1 ||
+      !insertPublishEventRow(db, reconcileEvent)
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Simulated publish reconciliation conflicted with concurrent workspace state. Reload and try again.",
+      );
+    }
+    const finalData = loadValidatedQueueData(db, reconcile.workspaceId);
+    if (!finalData.ok) {
+      db.exec("ROLLBACK");
+      return queueFailure(finalData.message);
+    }
+    const storedAttempt = finalData.attemptsById.get(attempt.id);
+    const storedReceipt = finalData.receiptsByAttemptId.get(attempt.id);
+    if (storedAttempt === undefined || storedReceipt === undefined) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Simulated publish reconciliation could not be read back for the target workspace.",
+      );
+    }
+    db.exec("COMMIT");
+    return queueMutationResult(
+      reconcile.workspaceId,
+      finalData,
+      { attempt: storedAttempt, receipt: storedReceipt },
+      true,
+      reconcile.nowIso,
+    );
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return queueFailure(
+      "Simulated publish reconciliation conflicted with concurrent or damaged workspace state. Reload and try again.",
     );
   }
 }

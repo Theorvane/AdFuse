@@ -10,6 +10,7 @@ import type {
   WorkspaceSettings,
 } from "../../../src/studio.ts";
 import { costWriteSnapshot } from "../cost/cost-flow.ts";
+import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
 import { videoWriteSnapshot } from "../video/video-flow.ts";
 import { targetWriteSnapshot, trackTargetWrite } from "./target-writes.ts";
@@ -97,13 +98,15 @@ export function targetWriteSnapshotForOwner(
   const own = targetWriteSnapshot(client, workspaceId, excludeOwner);
   const videoWrites = videoWriteSnapshot(client, workspaceId, excludeOwner);
   const costWrites = costWriteSnapshot(client, workspaceId, excludeOwner);
+  const queueWrites = queueWriteSnapshot(client, workspaceId, excludeOwner);
   return {
     pending: new Set<Promise<void>>([
       ...own.pending,
       ...videoWrites.pending,
       ...costWrites.pending,
+      ...queueWrites.pending,
     ]),
-    version: own.version + videoWrites.version + costWrites.version,
+    version: own.version + videoWrites.version + costWrites.version + queueWrites.version,
   };
 }
 
