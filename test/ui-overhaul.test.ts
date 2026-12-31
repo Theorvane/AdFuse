@@ -13,8 +13,9 @@ const BRAND = "frontend/src/settings/BrandKit.tsx";
 const SETTINGS = "frontend/src/settings/Settings.tsx";
 const COMPOSER = "frontend/src/composer/Composer.tsx";
 const VIDEO = "frontend/src/video/VideoStudio.tsx";
+const COST = "frontend/src/cost/CostStudio.tsx";
 const SHELL_CSS = "frontend/src/shell.css";
-const ALL_VIEWS = [APP, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER, VIDEO];
+const ALL_VIEWS = [APP, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER, VIDEO, COST];
 
 describe("UI overhaul: DS cascade and calm shell geometry", () => {
   it("loads design-system styles before shell.css and never selects DS classes in shell.css", () => {
@@ -212,5 +213,46 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(source(VIDEO), /완료된 영상을 저장하지 못했습니다/);
     assert.match(source(VIDEO), /완료된 대체 PNG를 저장하지 못했습니다/);
     assert.match(source(VIDEO), /완료된 프레임을 저장하지 못했습니다/);
+    assert.match(
+      source("frontend/src/video/video-flow.ts"),
+      /완료된 내보내기와 프레임은 저장이 끝나면 자동으로 저장됩니다/,
+    );
+  });
+
+  it("renders the cost approval route with semantic tables, dl, labeled native meter, and one-use AlertDialog", () => {
+    const cost = source(COST);
+    const css = source(SHELL_CSS);
+    const app = source(APP);
+    assert.match(cost, /<table\b/);
+    assert.match(cost, /<caption>/);
+    assert.match(cost, /scope="col"/);
+    assert.match(cost, /scope="row"/);
+    assert.match(cost, /<dl\b/);
+    assert.match(cost, /<meter\b/);
+    assert.match(cost, /htmlFor="cost-budget-meter"/);
+    assert.match(cost, /id="cost-budget-meter"/);
+    assert.match(cost, /<AlertDialog>/);
+    assert.match(cost, /<AlertDialogTrigger asChild>/);
+    assert.match(cost, /<AlertDialogCancel/);
+    assert.match(cost, /<AlertDialogAction/);
+    assert.match(cost, /<Badge variant=/);
+    assert.match(cost, /onCloseAutoFocus/);
+    assert.match(cost, /focusCostTriggerOnClose/);
+    assert.match(cost, /restoreCostFocusIfUnclaimed/);
+    assert.match(cost, /href="#\/video"/);
+    assert.match(cost, /무료 경로 · 0 KRW · 항상 사용 가능/);
+    assert.match(cost, /aria-label="항목별 시뮬레이션 견적 표"/);
+    assert.match(cost, /aria-label="항목별 시뮬레이션 견적 표"/);
+    assert.match(cost, /aria-label="저장된 견적 이력 표"/);
+    assert.match(cost, /aria-label="예산 예약 사용 해제 원장 표"/);
+    assert.match(cost, /id="cost-approve-button"/);
+    assert.match(cost, /id="cost-budget-month"/);
+    assert.match(cost, /기준 월 \{budget\.month\}/);
+    assert.match(cost, /aria-pressed=\{selected\}/);
+    assert.equal(cost.includes("disabled={busy || selected}"), false);
+    assert.match(app, /\{ id: "cost", label: "비용 승인" \}/);
+    assert.match(app, /<CostStudio/);
+    assert.match(css, /\.cost-summary-list \{[^}]*grid-template-columns:/);
+    assert.match(css, /@media \(max-width: 680px\)[\s\S]*?\.cost-meta-list/);
   });
 });

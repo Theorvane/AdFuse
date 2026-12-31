@@ -132,6 +132,21 @@ function createControlledClient(): ControlledClient {
     getVideoArtifactContent() {
       throw new Error("Video methods are not used in config flow tests");
     },
+    getCostStudio() {
+      throw new Error("Cost methods are not used in this flow test");
+    },
+    createCostEstimate() {
+      throw new Error("Cost methods are not used in this flow test");
+    },
+    approveCostEstimate() {
+      throw new Error("Cost methods are not used in this flow test");
+    },
+    consumeCostApproval() {
+      throw new Error("Cost methods are not used in this flow test");
+    },
+    releaseCostApproval() {
+      throw new Error("Cost methods are not used in this flow test");
+    },
   };
   return { client, brandGets, settingsGets, brandSaves, settingsSaves, resets };
 }

@@ -181,6 +181,21 @@ function createControlledWrites(): ControlledWrites {
     getVideoArtifactContent() {
       throw new Error("Video methods are not used in cross-navigation tests");
     },
+    getCostStudio() {
+      throw new Error("Cost methods are not used in this flow test");
+    },
+    createCostEstimate() {
+      throw new Error("Cost methods are not used in this flow test");
+    },
+    approveCostEstimate() {
+      throw new Error("Cost methods are not used in this flow test");
+    },
+    consumeCostApproval() {
+      throw new Error("Cost methods are not used in this flow test");
+    },
+    releaseCostApproval() {
+      throw new Error("Cost methods are not used in this flow test");
+    },
   };
   return {
     client,
