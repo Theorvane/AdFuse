@@ -275,6 +275,7 @@ function analytics(overrides: Partial<PublishAnalytics> = {}): PublishAnalytics 
   return {
     workspaceId: "growth",
     generatedAt: NOW,
+    seriesBasis: "receipt-created-at-kst-date",
     totalAttempts: 1,
     totalReceipts: 1,
     totalRetries: 0,

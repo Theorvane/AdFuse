@@ -250,6 +250,12 @@ describe("StudioClient publish queue reads", () => {
       ["series outcome", (value) => (must(value.analytics.series[0]).outcomes.failed = 4)],
       ["workspace", (value) => (value.analytics.workspaceId = "launch")],
       ["generatedAt", (value) => (value.analytics.generatedAt = "not-a-timestamp")],
+      [
+        "series basis",
+        (value) => {
+          (value.analytics as { seriesBasis: string }).seriesBasis = "event-created-at-kst-date";
+        },
+      ],
       ["extra analytics key", (value) => Object.assign(value.analytics, { injected: true })],
     ];
     for (const [label, tamper] of cases) {
@@ -287,6 +293,24 @@ describe("StudioClient publish queue reads", () => {
         "receipt idempotency key mismatch",
         (value) => {
           must(value.receipts[0]).idempotencyKey = "idem_other_0001";
+        },
+      ],
+      [
+        "receipt title mismatch",
+        (value) => {
+          must(value.receipts[0]).title = "Mismatched receipt title";
+        },
+      ],
+      [
+        "attempt title mismatch",
+        (value) => {
+          must(value.attempts[0]).title = "Mismatched attempt title";
+        },
+      ],
+      [
+        "impossible attempt revision 99",
+        (value) => {
+          must(value.attempts[0]).revision = 99;
         },
       ],
       [
@@ -405,6 +429,44 @@ describe("StudioClient publish queue reads", () => {
       makeClient(responseFetch(() => ({ body: reversedParent })).fetch).getQueueStudio("growth"),
     );
 
+    const impossibleReconciledRevision = clone(data);
+    const reconciledAttemptRecord = must(
+      impossibleReconciledRevision.attempts.find((item) =>
+        impossibleReconciledRevision.receipts.some(
+          (receipt) => receipt.attemptId === item.id && receipt.reconciledFromUnknown,
+        ),
+      ),
+    );
+    reconciledAttemptRecord.revision = 99;
+    await expectUnexpected(
+      makeClient(
+        responseFetch(() => ({ body: impossibleReconciledRevision })).fetch,
+      ).getQueueStudio("growth"),
+      "impossible reconciled revision 99",
+    );
+
+    const preReconciliationRetry = clone(data);
+    const childAttempt = must(
+      preReconciliationRetry.attempts.find((item) => item.attemptNumber === 2),
+    );
+    const childReceipt = must(
+      preReconciliationRetry.receipts.find((item) => item.attemptId === childAttempt.id),
+    );
+    const earlier = "2027-01-02T04:59:00.000Z";
+    childAttempt.createdAt = earlier;
+    childAttempt.updatedAt = earlier;
+    childReceipt.createdAt = earlier;
+    childReceipt.updatedAt = earlier;
+    for (const item of preReconciliationRetry.events) {
+      if (item.attemptId === childAttempt.id) item.occurredAt = earlier;
+    }
+    await expectUnexpected(
+      makeClient(responseFetch(() => ({ body: preReconciliationRetry })).fetch).getQueueStudio(
+        "growth",
+      ),
+      "retry before reconciliation timestamp ordering",
+    );
+
     const missingReconcileKey = clone(data);
     const reconciledReceipt = must(
       missingReconcileKey.receipts.find((item) => item.reconciledFromUnknown),
@@ -474,6 +536,9 @@ describe("StudioClient publish queue mutations", () => {
         simulatedOutcome: "bad" as PublishOutcome,
       }),
     );
+    await expectInvalid(
+      client.retryPublishAttempt("growth", { ...validRetry, expectedAttemptRevision: 99 }),
+    );
     const validReconcile = {
       attemptId: "att_11111111-1111-4111-8111-111111111111",
       expectedAttemptRevision: 1,
@@ -496,6 +561,12 @@ describe("StudioClient publish queue mutations", () => {
       client.reconcilePublishAttempt("growth", {
         ...validReconcile,
         expectedAttemptRevision: 0,
+      }),
+    );
+    await expectInvalid(
+      client.reconcilePublishAttempt("growth", {
+        ...validReconcile,
+        expectedAttemptRevision: 99,
       }),
     );
     assert.equal(mock.calls.length, 0);
@@ -541,6 +612,10 @@ describe("StudioClient publish queue mutations", () => {
         },
       ],
       ["idempotency key", (value) => (value.attempt.idempotencyKey = "idem_other_123")],
+      ["attempt status", (value) => (value.attempt.status = "completed")],
+      ["attempt title", (value) => (value.attempt.title = "Tampered attempt title")],
+      ["attempt timestamp", (value) => (value.attempt.updatedAt = "2027-01-02T06:00:00.000Z")],
+      ["attempt revision 99", (value) => (value.attempt.revision = 99)],
       ["attempt number", (value) => (value.attempt.attemptNumber = 2)],
       ["parent attempt", (value) => (value.attempt.parentAttemptId = value.attempt.id)],
       ["outcome mismatch", (value) => (value.receipt.outcome = "published")],
@@ -636,10 +711,19 @@ describe("StudioClient publish queue mutations", () => {
       ["number", (value) => (value.attempt.attemptNumber = 3)],
       ["key", (value) => (value.attempt.idempotencyKey = "idem_client_retry_other")],
       ["outcome", (value) => (value.receipt.outcome = "failed")],
+      ["attempt status", (value) => (value.attempt.status = "failed")],
+      ["attempt title", (value) => (value.attempt.title = "Tampered retry title")],
+      ["attempt timestamp", (value) => (value.attempt.updatedAt = "2027-01-02T06:00:00.000Z")],
       [
         "applied revision",
         (value) => {
           value.attempt.revision = 2;
+        },
+      ],
+      [
+        "impossible revision",
+        (value) => {
+          value.attempt.revision = 99;
         },
       ],
     ];
@@ -718,6 +802,19 @@ describe("StudioClient publish queue mutations", () => {
         "reconciled timestamp",
         (value) => {
           value.receipt.reconciledAt = "2027-01-02T06:00:00.000Z";
+        },
+      ],
+      ["attempt title", (value) => (value.attempt.title = "Tampered recon title")],
+      [
+        "impossible revision",
+        (value) => {
+          value.attempt.revision = 99;
+        },
+      ],
+      [
+        "attempt timestamp",
+        (value) => {
+          value.attempt.updatedAt = "2027-01-02T06:00:00.000Z";
         },
       ],
     ];

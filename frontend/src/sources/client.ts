@@ -80,6 +80,7 @@ import {
   MAX_VIDEO_ARTIFACT_BYTES,
   type MediaAsset,
   type MediaAssetKind,
+  PUBLISH_ANALYTICS_SERIES_BASIS,
   PUBLISH_MAX_ATTEMPTS,
   PUBLISH_MESSAGE_MAX_LENGTH,
   type PublishAnalytics,
@@ -2011,7 +2012,13 @@ function parsePublishAnalytics(
   events: readonly PublishEvent[],
 ): PublishAnalytics | null {
   if (!isRecord(value) || !isWorkspaceId(value.workspaceId)) return null;
-  if (value.workspaceId !== workspaceId || !isCanonicalIsoTimestamp(value.generatedAt)) return null;
+  if (
+    value.workspaceId !== workspaceId ||
+    !isCanonicalIsoTimestamp(value.generatedAt) ||
+    value.seriesBasis !== PUBLISH_ANALYTICS_SERIES_BASIS
+  ) {
+    return null;
+  }
   const totalAttempts = parseNonNegativeCount(value.totalAttempts);
   const totalReceipts = parseNonNegativeCount(value.totalReceipts);
   const totalRetries = parseNonNegativeCount(value.totalRetries);
@@ -2099,6 +2106,7 @@ function parsePublishAnalytics(
   const analytics: PublishAnalytics = {
     workspaceId,
     generatedAt: value.generatedAt,
+    seriesBasis: PUBLISH_ANALYTICS_SERIES_BASIS,
     totalAttempts,
     totalReceipts,
     totalRetries,
@@ -2180,7 +2188,7 @@ function parseQueueStudioData(value: unknown, workspaceId: string): QueueStudioD
     }
     if (receipt.reconciledFromUnknown) {
       if (
-        attempt.revision < 2 ||
+        attempt.revision !== 2 ||
         attempt.updatedAt !== receipt.updatedAt ||
         attempt.updatedAt !== receipt.reconciledAt
       ) {
@@ -2237,7 +2245,11 @@ function parseQueueStudioData(value: unknown, workspaceId: string): QueueStudioD
         attempt.parentAttemptId !== parent.id ||
         parent.status !== "failed" ||
         parentReceipt.outcome !== "failed" ||
-        Date.parse(attempt.createdAt) < Date.parse(parent.createdAt)
+        Date.parse(attempt.createdAt) < Date.parse(parent.createdAt) ||
+        Date.parse(attempt.createdAt) < Date.parse(parent.updatedAt) ||
+        (parentReceipt.reconciledFromUnknown &&
+          (parentReceipt.reconciledAt === null ||
+            Date.parse(attempt.createdAt) < Date.parse(parentReceipt.reconciledAt)))
       ) {
         return null;
       }
@@ -3474,6 +3486,12 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         response.receipt.targetRevision !== response.attempt.targetRevision ||
         response.receipt.bindingSha256 !== response.attempt.bindingSha256 ||
         response.receipt.idempotencyKey !== input.idempotencyKey ||
+        response.attempt.status !== publishAttemptStatusForOutcome(response.receipt.outcome) ||
+        response.attempt.title !== response.receipt.title ||
+        response.attempt.account !== response.receipt.account ||
+        response.attempt.channel !== response.receipt.channel ||
+        response.attempt.format !== response.receipt.format ||
+        response.attempt.createdAt !== response.receipt.createdAt ||
         expectedOutcome !==
           (response.receipt.reconciledFromUnknown ? "unknown" : response.receipt.outcome) ||
         (response.applied &&
@@ -3488,6 +3506,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
       if (
         !isPublishAttemptId(input.attemptId) ||
         !isIncrementableRevision(input.expectedAttemptRevision) ||
+        input.expectedAttemptRevision > 2 ||
         !isPublishIdempotencyKey(input.idempotencyKey)
       ) {
         throw new StudioClientError("invalid", "Publish retry request is invalid.");
@@ -3532,6 +3551,10 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         parent.revision !== input.expectedAttemptRevision ||
         parent.status !== "failed" ||
         parentReceipt.outcome !== "failed" ||
+        (parentReceipt.reconciledFromUnknown &&
+          parentReceipt.reconciledAt !== null &&
+          Date.parse(response.attempt.createdAt) < Date.parse(parentReceipt.reconciledAt)) ||
+        Date.parse(response.attempt.createdAt) < Date.parse(parent.updatedAt) ||
         response.attempt.targetId !== parent.targetId ||
         response.attempt.targetRevision !== parent.targetRevision ||
         response.attempt.bindingSha256 !== parent.bindingSha256 ||
@@ -3542,6 +3565,14 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         response.attempt.attemptNumber !== parent.attemptNumber + 1 ||
         response.receipt.attemptId !== response.attempt.id ||
         response.receipt.idempotencyKey !== input.idempotencyKey ||
+        response.attempt.status !== publishAttemptStatusForOutcome(response.receipt.outcome) ||
+        response.attempt.title !== response.receipt.title ||
+        response.attempt.account !== response.receipt.account ||
+        response.attempt.channel !== response.receipt.channel ||
+        response.attempt.format !== response.receipt.format ||
+        response.attempt.createdAt !== response.receipt.createdAt ||
+        response.attempt.updatedAt !== response.receipt.updatedAt ||
+        response.attempt.revision !== (response.receipt.reconciledFromUnknown ? 2 : 1) ||
         expectedOutcome !==
           (response.receipt.reconciledFromUnknown ? "unknown" : response.receipt.outcome) ||
         (response.applied &&
@@ -3556,6 +3587,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
       if (
         !isPublishAttemptId(input.attemptId) ||
         !isIncrementableRevision(input.expectedAttemptRevision) ||
+        input.expectedAttemptRevision !== 1 ||
         !isPublishIdempotencyKey(input.idempotencyKey) ||
         !isPublishResolutionOutcome(input.resolvedOutcome)
       ) {
@@ -3588,7 +3620,13 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         response.receipt.reconciledAt !== response.receipt.updatedAt ||
         response.receipt.reconciledAt !== response.attempt.updatedAt ||
         response.attempt.status !== publishAttemptStatusForOutcome(input.resolvedOutcome) ||
-        response.attempt.revision !== input.expectedAttemptRevision + 1
+        response.attempt.revision !== 2 ||
+        response.attempt.revision !== input.expectedAttemptRevision + 1 ||
+        response.attempt.title !== response.receipt.title ||
+        response.attempt.account !== response.receipt.account ||
+        response.attempt.channel !== response.receipt.channel ||
+        response.attempt.format !== response.receipt.format ||
+        response.attempt.createdAt !== response.receipt.createdAt
       ) {
         throw unexpectedResponse();
       }

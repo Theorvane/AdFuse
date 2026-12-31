@@ -882,8 +882,9 @@ export function Analytics({ client, workspaceId, workspaceName }: AnalyticsProps
           {filteredPendingUnknown}건 · 업로드 {filteredOutcomeCounts.uploaded}건 · 게시{" "}
           {filteredOutcomeCounts.published}건 · 받은편지함 초안{" "}
           {filteredOutcomeCounts["inbox-draft"]}건 · 실패 {filteredOutcomeCounts.failed}건 · 미확인{" "}
-          {filteredOutcomeCounts.unknown}건. 모든 수치는 로컬 SQLite 영수증과 이벤트에서만 파생되며
-          외부 채널 지표가 아닙니다.
+          {filteredOutcomeCounts.unknown}건. 일자·시리즈 집계는 영수증 생성 시각의 KST
+          날짜(영수증일) 기준이며 조정·재시도 이벤트 발생일 기준이 아닙니다. 모든 수치는 로컬 SQLite
+          영수증과 이벤트에서만 파생되며 외부 채널 지표가 아닙니다.
         </p>
         <dl className="detail-list analytics-summary-list">
           <div className="detail-row">
@@ -915,10 +916,14 @@ export function Analytics({ client, workspaceId, workspaceName }: AnalyticsProps
       <section aria-labelledby="analytics-chart-title" className="flat-block analytics-chart-panel">
         <div className="flat-block-head">
           <h2 className="section-heading" id="analytics-chart-title">
-            KST 일자별 시리즈
+            KST 영수증 생성일별 시리즈
           </h2>
-          <span className="count-note">선택한 시리즈 합계 · {chartRows.length}일</span>
+          <span className="count-note">영수증 생성일(receipt day) 기준 · {chartRows.length}일</span>
         </div>
+        <p className="field-hint">
+          조정 이벤트가 다른 날짜에 발생해도 최종 outcome과 조정 건수는 영수증 생성일(KST)에
+          귀속됩니다. 이벤트 로그는 별도로 실제 이벤트 발생 시각을 표시합니다.
+        </p>
         {chartRows.length === 0 ? (
           <EmptyState
             description="선택한 시리즈 또는 채널 필터에 해당하는 로컬 영수증이 없습니다. 필터를 조정해 주세요."
@@ -950,11 +955,14 @@ export function Analytics({ client, workspaceId, workspaceName }: AnalyticsProps
           <h2 className="section-heading" id="analytics-table-title">
             정렬 가능한 데이터 표
           </h2>
-          <span className="count-note">KST 일자 · 채널별 로컬 영수증</span>
+          <span className="count-note">KST 영수증 생성일 · 채널별 로컬 영수증</span>
         </div>
         <div className="analytics-table-scroll">
           <table className="analytics-table">
-            <caption>KST 일자별 · 채널별 시뮬레이션 영수증 집계 표 (정렬 가능)</caption>
+            <caption>
+              KST 영수증 생성일 기준 · 채널별 시뮬레이션 영수증 집계 표 (정렬 가능; 조정 이벤트
+              발생일이 아닌 영수증 생성일 귀속)
+            </caption>
             <thead>
               <tr>
                 {renderSortHeader("date", "날짜 (KST)")}
@@ -1171,7 +1179,7 @@ export function Analytics({ client, workspaceId, workspaceName }: AnalyticsProps
       >
         <div className="flat-block-head">
           <h2 className="section-heading" id="analytics-events-title">
-            최근 로컬 이벤트 로그 (KST)
+            최근 로컬 이벤트 로그 (KST · 이벤트 발생 시각)
           </h2>
           <span className="count-note">표시 {Math.min(snapshot.events.length, 12)}건</span>
         </div>

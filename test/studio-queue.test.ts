@@ -868,6 +868,7 @@ describe("local analytics, locking and workspace isolation", () => {
     const analytics: PublishAnalytics = data.analytics;
     assert.equal(analytics.workspaceId, "growth");
     assert.equal(analytics.generatedAt, DUE_AT);
+    assert.equal(analytics.seriesBasis, "receipt-created-at-kst-date");
     assert.equal(analytics.totalAttempts, 2);
     assert.equal(analytics.totalReceipts, 2);
     assert.equal(analytics.totalRetries, 1);
@@ -981,5 +982,201 @@ describe("local analytics, locking and workspace isolation", () => {
     assert.equal(countRows(db, "publish_attempts"), 0);
     assert.equal(countRows(db, "publish_receipts"), 0);
     assert.equal(countRows(db, "publish_events"), 0);
+  });
+});
+
+describe("review regression invariants for queue receipts and reconciliation", () => {
+  it("replays the third bounded retry attempt idempotently without incrementing attempts", async (t: TestContext) => {
+    const fixture = await setup();
+    t.after(() => fixture.close());
+    fixture.setNow(DUE_AT);
+    const first = claim(fixture, "idem_third_retry_1", { simulatedOutcome: "failed" });
+    assert.equal(first.ok, true);
+    if (!first.ok) throw new Error("queue fixture operation failed");
+    const second = fixture.service.retryPublishAttempt("growth", {
+      attemptId: first.attempt.id,
+      expectedAttemptRevision: first.attempt.revision,
+      idempotencyKey: "idem_third_retry_2",
+      simulatedOutcome: "failed",
+    });
+    assert.equal(second.ok, true);
+    if (!second.ok) throw new Error("queue fixture operation failed");
+    const third = fixture.service.retryPublishAttempt("growth", {
+      attemptId: second.attempt.id,
+      expectedAttemptRevision: second.attempt.revision,
+      idempotencyKey: "idem_third_retry_3",
+      simulatedOutcome: "failed",
+    });
+    assert.equal(third.ok, true);
+    if (!third.ok) throw new Error("queue fixture operation failed");
+    assert.equal(third.attempt.attemptNumber, 3);
+    const replay = fixture.service.retryPublishAttempt("growth", {
+      attemptId: second.attempt.id,
+      expectedAttemptRevision: second.attempt.revision,
+      idempotencyKey: "idem_third_retry_3",
+      simulatedOutcome: "failed",
+    });
+    assert.equal(replay.ok, true);
+    if (!replay.ok) throw new Error("replay of third attempt must succeed");
+    assert.equal(replay.applied, false);
+    assert.equal(replay.attempt.id, third.attempt.id);
+    assert.equal(replay.receipt.id, third.receipt.id);
+    assert.equal(replay.attempt.attemptNumber, 3);
+    assert.equal(countRows(fixture.db, "publish_attempts"), 3);
+    assert.equal(countRows(fixture.db, "publish_receipts"), 3);
+    assert.equal(countRows(fixture.db, "publish_events"), 6);
+    const mismatch = fixture.service.retryPublishAttempt("growth", {
+      attemptId: second.attempt.id,
+      expectedAttemptRevision: second.attempt.revision,
+      idempotencyKey: "idem_third_retry_3",
+      simulatedOutcome: "published",
+    });
+    assert.equal(mismatch.ok, false);
+    if (!mismatch.ok) assert.equal(mismatch.code, "conflict");
+    assert.equal(countRows(fixture.db, "publish_attempts"), 3);
+  });
+
+  it("rejects reconciled attempts whose title or metadata no longer matches the approved target snapshot", async (t: TestContext) => {
+    const fixture = await setup();
+    t.after(() => fixture.close());
+    fixture.setNow(DUE_AT);
+    const unknown = claim(fixture, "idem_wrong_title_1", { simulatedOutcome: "unknown" });
+    assert.equal(unknown.ok, true);
+    if (!unknown.ok) throw new Error("queue fixture operation failed");
+    fixture.db
+      .prepare("UPDATE publish_attempts SET title = ? WHERE id = ?")
+      .run("Tampered reconciled title", unknown.attempt.id);
+    fixture.db
+      .prepare("UPDATE publish_receipts SET title = ? WHERE id = ?")
+      .run("Tampered reconciled title", unknown.receipt.id);
+    const reconciled = fixture.service.reconcilePublishAttempt("growth", {
+      attemptId: unknown.attempt.id,
+      expectedAttemptRevision: unknown.attempt.revision,
+      idempotencyKey: "idem_wrong_title_2",
+      resolvedOutcome: "published",
+    });
+    assert.equal(reconciled.ok, false);
+    if (!reconciled.ok) assert.equal(reconciled.code, "conflict");
+    const read = fixture.service.getQueueStudio("growth");
+    assert.equal(read.ok, false);
+    if (!read.ok) assert.equal(read.code, "conflict");
+    const receiptRow = fixture.db
+      .prepare("SELECT outcome, reconciled_from_unknown FROM publish_receipts WHERE id = ?")
+      .get(unknown.receipt.id) as
+      | { readonly outcome?: string; readonly reconciled_from_unknown?: number }
+      | undefined;
+    assert.equal(receiptRow?.outcome, "unknown");
+    assert.equal(receiptRow?.reconciled_from_unknown, 0);
+    assert.equal(countRows(fixture.db, "publish_events"), 2);
+  });
+
+  it("fails closed on impossible attempt revisions such as 99 for reads, replay and reconciliation mutations", async (t: TestContext) => {
+    const fixture = await setup();
+    t.after(() => fixture.close());
+    fixture.setNow(DUE_AT);
+    const unknown = claim(fixture, "idem_rev99_1", { simulatedOutcome: "unknown" });
+    assert.equal(unknown.ok, true);
+    if (!unknown.ok) throw new Error("queue fixture operation failed");
+    const impossibleNew = fixture.service.reconcilePublishAttempt("growth", {
+      attemptId: unknown.attempt.id,
+      expectedAttemptRevision: 99,
+      idempotencyKey: "idem_rev99_2",
+      resolvedOutcome: "published",
+    });
+    assert.equal(impossibleNew.ok, false);
+    if (!impossibleNew.ok) assert.equal(impossibleNew.code, "conflict");
+    assert.equal(countRows(fixture.db, "publish_events"), 2);
+    const reconciled = fixture.service.reconcilePublishAttempt("growth", {
+      attemptId: unknown.attempt.id,
+      expectedAttemptRevision: unknown.attempt.revision,
+      idempotencyKey: "idem_rev99_3",
+      resolvedOutcome: "published",
+    });
+    assert.equal(reconciled.ok, true);
+    if (!reconciled.ok) throw new Error("queue fixture operation failed");
+    const impossibleReplay = fixture.service.reconcilePublishAttempt("growth", {
+      attemptId: unknown.attempt.id,
+      expectedAttemptRevision: 99,
+      idempotencyKey: "idem_rev99_3",
+      resolvedOutcome: "published",
+    });
+    assert.equal(impossibleReplay.ok, false);
+    if (!impossibleReplay.ok) assert.equal(impossibleReplay.code, "conflict");
+    fixture.db
+      .prepare("UPDATE publish_attempts SET revision = 99 WHERE id = ?")
+      .run(unknown.attempt.id);
+    const damagedRead = fixture.service.getQueueStudio("growth");
+    assert.equal(damagedRead.ok, false);
+    if (!damagedRead.ok) assert.equal(damagedRead.code, "conflict");
+
+    const retryFixture = await setup();
+    t.after(() => retryFixture.close());
+    retryFixture.setNow(DUE_AT);
+    const failed = claim(retryFixture, "idem_rev99_4", { simulatedOutcome: "failed" });
+    assert.equal(failed.ok, true);
+    if (!failed.ok) throw new Error("queue fixture operation failed");
+    const retried = retryFixture.service.retryPublishAttempt("growth", {
+      attemptId: failed.attempt.id,
+      expectedAttemptRevision: failed.attempt.revision,
+      idempotencyKey: "idem_rev99_5",
+      simulatedOutcome: "failed",
+    });
+    assert.equal(retried.ok, true);
+    if (!retried.ok) throw new Error("queue fixture operation failed");
+    const impossibleRetryReplay = retryFixture.service.retryPublishAttempt("growth", {
+      attemptId: failed.attempt.id,
+      expectedAttemptRevision: 99,
+      idempotencyKey: "idem_rev99_5",
+      simulatedOutcome: "failed",
+    });
+    assert.equal(impossibleRetryReplay.ok, false);
+    if (!impossibleRetryReplay.ok) assert.equal(impossibleRetryReplay.code, "conflict");
+    assert.equal(countRows(retryFixture.db, "publish_attempts"), 2);
+  });
+
+  it("forbids retrying an unreconciled unknown attempt and allows retry only after a settled failed reconciliation", async (t: TestContext) => {
+    const fixture = await setup();
+    t.after(() => fixture.close());
+    fixture.setNow(DUE_AT);
+    const unknown = claim(fixture, "idem_before_reconcile_1", { simulatedOutcome: "unknown" });
+    assert.equal(unknown.ok, true);
+    if (!unknown.ok) throw new Error("queue fixture operation failed");
+    const blocked = fixture.service.retryPublishAttempt("growth", {
+      attemptId: unknown.attempt.id,
+      expectedAttemptRevision: unknown.attempt.revision,
+      idempotencyKey: "idem_before_reconcile_2",
+      simulatedOutcome: "published",
+    });
+    assert.equal(blocked.ok, false);
+    if (!blocked.ok) {
+      assert.equal(blocked.code, "conflict");
+      assert.match(blocked.message, /reconciled/i);
+    }
+    assert.equal(countRows(fixture.db, "publish_attempts"), 1);
+    assert.equal(countRows(fixture.db, "publish_receipts"), 1);
+    assert.equal(countRows(fixture.db, "publish_events"), 2);
+    const settled = fixture.service.reconcilePublishAttempt("growth", {
+      attemptId: unknown.attempt.id,
+      expectedAttemptRevision: unknown.attempt.revision,
+      idempotencyKey: "idem_before_reconcile_3",
+      resolvedOutcome: "failed",
+    });
+    assert.equal(settled.ok, true);
+    if (!settled.ok) throw new Error("queue fixture operation failed");
+    const retried = fixture.service.retryPublishAttempt("growth", {
+      attemptId: settled.attempt.id,
+      expectedAttemptRevision: settled.attempt.revision,
+      idempotencyKey: "idem_before_reconcile_4",
+      simulatedOutcome: "published",
+    });
+    assert.equal(retried.ok, true);
+    if (!retried.ok) throw new Error("queue fixture operation failed");
+    assert.equal(retried.attempt.parentAttemptId, unknown.attempt.id);
+    assert.equal(retried.attempt.attemptNumber, 2);
+    assert.equal(
+      Date.parse(retried.attempt.createdAt) >=
+        Date.parse(settled.receipt.reconciledAt ?? settled.receipt.updatedAt),
+      true,
+    );
   });
 });

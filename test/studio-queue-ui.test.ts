@@ -72,6 +72,9 @@ describe("publish queue and analytics DS v2.5.0 UI contract", () => {
     assert.match(analytics, /<dl className="detail-list analytics-detail-list"/);
     assert.match(analytics, /<Badge variant=/);
     assert.match(analytics, /aria-label="로컬 영수증 상세 닫기"/);
+    assert.match(analytics, /KST 영수증 생성일별 시리즈/);
+    assert.match(analytics, /영수증일/);
+    assert.match(analytics, /이벤트 발생 시각/);
   });
 
   it("restores Escape/Cancel/confirm focus with nearest scroll visibility and Tab-away guard on both queue views", () => {

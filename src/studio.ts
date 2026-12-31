@@ -1299,6 +1299,9 @@ export interface PublishEvent {
   readonly occurredAt: string;
 }
 
+export const PUBLISH_ANALYTICS_SERIES_BASIS = "receipt-created-at-kst-date" as const;
+export type PublishAnalyticsSeriesBasis = typeof PUBLISH_ANALYTICS_SERIES_BASIS;
+
 export interface PublishOutcomeCounts {
   readonly uploaded: number;
   readonly published: number;
@@ -1318,6 +1321,7 @@ export interface PublishChannelAnalytics {
 }
 
 export interface PublishDailySeriesPoint {
+  /** KST calendar date of receipt.createdAt ("receipt day"), not event/reconciledAt day. */
   readonly date: string;
   readonly channel: StoryChannel;
   readonly totalAttempts: number;
@@ -1331,6 +1335,8 @@ export interface PublishDailySeriesPoint {
 export interface PublishAnalytics {
   readonly workspaceId: WorkspaceId;
   readonly generatedAt: string;
+  /** All daily series values are aggregated on receipt creation KST date (receipt day). */
+  readonly seriesBasis: PublishAnalyticsSeriesBasis;
   readonly totalAttempts: number;
   readonly totalReceipts: number;
   readonly totalRetries: number;
@@ -1360,9 +1366,11 @@ function countPublishOutcome(
 
 /**
  * Derive local analytics strictly from validated local attempts, receipts, and
- * events. Receipts are bucketed by their creation KST date in their final
- * (possibly reconciled) outcome; events only contribute through validated
- * reconciliation history already reflected on receipts.
+ * events. Daily series are receipt-day (receipt-created-at KST date) buckets:
+ * every attempt/retry/receipt/outcome/reconciliation count is attributed to the
+ * receipt creation KST date, never to the reconciliation event date even when
+ * reconciledAt falls on a later KST day. Events are validated audit history for
+ * lifecycle detail and are not re-bucketed into event-day analytics series.
  */
 export function computePublishAnalytics(
   workspaceId: WorkspaceId,
@@ -1452,6 +1460,8 @@ export function computePublishAnalytics(
       totalReconciliations += 1;
       if (channel !== undefined) channel.totalReconciliations += 1;
     }
+    // Receipt-day bucket: final outcome and reconciliation counts stay on the
+    // receipt creation KST date rather than moving to receipt.reconciledAt day.
     const date = kstDateKeyForIso(receipt.createdAt);
     if (date !== null) {
       const entry = ensureSeries(date, receipt.channel);
@@ -1504,6 +1514,7 @@ export function computePublishAnalytics(
   return {
     workspaceId,
     generatedAt,
+    seriesBasis: PUBLISH_ANALYTICS_SERIES_BASIS,
     totalAttempts: attempts.length,
     totalReceipts: receipts.length,
     totalRetries,

@@ -481,6 +481,12 @@ async function runBrowserChecks(t: TestContext, captureDir: string | null): Prom
   );
   const summary = await evaluate(`document.getElementById("analytics-summary")?.textContent || ""`);
   assert.match(String(summary), /로컬 영수증 7건/);
+  assert.equal(
+    await evaluate(
+      `document.getElementById("analytics-chart-title")?.textContent?.includes("영수증 생성일") === true && document.getElementById("analytics-summary")?.textContent?.includes("영수증일") === true`,
+    ),
+    true,
+  );
   assert.match(String(summary), /재시도 1건/);
   assert.match(String(summary), /미확인 조정 1건/);
   assert.match(String(summary), /조정 대기 unknown 1건/);

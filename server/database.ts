@@ -5994,6 +5994,19 @@ function loadValidatedQueueData(db: DatabaseSync, workspaceId: WorkspaceId): Val
           message: "Stored publish attempt target does not match the target workspace.",
         };
       }
+      if (
+        target.status === "approved" &&
+        target.revision === attempt.targetRevision &&
+        target.bindingSha256 === attempt.bindingSha256 &&
+        (target.title !== attempt.title || target.account !== attempt.account)
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Stored publish attempt metadata does not match its approved target revision snapshot.",
+        };
+      }
       const approvalAnchor = [...targetData.approvalsById.values()].some(
         (approval) =>
           approval.workspaceId === workspaceId &&
@@ -6071,7 +6084,7 @@ function loadValidatedQueueData(db: DatabaseSync, workspaceId: WorkspaceId): Val
       }
       if (receipt.reconciledFromUnknown) {
         if (
-          attempt.revision < 2 ||
+          attempt.revision !== 2 ||
           attempt.updatedAt !== receipt.updatedAt ||
           attempt.updatedAt !== receipt.reconciledAt
         ) {
@@ -6159,13 +6172,17 @@ function loadValidatedQueueData(db: DatabaseSync, workspaceId: WorkspaceId): Val
           attempt.parentAttemptId !== parent.id ||
           parent.status !== "failed" ||
           parentReceipt.outcome !== "failed" ||
-          Date.parse(attempt.createdAt) < Date.parse(parent.createdAt)
+          Date.parse(attempt.createdAt) < Date.parse(parent.createdAt) ||
+          Date.parse(attempt.createdAt) < Date.parse(parent.updatedAt) ||
+          (parentReceipt.reconciledFromUnknown &&
+            (parentReceipt.reconciledAt === null ||
+              Date.parse(attempt.createdAt) < Date.parse(parentReceipt.reconciledAt)))
         ) {
           return {
             ok: false,
             code: "conflict",
             message:
-              "Stored publish retry is not linked to a failed prior attempt of the same target revision.",
+              "Stored publish retry is not linked to a settled failed prior attempt of the same target revision.",
           };
         }
       }
@@ -6859,15 +6876,29 @@ export function retryStudioPublishAttempt(
     if (existing !== undefined) {
       const existingReceipt = initial.receiptsByAttemptId.get(existing.id);
       const parent = initial.attemptsById.get(retry.attemptId);
+      const parentReceipt =
+        parent === undefined ? undefined : initial.receiptsByAttemptId.get(parent.id);
       if (
         existingReceipt === undefined ||
         parent === undefined ||
-        existing.attemptNumber !== 2 ||
+        parentReceipt === undefined ||
+        existing.attemptNumber < 2 ||
+        existing.attemptNumber > PUBLISH_MAX_ATTEMPTS ||
+        existing.attemptNumber !== parent.attemptNumber + 1 ||
         existing.parentAttemptId !== retry.attemptId ||
         parent.revision !== retry.expectedAttemptRevision ||
+        parent.status !== "failed" ||
+        parentReceipt.outcome !== "failed" ||
+        (parentReceipt.reconciledFromUnknown &&
+          (parentReceipt.reconciledAt === null ||
+            Date.parse(existing.createdAt) < Date.parse(parentReceipt.reconciledAt))) ||
         existing.targetId !== parent.targetId ||
         existing.targetRevision !== parent.targetRevision ||
         existing.bindingSha256 !== parent.bindingSha256 ||
+        existing.channel !== parent.channel ||
+        existing.format !== parent.format ||
+        existing.title !== parent.title ||
+        existing.account !== parent.account ||
         (retry.simulatedOutcome ?? publishDefaultOutcomeForChannel(existing.channel)) !==
           (existingReceipt.reconciledFromUnknown ? "unknown" : existingReceipt.outcome)
       ) {
@@ -6915,6 +6946,16 @@ export function retryStudioPublishAttempt(
         "Only a failed simulated publish attempt with a failed receipt can be retried.",
       );
     }
+    if (
+      parentReceipt.reconciledFromUnknown &&
+      (parentReceipt.reconciledAt === null ||
+        Date.parse(retry.nowIso) < Date.parse(parentReceipt.reconciledAt))
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Unknown publish receipt must be reconciled to a settled failed state before any bounded retry is allowed.",
+      );
+    }
     if (parent.attemptNumber >= PUBLISH_MAX_ATTEMPTS) {
       db.exec("ROLLBACK");
       return queueFailure(
@@ -6952,6 +6993,19 @@ export function retryStudioPublishAttempt(
     if (!precondition.ok) {
       db.exec("ROLLBACK");
       return queueFailure(precondition.message);
+    }
+    if (
+      precondition.target.title !== parent.title ||
+      precondition.target.account !== parent.account ||
+      precondition.target.channel !== parent.channel ||
+      precondition.target.format !== parent.format ||
+      precondition.target.revision !== parent.targetRevision ||
+      precondition.target.bindingSha256 !== parent.bindingSha256
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Publish target snapshot metadata no longer matches the retried attempt snapshot.",
+      );
     }
     const outcome =
       retry.simulatedOutcome ?? publishDefaultOutcomeForChannel(precondition.target.channel);
@@ -7046,8 +7100,15 @@ export function reconcileStudioPublishAttempt(
       if (
         existingAttempt === undefined ||
         !existingReceipt.reconciledFromUnknown ||
+        existingAttempt.revision !== 2 ||
+        reconcile.expectedAttemptRevision !== existingAttempt.revision - 1 ||
+        existingAttempt.workspaceId !== reconcile.workspaceId ||
         existingReceipt.attemptId !== reconcile.attemptId ||
-        existingReceipt.outcome !== reconcile.resolvedOutcome
+        existingReceipt.outcome !== reconcile.resolvedOutcome ||
+        existingReceipt.title !== existingAttempt.title ||
+        existingReceipt.account !== existingAttempt.account ||
+        existingReceipt.channel !== existingAttempt.channel ||
+        existingReceipt.format !== existingAttempt.format
       ) {
         db.exec("ROLLBACK");
         return queueFailure(
@@ -7076,6 +7137,12 @@ export function reconcileStudioPublishAttempt(
         "Publish attempt was not found in the target workspace. Reload and try again.",
       );
     }
+    if (reconcile.expectedAttemptRevision !== 1) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Publish attempt has an impossible reconciliation revision. Reload and try again.",
+      );
+    }
     if (attempt.revision !== reconcile.expectedAttemptRevision) {
       db.exec("ROLLBACK");
       return queueFailure("Publish attempt has a stale revision. Reload and try again.");
@@ -7101,6 +7168,19 @@ export function reconcileStudioPublishAttempt(
     if (!precondition.ok) {
       db.exec("ROLLBACK");
       return queueFailure(precondition.message);
+    }
+    if (
+      precondition.target.title !== attempt.title ||
+      precondition.target.account !== attempt.account ||
+      precondition.target.channel !== attempt.channel ||
+      precondition.target.format !== attempt.format ||
+      precondition.target.revision !== attempt.targetRevision ||
+      precondition.target.bindingSha256 !== attempt.bindingSha256
+    ) {
+      db.exec("ROLLBACK");
+      return queueFailure(
+        "Publish target snapshot metadata no longer matches the reconciled attempt snapshot.",
+      );
     }
     const status = publishAttemptStatusForOutcome(reconcile.resolvedOutcome);
     const retryable = reconcile.resolvedOutcome === "failed" ? 1 : 0;
