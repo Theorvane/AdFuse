@@ -3484,18 +3484,76 @@ function targetTableColumnsMatch(
   return true;
 }
 
+type ExpectedIndexColumn = { readonly name: string; readonly desc: boolean };
+
+interface ExpectedIndexSpec {
+  readonly name: string;
+  readonly sql: string;
+  readonly unique: boolean;
+  readonly partial: boolean;
+  readonly columns: readonly ExpectedIndexColumn[];
+}
+
+const EXPECTED_REVIEW_TARGETS_TABLE_SQL =
+  "CREATE TABLE review_targets ( id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, job_id TEXT NOT NULL REFERENCES video_render_jobs(id) ON DELETE RESTRICT, job_revision INTEGER NOT NULL CHECK (job_revision >= 1), draft_id TEXT NOT NULL, draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1), brand_revision INTEGER NOT NULL CHECK (brand_revision >= 1), artifact_id TEXT NOT NULL REFERENCES video_artifacts(id) ON DELETE RESTRICT, media_sha256 TEXT NOT NULL CHECK (length(media_sha256) = 64), media_byte_size INTEGER NOT NULL CHECK (media_byte_size > 0), media_kind TEXT NOT NULL CHECK ( media_kind IN ('preview-frame', 'video-export', 'fallback-image') ), media_mime_type TEXT NOT NULL CHECK ( media_mime_type IN ('image/png', 'video/webm', 'video/mp4') ), media_filename TEXT NOT NULL, format TEXT NOT NULL CHECK (format IN ('9:16', '16:9', '1:1', '4:5')), channel TEXT NOT NULL CHECK (channel IN ('youtube', 'instagram', 'tiktok')), account TEXT NOT NULL, title TEXT NOT NULL, caption TEXT NOT NULL, scheduled_date TEXT NOT NULL, scheduled_time TEXT NOT NULL, scheduled_timezone TEXT NOT NULL CHECK (scheduled_timezone = 'Asia/Seoul'), scheduled_at TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('draft', 'approved', 'revoked')), binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64), approval_id TEXT, revision INTEGER NOT NULL CHECK (revision >= 1), approved_at TEXT, revoked_at TEXT, revoked_reason TEXT CHECK ( revoked_reason IS NULL OR revoked_reason IN ('changed', 'channel-disconnected', 'manual') ), created_at TEXT NOT NULL, updated_at TEXT NOT NULL )";
+
+const EXPECTED_TARGET_APPROVALS_TABLE_SQL =
+  "CREATE TABLE target_approvals ( id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, target_id TEXT NOT NULL REFERENCES review_targets(id) ON DELETE RESTRICT, target_revision INTEGER NOT NULL CHECK (target_revision >= 1), binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64), status TEXT NOT NULL CHECK (status IN ('approved', 'revoked')), revoke_reason TEXT CHECK ( revoke_reason IS NULL OR revoke_reason IN ('changed', 'channel-disconnected', 'manual') ), approved_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (target_id, target_revision) )";
+
+const EXPECTED_REVIEW_TARGETS_INDEXES: readonly ExpectedIndexSpec[] = [
+  {
+    name: "review_targets_workspace_updated_idx",
+    sql: "CREATE INDEX review_targets_workspace_updated_idx ON review_targets (workspace_id, updated_at DESC, id ASC)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "updated_at", desc: true },
+      { name: "id", desc: false },
+    ],
+  },
+  {
+    name: "review_targets_slot_idx",
+    sql: "CREATE INDEX review_targets_slot_idx ON review_targets (workspace_id, channel, scheduled_at, status)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "channel", desc: false },
+      { name: "scheduled_at", desc: false },
+      { name: "status", desc: false },
+    ],
+  },
+];
+
+const EXPECTED_TARGET_APPROVAL_INDEXES: readonly ExpectedIndexSpec[] = [
+  {
+    name: "target_approvals_workspace_created_idx",
+    sql: "CREATE INDEX target_approvals_workspace_created_idx ON target_approvals (workspace_id, created_at DESC, id ASC)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "created_at", desc: true },
+      { name: "id", desc: false },
+    ],
+  },
+];
+
 function targetTableHasIndex(
   db: DatabaseSync,
   table: string,
   options: {
     readonly name?: string;
     readonly unique?: boolean;
-    readonly columns?: readonly string[];
+    readonly partial?: boolean;
+    readonly columns?: readonly ExpectedIndexColumn[];
   },
 ): boolean {
   const indexes = db.prepare(`PRAGMA index_list(${table})`).all() as unknown as {
     readonly name?: string;
     readonly unique?: number;
+    readonly partial?: number;
   }[];
   for (const index of indexes) {
     if (typeof index.name !== "string") continue;
@@ -3503,14 +3561,29 @@ function targetTableHasIndex(
     if (options.unique !== undefined && Number(index.unique ?? 0) !== (options.unique ? 1 : 0)) {
       continue;
     }
+    if (options.partial !== undefined && Number(index.partial ?? 0) !== (options.partial ? 1 : 0)) {
+      continue;
+    }
     if (options.columns !== undefined) {
-      const info = db.prepare(`PRAGMA index_info(${index.name})`).all() as unknown as {
-        readonly name?: string;
+      const expectedColumns = options.columns;
+      const info = db.prepare(`PRAGMA index_xinfo(${index.name})`).all() as unknown as {
+        readonly seqno?: number;
+        readonly name?: string | null;
+        readonly desc?: number;
+        readonly coll?: string;
+        readonly key?: number;
       }[];
-      const columns = info.map((column) => column.name ?? "");
+      const keyColumns = info
+        .filter((column) => Number(column.key ?? 0) === 1)
+        .sort((left, right) => Number(left.seqno ?? 0) - Number(right.seqno ?? 0));
       if (
-        columns.length !== options.columns.length ||
-        columns.some((column, position) => column !== options.columns?.[position])
+        keyColumns.length !== expectedColumns.length ||
+        keyColumns.some(
+          (column, position) =>
+            column.name !== expectedColumns[position]?.name ||
+            Number(column.desc ?? 0) !== (expectedColumns[position]?.desc ? 1 : 0) ||
+            String(column.coll ?? "").toUpperCase() !== "BINARY",
+        )
       ) {
         continue;
       }
@@ -3518,6 +3591,35 @@ function targetTableHasIndex(
     return true;
   }
   return false;
+}
+
+function targetExplicitIndexesMatch(
+  db: DatabaseSync,
+  table: string,
+  expected: readonly ExpectedIndexSpec[],
+): boolean {
+  const rows = db
+    .prepare(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL ORDER BY name",
+    )
+    .all(table) as unknown as { readonly name?: string; readonly sql?: string }[];
+  if (rows.length !== expected.length) return false;
+  const expectedByName = new Map(expected.map((spec) => [spec.name, spec]));
+  for (const row of rows) {
+    if (typeof row.name !== "string" || typeof row.sql !== "string") return false;
+    const spec = expectedByName.get(row.name);
+    if (spec === undefined || normalizedSchemaSql(row.sql) !== normalizedSchemaSql(spec.sql)) {
+      return false;
+    }
+  }
+  return expected.every((spec) =>
+    targetTableHasIndex(db, table, {
+      name: spec.name,
+      unique: spec.unique,
+      partial: spec.partial,
+      columns: spec.columns,
+    }),
+  );
 }
 
 function targetTableForeignKeysMatch(
@@ -3528,6 +3630,7 @@ function targetTableForeignKeysMatch(
     readonly table: string;
     readonly to: string;
     readonly onDelete: string;
+    readonly onUpdate: string;
   }[],
 ): boolean {
   const rows = db.prepare(`PRAGMA foreign_key_list(${table})`).all() as unknown as {
@@ -3535,6 +3638,7 @@ function targetTableForeignKeysMatch(
     readonly from?: string;
     readonly to?: string;
     readonly on_delete?: string;
+    readonly on_update?: string;
   }[];
   if (rows.length !== expected.length) return false;
   for (const want of expected) {
@@ -3543,7 +3647,8 @@ function targetTableForeignKeysMatch(
         row.from === want.from &&
         row.table === want.table &&
         row.to === want.to &&
-        row.on_delete === want.onDelete,
+        row.on_delete === want.onDelete &&
+        row.on_update === want.onUpdate,
     );
     if (!found) return false;
   }
@@ -3551,11 +3656,7 @@ function targetTableForeignKeysMatch(
 }
 
 function normalizedSchemaSql(sql: string): string {
-  return sql.toLowerCase().replace(/\s+/g, " ").trim();
-}
-
-function schemaSqlHasAll(sql: string, fragments: readonly string[]): boolean {
-  return fragments.every((fragment) => sql.includes(fragment));
+  return sql.trim().replace(/\s+/g, " ");
 }
 
 function reviewTargetsSchemaIsExpected(db: DatabaseSync, sql: string): boolean {
@@ -3564,37 +3665,35 @@ function reviewTargetsSchemaIsExpected(db: DatabaseSync, sql: string): boolean {
   }
   if (
     !targetTableForeignKeysMatch(db, "review_targets", [
-      { from: "workspace_id", table: "workspaces", to: "id", onDelete: "CASCADE" },
-      { from: "job_id", table: "video_render_jobs", to: "id", onDelete: "RESTRICT" },
-      { from: "artifact_id", table: "video_artifacts", to: "id", onDelete: "RESTRICT" },
+      {
+        from: "workspace_id",
+        table: "workspaces",
+        to: "id",
+        onDelete: "CASCADE",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "job_id",
+        table: "video_render_jobs",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "artifact_id",
+        table: "video_artifacts",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
     ])
   ) {
     return false;
   }
-  if (
-    !targetTableHasIndex(db, "review_targets", { name: "review_targets_workspace_updated_idx" }) ||
-    !targetTableHasIndex(db, "review_targets", { name: "review_targets_slot_idx" })
-  ) {
+  if (!targetExplicitIndexesMatch(db, "review_targets", EXPECTED_REVIEW_TARGETS_INDEXES)) {
     return false;
   }
-  const normalized = normalizedSchemaSql(sql);
-  return schemaSqlHasAll(normalized, [
-    "create table review_targets",
-    "check (job_revision >= 1)",
-    "check (draft_revision >= 1)",
-    "check (brand_revision >= 1)",
-    "check (length(media_sha256) = 64)",
-    "check (media_byte_size > 0)",
-    "media_kind in ('preview-frame', 'video-export', 'fallback-image')",
-    "media_mime_type in ('image/png', 'video/webm', 'video/mp4')",
-    "format in ('9:16', '16:9', '1:1', '4:5')",
-    "channel in ('youtube', 'instagram', 'tiktok')",
-    "check (scheduled_timezone = 'asia/seoul')",
-    "check (status in ('draft', 'approved', 'revoked'))",
-    "check (length(binding_sha256) = 64)",
-    "check (revision >= 1)",
-    "revoked_reason is null or revoked_reason in ('changed', 'channel-disconnected', 'manual')",
-  ]);
+  return normalizedSchemaSql(sql) === EXPECTED_REVIEW_TARGETS_TABLE_SQL;
 }
 
 function targetApprovalsSchemaIsExpected(db: DatabaseSync, sql: string): boolean {
@@ -3603,32 +3702,38 @@ function targetApprovalsSchemaIsExpected(db: DatabaseSync, sql: string): boolean
   }
   if (
     !targetTableForeignKeysMatch(db, "target_approvals", [
-      { from: "workspace_id", table: "workspaces", to: "id", onDelete: "CASCADE" },
-      { from: "target_id", table: "review_targets", to: "id", onDelete: "RESTRICT" },
+      {
+        from: "workspace_id",
+        table: "workspaces",
+        to: "id",
+        onDelete: "CASCADE",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "target_id",
+        table: "review_targets",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
     ])
   ) {
     return false;
   }
   if (
-    !targetTableHasIndex(db, "target_approvals", {
-      name: "target_approvals_workspace_created_idx",
-    }) ||
+    !targetExplicitIndexesMatch(db, "target_approvals", EXPECTED_TARGET_APPROVAL_INDEXES) ||
     !targetTableHasIndex(db, "target_approvals", {
       unique: true,
-      columns: ["target_id", "target_revision"],
+      partial: false,
+      columns: [
+        { name: "target_id", desc: false },
+        { name: "target_revision", desc: false },
+      ],
     })
   ) {
     return false;
   }
-  const normalized = normalizedSchemaSql(sql);
-  return schemaSqlHasAll(normalized, [
-    "create table target_approvals",
-    "check (target_revision >= 1)",
-    "check (length(binding_sha256) = 64)",
-    "check (status in ('approved', 'revoked'))",
-    "revoke_reason is null or revoke_reason in ('changed', 'channel-disconnected', 'manual')",
-    "unique (target_id, target_revision)",
-  ]);
+  return normalizedSchemaSql(sql) === EXPECTED_TARGET_APPROVALS_TABLE_SQL;
 }
 
 type TargetSchemaStatus = "absent" | "valid" | "damaged";
@@ -3950,6 +4055,7 @@ function loadValidatedTargetData(db: DatabaseSync, workspaceId: WorkspaceId): Va
       approvals.push(approval);
       approvalsById.set(approval.id, approval);
     }
+    const approvalRevisionsByTarget = new Map<string, number[]>();
     for (const approval of approvals) {
       const target = targetsById.get(approval.targetId);
       if (target === undefined) {
@@ -3985,6 +4091,22 @@ function loadValidatedTargetData(db: DatabaseSync, workspaceId: WorkspaceId): Va
           code: "conflict",
           message: "Stored revoked target approval revision must predate the target revision.",
         };
+      }
+      const revisions = approvalRevisionsByTarget.get(approval.targetId) ?? [];
+      revisions.push(approval.targetRevision);
+      approvalRevisionsByTarget.set(approval.targetId, revisions);
+    }
+    for (const revisions of approvalRevisionsByTarget.values()) {
+      const sorted = [...revisions].sort((left, right) => left - right);
+      for (let index = 1; index < sorted.length; index += 1) {
+        if ((sorted[index] ?? 0) - (sorted[index - 1] ?? 0) < 2) {
+          return {
+            ok: false,
+            code: "conflict",
+            message:
+              "Stored target approval revisions require an intervening revocation or edit revision between approvals.",
+          };
+        }
       }
     }
     for (const target of targets) {
@@ -4330,23 +4452,19 @@ function validateTargetSemantics(
   if (
     draft === null ||
     job.draftRevision !== snapshot.expectedDraftRevision ||
-    (updateMode
-      ? draft.revision < snapshot.expectedDraftRevision
-      : draft.revision !== snapshot.expectedDraftRevision)
+    draft.revision !== snapshot.expectedDraftRevision
   ) {
     return targetFailure(
-      "Storyboard draft was not found in the target workspace or has a stale revision. Reload and try again.",
+      "Storyboard draft was not found in the target workspace or has a stale revision. Create a fresh render and target after storyboard changes.",
     );
   }
   const brandKit = getStudioBrandKit(db, workspaceId);
   if (
     job.brandRevision !== snapshot.expectedBrandRevision ||
-    (updateMode
-      ? brandKit.revision < snapshot.expectedBrandRevision
-      : brandKit.revision !== snapshot.expectedBrandRevision)
+    brandKit.revision !== snapshot.expectedBrandRevision
   ) {
     return targetFailure(
-      "Brand kit revision is stale for the target workspace. Reload and try again.",
+      "Brand kit revision is stale for the target workspace. Create a fresh render and target after brand changes.",
     );
   }
   const artifact = getStudioVideoArtifact(db, workspaceId, input.artifactId);

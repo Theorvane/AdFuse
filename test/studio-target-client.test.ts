@@ -653,6 +653,19 @@ describe("StudioClient target mutations", () => {
       targets: approved.targets,
       approvals: approved.approvals,
     });
+    const validApproveMock = responseFetch(() => ({ body: clone(approveBase) }));
+    const validApproveClient = createStudioClient({
+      fetch: validApproveMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    const acceptedApproval = await validApproveClient.approveTarget("growth", {
+      targetId: approved.target.id,
+      expectedRevision: approved.target.revision - 1,
+      confirmedBindingSha256: approved.target.bindingSha256,
+    });
+    assert.equal(acceptedApproval.target.status, "approved");
+    assert.equal(acceptedApproval.target.revision, approved.target.revision);
+    assert.equal(acceptedApproval.approval?.id, approved.approval?.id);
     const approveTamperCases: Array<(response: Mutable<TargetMutationResponse>) => void> = [
       (response) => {
         if (response.target) response.target = { ...response.target, revision: 4 };
@@ -706,7 +719,7 @@ describe("StudioClient target mutations", () => {
       await expectUnexpected(
         client.approveTarget("growth", {
           targetId: approved.target.id,
-          expectedRevision: approved.target.revision,
+          expectedRevision: approved.target.revision - 1,
           confirmedBindingSha256: approved.target.bindingSha256,
         }),
         `approve tamper ${index}`,
@@ -892,6 +905,111 @@ describe("StudioClient target mutations", () => {
         expectedRevision: 1,
       }),
       "draft release reason mismatch",
+    );
+  });
+
+  it("rejects consecutive approval revisions per target on reads and approval responses while accepting separated history", async () => {
+    const fixture = setup();
+    const created = fixture.service.createTarget("growth", {
+      jobId: fixture.jobId,
+      expectedJobRevision: fixture.jobRevision,
+      expectedDraftRevision: fixture.draftRevision,
+      expectedBrandRevision: fixture.brandRevision,
+      input: baseInput(fixture.artifactId),
+    });
+    assert.equal(created.ok, true);
+    if (!created.ok) throw new Error("fixture operation failed");
+    const first = fixture.service.approveTarget("growth", {
+      targetId: created.target.id,
+      expectedRevision: 1,
+      confirmedBindingSha256: created.target.bindingSha256,
+    });
+    assert.equal(first.ok, true);
+    if (!first.ok) throw new Error("fixture operation failed");
+    const revoked = fixture.service.revokeTarget("growth", {
+      targetId: created.target.id,
+      expectedRevision: 2,
+    });
+    assert.equal(revoked.ok, true);
+    if (!revoked.ok) throw new Error("fixture operation failed");
+    const second = fixture.service.approveTarget("growth", {
+      targetId: created.target.id,
+      expectedRevision: 3,
+      confirmedBindingSha256: created.target.bindingSha256,
+    });
+    assert.equal(second.ok, true);
+    if (!second.ok) throw new Error("fixture operation failed");
+    const validReadData = {
+      targets: clone(second.targets),
+      approvals: clone(second.approvals),
+    };
+    const validReadMock = responseFetch(() => ({ body: validReadData }));
+    const validReadClient = createStudioClient({
+      fetch: validReadMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    const loaded = await validReadClient.getTargetStudio("growth");
+    assert.deepEqual(
+      loaded.approvals.map((approval) => `${approval.status}:${approval.targetRevision}`).sort(),
+      ["approved:4", "revoked:2"],
+    );
+
+    const tamperedRead = clone(validReadData);
+    const revokedReadApproval = tamperedRead.approvals.find(
+      (approval) => approval.status === "revoked",
+    );
+    assert.ok(revokedReadApproval !== undefined);
+    if (revokedReadApproval === undefined) throw new Error("fixture operation failed");
+    revokedReadApproval.targetRevision = 3;
+    const tamperedReadMock = responseFetch(() => ({ body: tamperedRead }));
+    const tamperedReadClient = createStudioClient({
+      fetch: tamperedReadMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    await expectUnexpected(
+      tamperedReadClient.getTargetStudio("growth"),
+      "consecutive approval revisions on read",
+    );
+
+    const validApproveBase = mutationBody({
+      target: second.target,
+      approval: second.approval ?? null,
+      targets: second.targets,
+      approvals: second.approvals,
+    });
+    const validApproveMock = responseFetch(() => ({ body: clone(validApproveBase) }));
+    const validApproveClient = createStudioClient({
+      fetch: validApproveMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    const accepted = await validApproveClient.approveTarget("growth", {
+      targetId: created.target.id,
+      expectedRevision: 3,
+      confirmedBindingSha256: created.target.bindingSha256,
+    });
+    assert.equal(accepted.target.revision, 4);
+    assert.equal(accepted.approval?.targetRevision, 4);
+    assert.equal(accepted.approvals.length, 2);
+
+    const tamperedApprove = clone(validApproveBase);
+    const revokedMutationApproval = tamperedApprove.approvals.find(
+      (approval) => approval.status === "revoked",
+    );
+    assert.ok(revokedMutationApproval !== undefined);
+    if (revokedMutationApproval === undefined) throw new Error("fixture operation failed");
+    revokedMutationApproval.targetRevision = 3;
+    const tamperedApproveMock = responseFetch(() => ({ body: tamperedApprove }));
+    const tamperedApproveClient = createStudioClient({
+      fetch: tamperedApproveMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    await expectUnexpected(
+      tamperedApproveClient.approveTarget("growth", {
+        targetId: created.target.id,
+        expectedRevision: 3,
+        confirmedBindingSha256: created.target.bindingSha256,
+      }),
+      "consecutive approval revisions on mutation response",
     );
   });
 

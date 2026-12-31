@@ -169,6 +169,27 @@ function createSecondJob(
   };
 }
 
+function recreateMigration007Schema(
+  db: ReturnType<typeof openStudioDatabase>,
+  transform: (statement: string) => string,
+): void {
+  const migration = STUDIO_MIGRATIONS.find(
+    (item) => item.id === "007_target_review_scheduling_schema",
+  );
+  assert.ok(migration !== undefined);
+  if (migration === undefined) throw new Error("migration missing");
+  const statements = migration.sql
+    .split(";")
+    .map((statement) => statement.trim())
+    .filter((statement) => statement.length > 0);
+  db.exec("PRAGMA foreign_keys = OFF;");
+  db.exec("DROP TABLE IF EXISTS target_approvals; DROP TABLE IF EXISTS review_targets;");
+  for (const statement of statements) {
+    db.exec(transform(statement));
+  }
+  db.exec("PRAGMA foreign_keys = ON;");
+}
+
 function assertTargetStudioOk(result: TargetStudioServiceResult): {
   readonly targets: readonly ReviewTarget[];
   readonly approvals: readonly TargetApproval[];
@@ -1559,6 +1580,297 @@ describe("target validation, approval and revocation", () => {
         db.close();
       }
     })();
+  });
+
+  it("rejects editing a stale draft after a brand change without a silent release on the next read", async () => {
+    const fixture = await setup();
+    try {
+      const draft = createTarget(fixture).target;
+      assert.equal(draft.status, "draft");
+      assert.equal(draft.scheduledTime, "10:30");
+      const brand = fixture.service.getBrandKit("growth");
+      assert.equal(brand.ok, true);
+      if (!brand.ok) throw new Error("fixture operation failed");
+      const savedBrand = fixture.service.saveBrandKit("growth", {
+        expectedRevision: brand.brandKit.revision,
+        input: {
+          name: "Brand Changed",
+          accent: "#123456",
+          ink: brand.brandKit.ink,
+          paper: brand.brandKit.paper,
+          tone: brand.brandKit.tone,
+          mediaAssets: brand.brandKit.mediaAssets,
+        },
+      });
+      assert.equal(savedBrand.ok, true);
+      const afterBrand = assertTargetStudioOk(fixture.service.getTargetStudio("growth"));
+      const released = afterBrand.targets.find((target) => target.id === draft.id);
+      assert.equal(released?.status, "revoked");
+      assert.equal(released?.revokedReason, "changed");
+      assert.equal(released?.revision, 2);
+      assert.equal(released?.scheduledTime, "10:30");
+      assert.equal(released?.approvalId, null);
+      assert.ok(released !== undefined);
+      if (released === undefined) throw new Error("fixture operation failed");
+      const edited = fixture.service.saveTarget("growth", {
+        targetId: released.id,
+        expectedRevision: released.revision,
+        input: targetInput({
+          artifactId: fixture.artifactId,
+          scheduledDate: "2027-01-02",
+          scheduledTime: "11:00",
+          title: "Should not silently save stale brand",
+        }),
+      });
+      assert.equal(edited.ok, false);
+      if (!edited.ok) assert.equal(edited.code, "conflict");
+      const afterRejectedEdit = assertTargetStudioOk(fixture.service.getTargetStudio("growth"));
+      const retained = afterRejectedEdit.targets.find((target) => target.id === draft.id);
+      assert.equal(retained?.status, "revoked");
+      assert.equal(retained?.revokedReason, "changed");
+      assert.equal(retained?.revision, 2);
+      assert.equal(retained?.scheduledTime, "10:30");
+      assert.equal(retained?.title, draft.title);
+      assert.equal(retained?.approvalId, null);
+      assert.equal(afterRejectedEdit.approvals.length, 0);
+      const readAgain = assertTargetStudioOk(fixture.service.getTargetStudio("growth"));
+      const retainedAgain = readAgain.targets.find((target) => target.id === draft.id);
+      assert.equal(retainedAgain?.revision, 2);
+      assert.equal(retainedAgain?.status, "revoked");
+      assert.equal(retainedAgain?.scheduledTime, "10:30");
+      assert.equal(retainedAgain?.title, draft.title);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("rejects editing a stale draft directly after brand change with conflict before mutation", async () => {
+    const fixture = await setup();
+    try {
+      const draft = createTarget(fixture).target;
+      const brand = fixture.service.getBrandKit("growth");
+      assert.equal(brand.ok, true);
+      if (!brand.ok) throw new Error("fixture operation failed");
+      const savedBrand = fixture.service.saveBrandKit("growth", {
+        expectedRevision: brand.brandKit.revision,
+        input: {
+          name: "Direct Brand Change",
+          accent: "#654321",
+          ink: brand.brandKit.ink,
+          paper: brand.brandKit.paper,
+          tone: brand.brandKit.tone,
+          mediaAssets: brand.brandKit.mediaAssets,
+        },
+      });
+      assert.equal(savedBrand.ok, true);
+      const edited = fixture.service.saveTarget("growth", {
+        targetId: draft.id,
+        expectedRevision: draft.revision,
+        input: targetInput({
+          artifactId: fixture.artifactId,
+          scheduledDate: "2027-01-02",
+          scheduledTime: "11:15",
+          title: "Direct stale brand edit",
+        }),
+      });
+      assert.equal(edited.ok, false);
+      if (!edited.ok) assert.equal(edited.code, "conflict");
+      const raw = fixture.db
+        .prepare("SELECT status, revision, scheduled_time, title FROM review_targets WHERE id = ?")
+        .get(draft.id) as unknown as
+        | {
+            readonly status: string;
+            readonly revision: number;
+            readonly scheduled_time: string;
+            readonly title: string;
+          }
+        | undefined;
+      assert.equal(raw?.status, "draft");
+      assert.equal(raw?.revision, 1);
+      assert.equal(raw?.scheduled_time, "10:30");
+      assert.equal(raw?.title, draft.title);
+      const afterRead = assertTargetStudioOk(fixture.service.getTargetStudio("growth"));
+      const released = afterRead.targets.find((target) => target.id === draft.id);
+      assert.equal(released?.status, "revoked");
+      assert.equal(released?.revision, 2);
+      assert.equal(released?.scheduledTime, "10:30");
+      assert.equal(released?.title, draft.title);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("rejects consecutive approval revisions without an intervening revocation or edit revision", async () => {
+    const fixture = await setup();
+    try {
+      const created = createTarget(fixture).target;
+      const firstApproval = fixture.service.approveTarget("growth", {
+        targetId: created.id,
+        expectedRevision: 1,
+        confirmedBindingSha256: created.bindingSha256,
+      });
+      assert.equal(firstApproval.ok, true);
+      if (!firstApproval.ok) throw new Error("fixture operation failed");
+      const firstApprovalId = firstApproval.approval?.id;
+      assert.ok(firstApprovalId !== undefined);
+      if (firstApprovalId === undefined) throw new Error("fixture operation failed");
+      const revoked = fixture.service.revokeTarget("growth", {
+        targetId: created.id,
+        expectedRevision: 2,
+      });
+      assert.equal(revoked.ok, true);
+      if (!revoked.ok) throw new Error("fixture operation failed");
+      const secondApproval = fixture.service.approveTarget("growth", {
+        targetId: created.id,
+        expectedRevision: 3,
+        confirmedBindingSha256: created.bindingSha256,
+      });
+      assert.equal(secondApproval.ok, true, secondApproval.ok ? "" : secondApproval.message);
+      if (!secondApproval.ok) throw new Error("fixture operation failed");
+      assert.equal(secondApproval.target.revision, 4);
+      const valid = assertTargetStudioOk(fixture.service.getTargetStudio("growth"));
+      assert.equal(valid.approvals.length, 2);
+      assert.deepEqual(
+        valid.approvals.map((approval) => `${approval.status}:${approval.targetRevision}`).sort(),
+        ["approved:4", "revoked:2"],
+      );
+      fixture.db
+        .prepare("UPDATE target_approvals SET target_revision = 3 WHERE id = ?")
+        .run(firstApprovalId);
+      const read = fixture.service.getTargetStudio("growth");
+      assert.equal(read.ok, false);
+      if (!read.ok) assert.equal(read.code, "conflict");
+      const create = fixture.service.createTarget("growth", {
+        jobId: fixture.jobId,
+        expectedJobRevision: fixture.job.job.revision,
+        expectedDraftRevision: fixture.job.job.draftRevision,
+        expectedBrandRevision: fixture.job.job.brandRevision,
+        input: targetInput({
+          artifactId: fixture.artifactId,
+          scheduledDate: "2027-01-02",
+          scheduledTime: "11:00",
+        }),
+      });
+      assert.equal(create.ok, false);
+      if (!create.ok) assert.equal(create.code, "conflict");
+      const settingsBefore = fixture.service.getSettings("growth");
+      assert.equal(settingsBefore.ok, true);
+      if (!settingsBefore.ok) throw new Error("fixture operation failed");
+      const settingsSave = fixture.service.saveSettings("growth", {
+        expectedRevision: settingsBefore.settings.revision,
+        input: { ...settingsBefore.settings, monthlyBudgetKrw: 123456 },
+      });
+      assert.equal(settingsSave.ok, false);
+      if (!settingsSave.ok) assert.equal(settingsSave.code, "conflict");
+      const settingsAfter = fixture.service.getSettings("growth");
+      assert.equal(settingsAfter.ok, true);
+      if (settingsAfter.ok) {
+        assert.equal(
+          settingsAfter.settings.monthlyBudgetKrw,
+          settingsBefore.settings.monthlyBudgetKrw,
+        );
+        assert.equal(settingsAfter.settings.revision, settingsBefore.settings.revision);
+      }
+      const brandBefore = fixture.service.getBrandKit("growth");
+      assert.equal(brandBefore.ok, true);
+      if (!brandBefore.ok) throw new Error("fixture operation failed");
+      const reset = fixture.service.resetWorkspaceConfig("growth", {
+        expectedBrandRevision: brandBefore.brandKit.revision,
+        expectedSettingsRevision: settingsBefore.settings.revision,
+      });
+      assert.equal(reset.ok, false);
+      if (!reset.ok) assert.equal(reset.code, "conflict");
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("fails closed on malformed migration 007 index, CHECK constraint and foreign-key action definitions", () => {
+    const malformed = [
+      {
+        name: "malformed unique slot index",
+        transform: (statement: string) =>
+          statement.includes("review_targets_slot_idx")
+            ? "CREATE UNIQUE INDEX review_targets_slot_idx ON review_targets (workspace_id)"
+            : statement,
+      },
+      {
+        name: "malformed lowercase timezone check literal",
+        transform: (statement: string) =>
+          statement.includes("CREATE TABLE review_targets")
+            ? statement.replace(
+                "scheduled_timezone = 'Asia/Seoul'",
+                "scheduled_timezone = 'asia/seoul'",
+              )
+            : statement,
+      },
+      {
+        name: "malformed widened format check",
+        transform: (statement: string) =>
+          statement.includes("CREATE TABLE review_targets")
+            ? statement.replace(
+                "format IN ('9:16', '16:9', '1:1', '4:5')",
+                "format IN ('9:16', '16:9', '1:1', '4:5') OR format = 'other'",
+              )
+            : statement,
+      },
+      {
+        name: "malformed foreign key update action",
+        transform: (statement: string) =>
+          statement.includes("CREATE TABLE target_approvals")
+            ? statement.replace(
+                "REFERENCES review_targets(id) ON DELETE RESTRICT",
+                "REFERENCES review_targets(id) ON DELETE RESTRICT ON UPDATE CASCADE",
+              )
+            : statement,
+      },
+    ];
+    for (const testCase of malformed) {
+      const db = openStudioDatabase(":memory:");
+      try {
+        recreateMigration007Schema(db, testCase.transform);
+        const service = createStudioService(db, {
+          now: () => new Date("2026-12-31T00:00:00.000Z"),
+        });
+        const settingsBefore = service.getSettings("growth");
+        assert.equal(settingsBefore.ok, true, testCase.name);
+        if (!settingsBefore.ok) throw new Error("fixture operation failed");
+        const brandBefore = service.getBrandKit("growth");
+        assert.equal(brandBefore.ok, true, testCase.name);
+        if (!brandBefore.ok) throw new Error("fixture operation failed");
+        const read = service.getTargetStudio("growth");
+        assert.equal(read.ok, false, testCase.name);
+        if (!read.ok) assert.equal(read.code, "conflict", testCase.name);
+        const saved = service.saveSettings("growth", {
+          expectedRevision: settingsBefore.settings.revision,
+          input: { ...settingsBefore.settings, monthlyBudgetKrw: 222222 },
+        });
+        assert.equal(saved.ok, false, testCase.name);
+        if (!saved.ok) assert.equal(saved.code, "conflict", testCase.name);
+        const reset = service.resetWorkspaceConfig("growth", {
+          expectedBrandRevision: brandBefore.brandKit.revision,
+          expectedSettingsRevision: settingsBefore.settings.revision,
+        });
+        assert.equal(reset.ok, false, testCase.name);
+        if (!reset.ok) assert.equal(reset.code, "conflict", testCase.name);
+        const settingsAfter = service.getSettings("growth");
+        assert.equal(settingsAfter.ok, true, testCase.name);
+        if (settingsAfter.ok) {
+          assert.equal(
+            settingsAfter.settings.monthlyBudgetKrw,
+            settingsBefore.settings.monthlyBudgetKrw,
+            testCase.name,
+          );
+          assert.equal(
+            settingsAfter.settings.revision,
+            settingsBefore.settings.revision,
+            testCase.name,
+          );
+        }
+      } finally {
+        db.close();
+      }
+    }
   });
 
   it("validates brand snapshot defaults and supports 60-minute slot alignment", async () => {

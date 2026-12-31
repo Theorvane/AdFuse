@@ -1660,6 +1660,7 @@ function parseTargetStudioData(value: unknown, workspaceId: string): TargetStudi
   const approvals: TargetApproval[] = [];
   const approvalsById = new Map<string, TargetApproval>();
   const revisionKeys = new Set<string>();
+  const approvalRevisionsByTarget = new Map<string, number[]>();
   for (const candidate of value.approvals) {
     const approval = parseTargetApproval(candidate);
     if (
@@ -1684,8 +1685,17 @@ function parseTargetStudioData(value: unknown, workspaceId: string): TargetStudi
     const revisionKey = `${approval.targetId}:${approval.targetRevision}`;
     if (revisionKeys.has(revisionKey)) return null;
     revisionKeys.add(revisionKey);
+    const revisions = approvalRevisionsByTarget.get(approval.targetId) ?? [];
+    revisions.push(approval.targetRevision);
+    approvalRevisionsByTarget.set(approval.targetId, revisions);
     approvals.push(approval);
     approvalsById.set(approval.id, approval);
+  }
+  for (const revisions of approvalRevisionsByTarget.values()) {
+    const sorted = [...revisions].sort((left, right) => left - right);
+    for (let index = 1; index < sorted.length; index += 1) {
+      if ((sorted[index] ?? 0) - (sorted[index - 1] ?? 0) < 2) return null;
+    }
   }
   for (const target of targets) {
     if (target.status === "draft") {
