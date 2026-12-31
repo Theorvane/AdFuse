@@ -3000,8 +3000,17 @@ textarea {
   border-top: 0;
 }
 
+.video-picker-first .draft-option-label {
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+  overflow: visible;
+  white-space: normal;
+}
+
 .video-job-list .draft-option-label {
   flex-wrap: wrap;
+  gap: 6px;
   max-width: 100%;
   overflow: visible;
   white-space: normal;
