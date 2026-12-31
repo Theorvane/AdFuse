@@ -311,7 +311,7 @@ if (DIFF_ONLY) {
   checkDiffWhitespace();
   checkRequiredFiles();
   checkSecrets();
-  for (const script of ["typecheck", "lint", "test"]) {
+  for (const script of ["typecheck", "lint", "test", "build"]) {
     runNpmScript(script);
   }
 }
