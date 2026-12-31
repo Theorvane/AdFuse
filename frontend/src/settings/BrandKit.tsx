@@ -2,7 +2,6 @@ import {
   Alert,
   Badge,
   Button,
-  EmptyState,
   Field,
   Input,
   Label,
@@ -36,13 +35,13 @@ import {
   type MediaAssetKind,
   type WorkspaceId,
 } from "../../../src/studio.ts";
+import { BrandMonogram } from "../components/Icons.tsx";
 import type { StudioClient } from "../sources/client.ts";
 import { createWorkspaceConfigFlow } from "./workspace-config-flow.ts";
 
 interface BrandKitProps {
   readonly client: StudioClient;
   readonly workspaceId: WorkspaceId;
-  readonly workspaceName: string;
 }
 
 const MEDIA_KIND_LABELS: Record<MediaAssetKind, string> = {
@@ -161,12 +160,9 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
       <header className="page-head">
         <div className="page-head-copy">
           <h1 className="page-title" id="brand-title" tabIndex={-1}>
-            미디어 · 브랜드 키트
+            브랜드
           </h1>
-          <p className="page-lead">
-            브랜드명·팔레트·톤과 로컬 미디어 자산 메타데이터를 편집합니다. 저장한 브랜드 키트는
-            워크스페이스별로 보관되며, 이미지 업로드나 외부 URL 가져오기는 없습니다.
-          </p>
+          <p className="page-lead">영상에 쓰일 이름, 색상, 말투를 정하세요.</p>
         </div>
       </header>
 
@@ -185,7 +181,6 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
           <p>{snapshot.loadProblem.detail}</p>
           <div className="alert-actions">
             <Button
-              className="ctl"
               onClick={() => {
                 void flow.load();
               }}
@@ -207,7 +202,7 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                 ref={formHeadingRef}
                 tabIndex={-1}
               >
-                브랜드 아이덴티티
+                브랜드 설정
               </h2>
               <div className="form-head-badges">
                 {brandDirty ? <Badge variant="warning">저장되지 않은 변경</Badge> : null}
@@ -243,39 +238,15 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
               </RadioGroup>
             </fieldset>
 
-            <div className="brand-id-row">
-              <div
-                aria-label="브랜드 로고 플레이스홀더"
-                className="logo-placeholder"
-                role="img"
-                style={previewStyle}
-              >
-                <svg aria-hidden="true" viewBox="0 0 32 32">
-                  <rect className="bp-ink" height="12" width="12" x="2" y="2" />
-                  <rect className="bp-accent" height="12" width="12" x="18" y="2" />
-                  <rect className="bp-accent" height="12" width="12" x="2" y="18" />
-                  <rect className="bp-ink" height="12" width="12" x="18" y="18" />
-                </svg>
-              </div>
-              <div className="brand-id-copy">
-                <Field
-                  className="form-field"
-                  description="로고는 지오메트릭 플레이스홀더이며 이미지 업로드는 포함되지 않습니다."
-                  id="brand-name"
-                  label="브랜드명"
-                  required
-                >
-                  <Input
-                    autoComplete="off"
-                    className="ctl-input"
-                    disabled={busy}
-                    maxLength={24}
-                    onChange={(event) => flow.updateBrandDraft({ name: event.target.value })}
-                    value={draft.name}
-                  />
-                </Field>
-              </div>
-            </div>
+            <Field className="form-field" id="brand-name" label="브랜드명" required>
+              <Input
+                autoComplete="off"
+                disabled={busy}
+                maxLength={24}
+                onChange={(event) => flow.updateBrandDraft({ name: event.target.value })}
+                value={draft.name}
+              />
+            </Field>
 
             <fieldset className="field-group">
               <legend className="field-legend">브랜드 팔레트</legend>
@@ -304,7 +275,7 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                       />
                       <Input
                         autoComplete="off"
-                        className="ctl-input color-hex"
+                        className="color-hex"
                         disabled={busy}
                         id={`brand-${field.key}-hex`}
                         maxLength={7}
@@ -322,7 +293,7 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
 
             <Field
               className="form-field"
-              description="톤은 미리보기 캡션과 이후 승인 구성에 표시됩니다."
+              description="미리보기 캡션과 승인 구성에 표시됩니다."
               id="brand-tone"
               label="브랜드 톤"
             >
@@ -333,7 +304,7 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                 }}
                 value={draft.tone}
               >
-                <SelectTrigger className="ctl-input" id="brand-tone">
+                <SelectTrigger className="ctl-select" id="brand-tone">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -345,35 +316,6 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                 </SelectContent>
               </Select>
             </Field>
-
-            <div className="brand-live" style={previewStyle}>
-              <div className="brand-live-card">
-                <div className="brand-live-top">
-                  <svg aria-hidden="true" viewBox="0 0 32 32">
-                    <rect className="bl-ink" height="12" width="12" x="2" y="2" />
-                    <rect className="bl-accent" height="12" width="12" x="18" y="2" />
-                    <rect className="bl-accent" height="12" width="12" x="2" y="18" />
-                    <rect className="bl-ink" height="12" width="12" x="18" y="18" />
-                  </svg>
-                  <span className="brand-live-name">{draft.name.trim() || "브랜드명"}</span>
-                </div>
-                <p className="brand-live-headline">
-                  한 소스, 네 채널.
-                  <br />
-                  태도는 그대로.
-                </p>
-                <div className="brand-live-tags">
-                  <span className="brand-live-accent">
-                    <span aria-hidden="true" className="brand-live-square" />
-                    액센트 {previewAccent}
-                  </span>
-                  <span className="brand-live-tone">{draft.tone}</span>
-                </div>
-              </div>
-              <p className="contrast-note">
-                {contrastSummary(draft.accent, draft.ink, draft.paper)}
-              </p>
-            </div>
 
             {snapshot.brandProblem !== null ? (
               <Alert
@@ -393,7 +335,6 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                 {snapshot.brandProblem.code === "conflict" ? (
                   <div className="alert-actions">
                     <Button
-                      className="ctl"
                       disabled={busy}
                       onClick={() => {
                         void handleReloadBrand();
@@ -427,36 +368,49 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
             ) : null}
 
             <div className="form-actions">
-              <Button className="ctl" disabled={busy} size="sm" type="submit" variant="primary">
-                {snapshot.brandSubmitting ? "저장 중…" : "브랜드 설정 저장"}
-              </Button>
-              <Button
-                className="ctl"
-                disabled={busy}
-                onClick={() => applyPreset("theorvane")}
-                size="sm"
-                type="button"
-                variant="secondary"
-              >
-                Theorvane 기본값으로
+              <Button disabled={busy} size="sm" type="submit" variant="primary">
+                {snapshot.brandSubmitting ? "저장 중…" : "저장"}
               </Button>
             </div>
           </form>
 
           <div className="settings-col">
+            <div className="brand-live" style={previewStyle}>
+              <div className="brand-live-card">
+                <div className="brand-live-top">
+                  <BrandMonogram name={draft.name} />
+                  <span className="brand-live-name">{draft.name.trim() || "브랜드명"}</span>
+                </div>
+                <p className="brand-live-headline">
+                  한 소스, 네 채널.
+                  <br />
+                  태도는 그대로.
+                </p>
+                <div className="brand-live-tags">
+                  <span className="brand-live-accent">
+                    <span aria-hidden="true" className="brand-live-square" />
+                    액센트 {previewAccent}
+                  </span>
+                  <span className="brand-live-tone">{draft.tone}</span>
+                </div>
+              </div>
+              <p className="contrast-note">
+                {contrastSummary(draft.accent, draft.ink, draft.paper)}
+              </p>
+            </div>
+
+            <Separator className="section-sep" />
+
             <section className="flat-block" aria-labelledby="media-title">
               <div className="flat-block-head">
                 <h2 className="section-heading" id="media-title">
-                  로컬 미디어 자산
+                  미디어 자산
                 </h2>
                 <span className="count-note">{draft.mediaAssets.length}개</span>
               </div>
 
               {draft.mediaAssets.length === 0 ? (
-                <EmptyState
-                  description="파일명과 라벨만 안전한 로컬 참조로 추가할 수 있습니다. 실제 업로드나 외부 URL 가져오기는 없습니다."
-                  title="저장된 로컬 미디어 자산이 없습니다"
-                />
+                <p className="field-hint media-empty">저장된 미디어 자산이 없습니다.</p>
               ) : (
                 <div className="media-grid">
                   {(() => {
@@ -487,7 +441,7 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                           </div>
                           <Button
                             aria-label={`미디어 자산 제거: ${asset.label.trim() || asset.filename.trim() || occurrence + 1}`}
-                            className="ctl media-tile-remove"
+                            className="media-tile-remove"
                             disabled={busy}
                             onClick={() =>
                               flow.updateBrandDraft({
@@ -520,7 +474,7 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                     }}
                     value={mediaKind}
                   >
-                    <SelectTrigger className="ctl-input" id="media-kind">
+                    <SelectTrigger className="ctl-select" id="media-kind">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -535,7 +489,6 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                 <Field className="form-field media-field" id="media-label" label="라벨">
                   <Input
                     autoComplete="off"
-                    className="ctl-input"
                     disabled={busy}
                     maxLength={60}
                     onChange={(event) => setMediaLabel(event.target.value)}
@@ -546,7 +499,6 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                 <Field className="form-field media-field" id="media-filename" label="로컬 파일명">
                   <Input
                     autoComplete="off"
-                    className="ctl-input"
                     disabled={busy}
                     maxLength={120}
                     onChange={(event) => setMediaFilename(event.target.value)}
@@ -555,7 +507,7 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                   />
                 </Field>
                 <Button
-                  className="ctl media-add-button"
+                  className="media-add-button"
                   disabled={busy}
                   onClick={addMediaAsset}
                   size="sm"
@@ -566,41 +518,8 @@ export function BrandKit({ client, workspaceId }: BrandKitProps) {
                 </Button>
               </div>
               <p className="field-hint media-hint">
-                실제 파일 업로드·분석·외부 전송은 없습니다. 파일명은 경로나 URL 없이 안전한 로컬
-                이름만 허용하며 변경 사항은 브랜드 설정 저장 시 함께 저장됩니다.
+                파일은 업로드되지 않고 이름만 저장됩니다. 저장을 눌러야 반영됩니다.
               </p>
-            </section>
-
-            <Separator className="section-sep" />
-
-            <section className="flat-block" aria-labelledby="brand-scope-title">
-              <div className="flat-block-head">
-                <h2 className="section-heading" id="brand-scope-title">
-                  브랜드 적용 범위
-                </h2>
-              </div>
-              <ul className="rule-list">
-                <li>
-                  <strong>컴포저 미리보기</strong>
-                  <span>
-                    액센트·잉크·페이퍼와 브랜드명이 이후 채널 프레임 미리보기에 반영됩니다.
-                  </span>
-                </li>
-                <li>
-                  <strong>스냅샷 · 명시적 재적용</strong>
-                  <span>
-                    브랜드 revision은 저장할 때마다 증가하며, 이후 초안은 생성 시점 스냅샷을
-                    유지합니다.
-                  </span>
-                </li>
-                <li>
-                  <strong>고정된 앱 크롬</strong>
-                  <span>
-                    앱 UI 강조색은 Signal Pink로 고정되며 브랜드 팔레트는 콘텐츠 미리보기에만
-                    적용됩니다.
-                  </span>
-                </li>
-              </ul>
             </section>
           </div>
         </div>

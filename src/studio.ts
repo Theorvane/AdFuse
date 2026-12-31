@@ -411,7 +411,13 @@ export function contrastFeedbackLabel(ratio: number): string {
   return "대비 낮음";
 }
 
-export const STUDIO_ERROR_CODES = ["invalid", "conflict", "unavailable"] as const;
+export const STUDIO_ERROR_CODES = [
+  "invalid",
+  "conflict",
+  "unauthorized",
+  "forbidden",
+  "unavailable",
+] as const;
 export type StudioErrorCode = (typeof STUDIO_ERROR_CODES)[number];
 
 export interface StudioApiError {
@@ -422,4 +428,55 @@ export interface StudioApiError {
 
 export interface StudioErrorResponse {
   readonly error: StudioApiError;
+}
+
+export const USER_ROLES = ["admin", "user"] as const;
+export type UserRole = (typeof USER_ROLES)[number];
+
+export function isUserRole(value: unknown): value is UserRole {
+  return typeof value === "string" && (USER_ROLES as readonly string[]).includes(value);
+}
+
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function isValidEmail(email: string): boolean {
+  if (email.length < 3 || email.length > 254) return false;
+  if (/\s/.test(email)) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+export interface AuthUser {
+  readonly id: string;
+  readonly email: string;
+  readonly role: UserRole;
+  readonly createdAt: string;
+}
+
+export interface AuthStatusResponse {
+  readonly authenticated: boolean;
+  readonly user: AuthUser | null;
+  readonly allowSignup: boolean;
+  readonly hasUsers: boolean;
+}
+
+export interface AuthSessionResponse {
+  readonly user: AuthUser;
+  readonly allowSignup: boolean;
+  readonly hasUsers: boolean;
+}
+
+export interface AuthCredentialsRequest {
+  readonly email: string;
+  readonly password: string;
+}
+
+export interface AdminSettingsResponse {
+  readonly allowSignup: boolean;
+  readonly users: readonly AuthUser[];
+}
+
+export interface UpdateAdminSettingsRequest {
+  readonly allowSignup: boolean;
 }

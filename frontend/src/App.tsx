@@ -1,14 +1,22 @@
 import {
+  Alert,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
   Avatar,
   AvatarFallback,
   Button,
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
-  EmptyState,
   IconButton,
   Label,
   RadioGroup,
@@ -19,13 +27,17 @@ import {
   SheetDescription,
   SheetTitle,
   SheetTrigger,
+  Spinner,
   Tooltip,
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
 } from "@theorvane/design-system";
 import { applyTheme, type ThemeMode } from "@theorvane/design-system/themes";
-import { useEffect, useRef, useState } from "react";
+import { type ComponentType, useCallback, useEffect, useRef, useState } from "react";
+import type { AuthSessionResponse, AuthUser } from "../../src/studio.ts";
+import { AuthScreen } from "./auth/AuthScreen.tsx";
+import { type AuthClient, AuthClientError } from "./auth/auth-client.ts";
 import { Calendar } from "./calendar/Calendar.tsx";
 import {
   type CalendarView,
@@ -37,30 +49,47 @@ import {
   type WorkspaceId,
 } from "./calendar/calendar.ts";
 import { createWorkspaceFixtures, WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
+import {
+  BrandIcon,
+  BrandLogo,
+  CalendarIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  CreateIcon,
+  LogOutIcon,
+  MenuIcon,
+  MoonIcon,
+  PlusIcon,
+  SettingsIcon,
+  SunIcon,
+} from "./components/Icons.tsx";
 import { Composer } from "./composer/Composer.tsx";
 import { BrandKit } from "./settings/BrandKit.tsx";
 import { Settings } from "./settings/Settings.tsx";
 import type { StudioClient } from "./sources/client.ts";
 import { Sources } from "./sources/Sources.tsx";
 
-type Route = "calendar" | "composer" | "sources" | "brand" | "analytics" | "settings";
+type Route = "calendar" | "composer" | "sources" | "brand" | "settings";
 
-const ROUTES: readonly Route[] = [
-  "calendar",
-  "composer",
-  "sources",
-  "brand",
-  "analytics",
-  "settings",
+const ROUTES: readonly Route[] = ["calendar", "composer", "sources", "brand", "settings"];
+
+interface NavItem {
+  readonly id: Route;
+  readonly label: string;
+  readonly icon: ComponentType<{ readonly size?: 16 | 18 }>;
+  readonly routes: readonly Route[];
+}
+
+const NAV_ITEMS: readonly NavItem[] = [
+  { id: "calendar", label: "캘린더", icon: CalendarIcon, routes: ["calendar"] },
+  { id: "composer", label: "제작", icon: CreateIcon, routes: ["composer", "sources"] },
+  { id: "brand", label: "브랜드", icon: BrandIcon, routes: ["brand"] },
+  { id: "settings", label: "설정", icon: SettingsIcon, routes: ["settings"] },
 ];
 
-const NAV_ITEMS: readonly { readonly id: Route; readonly label: string }[] = [
-  { id: "calendar", label: "런치 캘린더" },
-  { id: "composer", label: "컴포저" },
+const CREATE_STEPS: readonly { readonly id: Route; readonly label: string }[] = [
   { id: "sources", label: "소스" },
-  { id: "brand", label: "미디어 · 브랜드 키트" },
-  { id: "analytics", label: "애널리틱스" },
-  { id: "settings", label: "설정" },
+  { id: "composer", label: "스토리보드" },
 ];
 
 const THEME_STORAGE_KEY = "adfuse.theme-mode";
@@ -94,149 +123,19 @@ function hasStoredThemeOverride(): boolean {
   }
 }
 
-function NavIcon({ route }: { readonly route: Route }) {
-  if (route === "calendar") {
-    return (
-      <svg
-        aria-hidden="true"
-        fill="none"
-        focusable="false"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.7"
-        viewBox="0 0 24 24"
-      >
-        <rect height="16" rx="2" width="18" x="3" y="5" />
-        <path d="M16 3v4M8 3v4M3 10h18" />
-      </svg>
-    );
-  }
-  if (route === "composer") {
-    return (
-      <svg
-        aria-hidden="true"
-        fill="none"
-        focusable="false"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.7"
-        viewBox="0 0 24 24"
-      >
-        <path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z" />
-        <path d="M13.5 6.5l4 4" />
-      </svg>
-    );
-  }
-  if (route === "sources") {
-    return (
-      <svg
-        aria-hidden="true"
-        fill="none"
-        focusable="false"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.7"
-        viewBox="0 0 24 24"
-      >
-        <path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1 1" />
-        <path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1-1" />
-      </svg>
-    );
-  }
-  if (route === "brand") {
-    return (
-      <svg
-        aria-hidden="true"
-        fill="none"
-        focusable="false"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.7"
-        viewBox="0 0 24 24"
-      >
-        <rect height="8" rx="1" width="8" x="3" y="3" />
-        <rect height="8" rx="1" width="8" x="13" y="3" />
-        <rect height="8" rx="1" width="8" x="3" y="13" />
-        <rect height="8" rx="1" width="8" x="13" y="13" />
-      </svg>
-    );
-  }
-  if (route === "analytics") {
-    return (
-      <svg
-        aria-hidden="true"
-        fill="none"
-        focusable="false"
-        stroke="currentColor"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        strokeWidth="1.7"
-        viewBox="0 0 24 24"
-      >
-        <path d="M4 20V11M10 20V4M16 20v-6M21 20H3" />
-      </svg>
-    );
-  }
-  return (
-    <svg
-      aria-hidden="true"
-      fill="none"
-      focusable="false"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth="1.7"
-      viewBox="0 0 24 24"
-    >
-      <path d="M4 6h9M18 6h2M4 12h2M11 12h9M4 18h6M15 18h5" />
-      <circle cx="15.5" cy="6" r="2.2" />
-      <circle cx="8.5" cy="12" r="2.2" />
-      <circle cx="12.5" cy="18" r="2.2" />
-    </svg>
-  );
-}
-
-function BrandMark() {
-  return (
-    <svg aria-hidden="true" className="brand-mark" focusable="false" viewBox="0 0 32 32">
-      <rect className="lm-main" height="12" width="12" x="2" y="2" />
-      <rect className="lm-accent" height="12" width="12" x="18" y="2" />
-      <rect className="lm-accent" height="12" width="12" x="2" y="18" />
-      <rect className="lm-main" height="12" width="12" x="18" y="18" />
-    </svg>
-  );
-}
-
-function OfflineRoute() {
-  return (
-    <section aria-labelledby="analytics-title" className="view" id="view-analytics">
-      <header className="page-head">
-        <div className="page-head-copy">
-          <h1 className="page-title" id="analytics-title" tabIndex={-1}>
-            애널리틱스
-          </h1>
-        </div>
-      </header>
-      <EmptyState
-        action={
-          <Button asChild className="ctl" size="sm" variant="secondary">
-            <a href="#/calendar">
-              런치 캘린더로 돌아가기 <span aria-hidden="true">→</span>
-            </a>
-          </Button>
-        }
-        description="승인된 게시와 로컬 영수증이 쌓이면 채널별 결과를 이 화면에서 확인할 수 있습니다."
-        title="애널리틱스는 아직 오프라인 준비 단계입니다"
-      />
-    </section>
-  );
-}
-
-export function App({ client }: { readonly client: StudioClient }) {
+export function App({
+  client,
+  authClient,
+}: {
+  readonly client: StudioClient;
+  readonly authClient: AuthClient;
+}) {
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [allowSignup, setAllowSignup] = useState(true);
+  const [hasUsers, setHasUsers] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [seedNow] = useState(() => Date.now());
   const [now, setNow] = useState(seedNow);
   const [fixtures] = useState(() => createWorkspaceFixtures(seedNow));
@@ -247,15 +146,71 @@ export function App({ client }: { readonly client: StudioClient }) {
   const [calendarAnchor, setCalendarAnchor] = useState(() => todayAnchor(now));
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readInitialThemeMode());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [createRequested, setCreateRequested] = useState(false);
+  const [pendingLeave, setPendingLeave] = useState<(() => void) | null>(null);
+  const composerDirtyRef = useRef(false);
+  const leaveFocusRef = useRef<HTMLElement | null>(null);
+  const leaveConfirmedRef = useRef(false);
   const lastRouteRef = useRef(route);
+
+  // Unsaved composer edits live only in the mounted Composer, so anything that
+  // would unmount it asks first.
+  const requestLeave = useCallback((action: () => void) => {
+    if (!composerDirtyRef.current) {
+      action();
+      return;
+    }
+    const focused = document.activeElement;
+    leaveFocusRef.current = focused instanceof HTMLElement ? focused : null;
+    leaveConfirmedRef.current = false;
+    setPendingLeave(() => action);
+  }, []);
+  const handleComposerDirtyChange = useCallback((dirty: boolean) => {
+    composerDirtyRef.current = dirty;
+  }, []);
+  const handleCreateRequestHandled = useCallback(() => setCreateRequested(false), []);
+
+  useEffect(() => {
+    let active = true;
+    setAuthLoading(true);
+    setAuthError(null);
+    void authClient
+      .getStatus()
+      .then((status) => {
+        if (!active) return;
+        setCurrentUser(status.user);
+        setAllowSignup(status.allowSignup);
+        setHasUsers(status.hasUsers);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setAuthError(
+          error instanceof AuthClientError ? error.message : "계정 상태를 불러오지 못했습니다.",
+        );
+      })
+      .finally(() => {
+        if (active) setAuthLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [authClient]);
 
   useEffect(() => {
     const onHashChange = () => {
-      setRoute(routeFromHash(window.location.hash));
+      const next = routeFromHash(window.location.hash);
+      if (next !== "composer" && composerDirtyRef.current) {
+        window.history.replaceState(null, "", "#/composer");
+        requestLeave(() => {
+          window.location.hash = `#/${next}`;
+        });
+        return;
+      }
+      setRoute(next);
     };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
-  }, []);
+  }, [requestLeave]);
 
   useEffect(() => {
     applyTheme(document.documentElement, "theorvane", themeMode);
@@ -307,7 +262,7 @@ export function App({ client }: { readonly client: StudioClient }) {
 
   const workspace = WORKSPACE_MAP[workspaceId];
   const fixture = fixtures[workspaceId];
-  const routeLabel = NAV_ITEMS.find((item) => item.id === route)?.label ?? "런치 캘린더";
+  const routeLabel = NAV_ITEMS.find((item) => item.routes.includes(route))?.label ?? "캘린더";
   const themeLabel = themeMode === "dark" ? "라이트 모드" : "다크 모드";
   const themeAction = `${themeLabel}로 전환`;
 
@@ -331,45 +286,104 @@ export function App({ client }: { readonly client: StudioClient }) {
     setCalendarAnchor(todayAnchor(observed));
   }
 
-  function renderBrand() {
-    return (
-      <div className="app-brand">
-        <BrandMark />
-        <span className="brand-name">AdFuse</span>
-      </div>
-    );
+  function selectWorkspace(value: string): void {
+    if ((value !== "growth" && value !== "launch") || value === workspaceId) return;
+    requestLeave(() => setWorkspaceId(value));
+  }
+
+  function startCampaign(): void {
+    setCreateRequested(true);
+    window.location.hash = "#/composer";
+    setMobileMenuOpen(false);
+  }
+
+  function confirmLeave(): void {
+    composerDirtyRef.current = false;
+    leaveConfirmedRef.current = true;
+    leaveFocusRef.current = null;
+    setPendingLeave(null);
+    pendingLeave?.();
+  }
+
+  async function retryAuthStatus(): Promise<void> {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const status = await authClient.getStatus();
+      setCurrentUser(status.user);
+      setAllowSignup(status.allowSignup);
+      setHasUsers(status.hasUsers);
+    } catch (error) {
+      setAuthError(
+        error instanceof AuthClientError ? error.message : "계정 상태를 불러오지 못했습니다.",
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  function handleAuthenticated(session: AuthSessionResponse): void {
+    setCurrentUser(session.user);
+    setAllowSignup(session.allowSignup);
+    setHasUsers(session.hasUsers);
+  }
+
+  async function handleLogout(): Promise<void> {
+    setLoggingOut(true);
+    try {
+      await authClient.logout();
+      const status = await authClient.getStatus();
+      setCurrentUser(null);
+      setAllowSignup(status.allowSignup);
+      setHasUsers(status.hasUsers);
+      setMobileMenuOpen(false);
+    } catch {
+      setCurrentUser(null);
+      setMobileMenuOpen(false);
+    } finally {
+      setLoggingOut(false);
+    }
   }
 
   function renderWorkspaceControl(variant: "desktop" | "drawer") {
     if (variant === "drawer") {
       return (
-        <RadioGroup
-          aria-label="워크스페이스 선택"
-          className="drawer-workspaces"
-          onValueChange={(value) => {
-            if (value === "growth" || value === "launch") setWorkspaceId(value);
-          }}
-          value={workspaceId}
-        >
-          {WORKSPACES.map((item) => {
-            const selected = item.id === workspaceId;
-            return (
-              <div className={`drawer-workspace${selected ? " is-selected" : ""}`} key={item.id}>
-                <RadioGroupItem
-                  className="drawer-radio"
-                  id={`drawer-workspace-${item.id}`}
-                  value={item.id}
-                />
-                <Label className="drawer-workspace-label" htmlFor={`drawer-workspace-${item.id}`}>
-                  <Avatar className="ws-avatar">
-                    <AvatarFallback className="ws-avatar-fallback">{item.initial}</AvatarFallback>
-                  </Avatar>
-                  <span>{item.name}</span>
-                </Label>
-              </div>
-            );
-          })}
-        </RadioGroup>
+        <div className="drawer-workspace-section">
+          <RadioGroup
+            aria-label="워크스페이스 선택"
+            className="drawer-workspaces"
+            onValueChange={selectWorkspace}
+            value={workspaceId}
+          >
+            {WORKSPACES.map((item) => {
+              const selected = item.id === workspaceId;
+              return (
+                <div className={`drawer-workspace${selected ? " is-selected" : ""}`} key={item.id}>
+                  <RadioGroupItem
+                    className="drawer-radio"
+                    id={`drawer-workspace-${item.id}`}
+                    value={item.id}
+                  />
+                  <Label className="drawer-workspace-label" htmlFor={`drawer-workspace-${item.id}`}>
+                    <Avatar className="ws-avatar">
+                      <AvatarFallback className="ws-avatar-fallback">{item.initial}</AvatarFallback>
+                    </Avatar>
+                    <span>{item.name}</span>
+                  </Label>
+                </div>
+              );
+            })}
+          </RadioGroup>
+          <Button
+            className="drawer-new-campaign"
+            onClick={startCampaign}
+            size="sm"
+            type="button"
+            variant="primary"
+          >
+            <PlusIcon />새 캠페인
+          </Button>
+        </div>
       );
     }
     return (
@@ -377,26 +391,19 @@ export function App({ client }: { readonly client: StudioClient }) {
         <DropdownMenuTrigger asChild>
           <Button
             aria-label={`워크스페이스 전환: ${workspace.name}`}
-            className="workspace-btn ctl"
+            className="workspace-btn"
             variant="outline"
           >
             <Avatar className="ws-avatar">
               <AvatarFallback className="ws-avatar-fallback">{workspace.initial}</AvatarFallback>
             </Avatar>
             <span className="workspace-name">{workspace.name}</span>
-            <span aria-hidden="true" className="workspace-chevron">
-              ▾
-            </span>
+            <ChevronDownIcon />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="workspace-menu">
           <DropdownMenuLabel>워크스페이스</DropdownMenuLabel>
-          <DropdownMenuRadioGroup
-            onValueChange={(value) => {
-              if (value === "growth" || value === "launch") setWorkspaceId(value);
-            }}
-            value={workspaceId}
-          >
+          <DropdownMenuRadioGroup onValueChange={selectWorkspace} value={workspaceId}>
             {WORKSPACES.map((item) => (
               <DropdownMenuRadioItem className="workspace-option" key={item.id} value={item.id}>
                 <Avatar className="ws-avatar">
@@ -406,6 +413,11 @@ export function App({ client }: { readonly client: StudioClient }) {
               </DropdownMenuRadioItem>
             ))}
           </DropdownMenuRadioGroup>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem className="workspace-new-campaign" onSelect={startCampaign}>
+            <PlusIcon />
+            <span>새 캠페인</span>
+          </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
     );
@@ -415,7 +427,8 @@ export function App({ client }: { readonly client: StudioClient }) {
     return (
       <nav aria-label="워크스페이스 섹션" className="nav">
         {NAV_ITEMS.map((item) => {
-          const active = route === item.id;
+          const active = item.routes.includes(route);
+          const NavIcon = item.icon;
           return (
             <a
               aria-current={active ? "page" : undefined}
@@ -424,9 +437,7 @@ export function App({ client }: { readonly client: StudioClient }) {
               key={item.id}
               onClick={() => setMobileMenuOpen(false)}
             >
-              <span aria-hidden="true" className="nav-ico">
-                <NavIcon route={item.id} />
-              </span>
+              <NavIcon size={18} />
               <span className="nav-label">{item.label}</span>
             </a>
           );
@@ -435,11 +446,103 @@ export function App({ client }: { readonly client: StudioClient }) {
     );
   }
 
-  function renderSidebarFoot() {
+  function renderCreateSteps() {
+    return (
+      <nav aria-label="제작 단계" className="step-nav">
+        {CREATE_STEPS.map((step) => (
+          <a
+            aria-current={route === step.id ? "page" : undefined}
+            className="step-link"
+            href={`#/${step.id}`}
+            key={step.id}
+          >
+            {step.label}
+          </a>
+        ))}
+      </nav>
+    );
+  }
+
+  function renderSidebarFoot(user: AuthUser) {
     return (
       <div className="sidebar-foot">
-        <p className="side-note">로컬 데모 · 외부 전송 없음</p>
+        <div className="account-meta">
+          <span className="account-email" title={user.email}>
+            {user.email}
+          </span>
+          <span className="account-role">{user.role === "admin" ? "관리자" : "사용자"}</span>
+        </div>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <IconButton
+              aria-label="로그아웃"
+              disabled={loggingOut}
+              onClick={() => {
+                requestLeave(() => {
+                  void handleLogout();
+                });
+              }}
+              size="sm"
+              variant="ghost"
+            >
+              <LogOutIcon />
+            </IconButton>
+          </TooltipTrigger>
+          <TooltipContent>로그아웃</TooltipContent>
+        </Tooltip>
       </div>
+    );
+  }
+
+  if (authLoading) {
+    return (
+      <TooltipProvider delayDuration={300}>
+        <div className="auth-shell">
+          <div aria-busy="true" aria-live="polite" className="state-box" role="status">
+            <Spinner label="계정 상태를 확인하는 중" />
+            <p>계정 상태를 확인하는 중…</p>
+          </div>
+        </div>
+      </TooltipProvider>
+    );
+  }
+
+  if (authError !== null) {
+    return (
+      <TooltipProvider delayDuration={300}>
+        <div className="auth-shell">
+          <Alert role="alert" title="계정 서비스에 연결하지 못했습니다" variant="danger">
+            <p>{authError}</p>
+            <div className="alert-actions">
+              <Button
+                onClick={() => {
+                  void retryAuthStatus();
+                }}
+                size="sm"
+                type="button"
+                variant="secondary"
+              >
+                다시 시도
+              </Button>
+            </div>
+          </Alert>
+        </div>
+      </TooltipProvider>
+    );
+  }
+
+  if (currentUser === null) {
+    return (
+      <TooltipProvider delayDuration={300}>
+        <AuthScreen
+          allowSignup={allowSignup}
+          authClient={authClient}
+          hasUsers={hasUsers}
+          onAuthenticated={handleAuthenticated}
+          onToggleTheme={toggleTheme}
+          themeMode={themeMode}
+        />
+      </TooltipProvider>
     );
   }
 
@@ -458,11 +561,11 @@ export function App({ client }: { readonly client: StudioClient }) {
         <div className="app-shell">
           <aside aria-label="AdFuse 스튜디오" className="sidebar">
             <div className="sidebar-head">
-              {renderBrand()}
+              <BrandLogo />
               {renderWorkspaceControl("desktop")}
             </div>
             <div className="nav-wrap">{renderNav()}</div>
-            {renderSidebarFoot()}
+            {renderSidebarFoot(currentUser)}
           </aside>
 
           <div className="main">
@@ -476,7 +579,7 @@ export function App({ client }: { readonly client: StudioClient }) {
                       size="sm"
                       variant="outline"
                     >
-                      <span aria-hidden="true">≡</span>
+                      <MenuIcon />
                     </IconButton>
                   </SheetTrigger>
                   <SheetContent className="drawer-panel" side="left">
@@ -485,7 +588,7 @@ export function App({ client }: { readonly client: StudioClient }) {
                       워크스페이스와 스튜디오 섹션을 이동합니다.
                     </SheetDescription>
                     <div className="mobile-drawer-head">
-                      {renderBrand()}
+                      <BrandLogo />
                       <SheetClose asChild>
                         <IconButton
                           aria-label="내비게이션 닫기"
@@ -493,13 +596,13 @@ export function App({ client }: { readonly client: StudioClient }) {
                           size="sm"
                           variant="ghost"
                         >
-                          <span aria-hidden="true">×</span>
+                          <CloseIcon />
                         </IconButton>
                       </SheetClose>
                     </div>
                     {renderWorkspaceControl("drawer")}
                     <div className="nav-wrap">{renderNav()}</div>
-                    {renderSidebarFoot()}
+                    {renderSidebarFoot(currentUser)}
                   </SheetContent>
                 </Sheet>
                 <div className="topbar-crumb">
@@ -512,50 +615,15 @@ export function App({ client }: { readonly client: StudioClient }) {
               </div>
 
               <div className="topbar-actions">
-                <Button asChild className="topbar-new ctl" size="sm" variant="primary">
-                  <a href="#/composer">
-                    <span aria-hidden="true">+</span> 새 캠페인
-                  </a>
-                </Button>
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <IconButton
                       aria-label={themeAction}
-                      className="ctl-icon"
                       onClick={toggleTheme}
                       size="sm"
                       variant="outline"
                     >
-                      {themeMode === "dark" ? (
-                        <svg
-                          aria-hidden="true"
-                          className="theme-icon"
-                          fill="none"
-                          focusable="false"
-                          stroke="currentColor"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth="1.8"
-                          viewBox="0 0 24 24"
-                        >
-                          <circle cx="12" cy="12" r="4" />
-                          <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
-                        </svg>
-                      ) : (
-                        <svg
-                          aria-hidden="true"
-                          className="theme-icon"
-                          fill="none"
-                          focusable="false"
-                          stroke="currentColor"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth="1.8"
-                          viewBox="0 0 24 24"
-                        >
-                          <path d="M20 15.2A8.5 8.5 0 0 1 8.8 4 8.5 8.5 0 1 0 20 15.2Z" />
-                        </svg>
-                      )}
+                      {themeMode === "dark" ? <SunIcon /> : <MoonIcon />}
                     </IconButton>
                   </TooltipTrigger>
                   <TooltipContent>{themeAction}</TooltipContent>
@@ -564,6 +632,7 @@ export function App({ client }: { readonly client: StudioClient }) {
             </header>
 
             <main id="main-content" tabIndex={-1}>
+              {route === "composer" || route === "sources" ? renderCreateSteps() : null}
               {route === "calendar" ? (
                 <Calendar
                   anchor={calendarAnchor}
@@ -580,9 +649,11 @@ export function App({ client }: { readonly client: StudioClient }) {
               ) : route === "composer" ? (
                 <Composer
                   client={client}
+                  createRequested={createRequested}
                   key={workspaceId}
+                  onCreateRequestHandled={handleCreateRequestHandled}
+                  onDirtyChange={handleComposerDirtyChange}
                   workspaceId={workspaceId}
-                  workspaceName={workspace.name}
                 />
               ) : route === "sources" ? (
                 <Sources
@@ -592,25 +663,56 @@ export function App({ client }: { readonly client: StudioClient }) {
                   workspaceName={workspace.name}
                 />
               ) : route === "brand" ? (
-                <BrandKit
-                  client={client}
-                  key={workspaceId}
-                  workspaceId={workspaceId}
-                  workspaceName={workspace.name}
-                />
-              ) : route === "settings" ? (
-                <Settings
-                  client={client}
-                  key={workspaceId}
-                  workspaceId={workspaceId}
-                  workspaceName={workspace.name}
-                />
+                <BrandKit client={client} key={workspaceId} workspaceId={workspaceId} />
               ) : (
-                <OfflineRoute />
+                <Settings
+                  authClient={authClient}
+                  client={client}
+                  currentUser={currentUser}
+                  key={workspaceId}
+                  onSignupSettingChange={setAllowSignup}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
+                />
               )}
             </main>
           </div>
         </div>
+        <AlertDialog
+          onOpenChange={(open) => {
+            if (!open) setPendingLeave(null);
+          }}
+          open={pendingLeave !== null}
+        >
+          <AlertDialogContent
+            className="dialog-panel"
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              const target = leaveFocusRef.current;
+              leaveFocusRef.current = null;
+              const confirmed = leaveConfirmedRef.current;
+              leaveConfirmedRef.current = false;
+              if (target?.isConnected) {
+                target.focus({ preventScroll: true });
+                return;
+              }
+              if (!confirmed) {
+                document.getElementById("main-content")?.focus({ preventScroll: true });
+              }
+            }}
+          >
+            <AlertDialogTitle>저장하지 않고 나갈까요?</AlertDialogTitle>
+            <AlertDialogDescription>
+              스토리보드에 저장하지 않은 변경이 있습니다. 지금 나가면 변경 내용이 사라집니다.
+            </AlertDialogDescription>
+            <div className="dialog-actions">
+              <AlertDialogCancel type="button">계속 편집</AlertDialogCancel>
+              <AlertDialogAction onClick={confirmLeave} type="button">
+                저장하지 않고 나가기
+              </AlertDialogAction>
+            </div>
+          </AlertDialogContent>
+        </AlertDialog>
       </div>
     </TooltipProvider>
   );

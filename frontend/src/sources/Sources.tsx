@@ -16,8 +16,9 @@ import {
   Textarea,
 } from "@theorvane/design-system";
 import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { Source, SourceKind, SourceProvenance, WorkspaceId } from "../../../src/studio.ts";
+import type { Source, SourceKind, WorkspaceId } from "../../../src/studio.ts";
 import { formatKstDateTime } from "../calendar/calendar.ts";
+import { PlusIcon } from "../components/Icons.tsx";
 import type { StudioClient } from "./client.ts";
 import { createSourcesFlow } from "./sources-flow.ts";
 
@@ -31,12 +32,6 @@ const KIND_LABELS: Record<SourceKind, string> = {
   webpage: "웹페이지",
   app: "앱",
   manual: "매뉴얼",
-};
-
-const PROVENANCE_LABELS: Record<SourceProvenance, string> = {
-  pasted: "붙여넣은 텍스트",
-  "explicit-sample": "명시적 샘플",
-  "demo-seed": "데모 시드",
 };
 
 function formatSourceTime(iso: string): string {
@@ -64,6 +59,9 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
     snapshot.loadProblem !== null;
   const conflictReloadBusy = snapshot.submitting || snapshot.conflictReloading;
   const formTitle = snapshot.editing === null ? "새 소스 추가" : "소스 편집";
+  const showSample =
+    (snapshot.draft.url.trim().length > 0 && snapshot.draft.content.trim().length === 0) ||
+    snapshot.draft.useSample;
 
   function focusForm(): void {
     formHeadingRef.current?.scrollIntoView({ block: "start" });
@@ -97,21 +95,13 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
       <header className="page-head">
         <div className="page-head-copy">
           <h1 className="page-title" id="sources-title" tabIndex={-1}>
-            소스 라이브러리
+            소스
           </h1>
-          <p className="page-lead">
-            URL 참조와 붙여넣은 사실을 저장·수정합니다. 모든 입력은 로컬 불활성 텍스트로 저장됩니다.
-          </p>
+          <p className="page-lead">제품 소개나 웹페이지 내용을 모아두는 곳입니다.</p>
         </div>
         <div className="page-head-aside">
-          <Button
-            className="ctl"
-            disabled={busy}
-            onClick={handleCreate}
-            size="sm"
-            variant="secondary"
-          >
-            <span aria-hidden="true">+</span> 새 소스 추가
+          <Button disabled={busy} onClick={handleCreate} size="sm" variant="primary">
+            <PlusIcon />새 소스
           </Button>
         </div>
       </header>
@@ -133,7 +123,6 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
               <p>{snapshot.loadProblem.detail}</p>
               <div className="alert-actions">
                 <Button
-                  className="ctl"
                   onClick={() => {
                     void flow.load();
                   }}
@@ -148,17 +137,11 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
           ) : snapshot.sources.length === 0 ? (
             <EmptyState
               action={
-                <Button
-                  className="ctl"
-                  disabled={busy}
-                  onClick={handleCreate}
-                  size="sm"
-                  variant="primary"
-                >
+                <Button disabled={busy} onClick={handleCreate} size="sm" variant="primary">
                   첫 소스 추가
                 </Button>
               }
-              description="URL 참조나 붙여넣은 사실을 저장하면 이 워크스페이스의 소스 라이브러리에 표시됩니다. 다른 워크스페이스의 소스는 여기에 보이지 않습니다."
+              description="제품 소개나 웹페이지 내용을 저장하면 여기에 표시됩니다."
               title={`${workspaceName}에 저장된 소스가 없습니다`}
             />
           ) : (
@@ -168,16 +151,14 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
                   <div className="source-card-head">
                     <div className="source-card-copy">
                       <h3 className="source-card-title">{source.title ?? "제목 없는 소스"}</h3>
-                      <p className="source-meta-line">
+                      <p className="meta-line">
                         <span>{KIND_LABELS[source.kind]}</span>
-                        <span>{PROVENANCE_LABELS[source.provenance]}</span>
-                        {source.revision > 1 ? <span>r{source.revision}</span> : null}
                         <span>수정 {formatSourceTime(source.updatedAt)}</span>
                       </p>
                     </div>
                     <Button
                       aria-label={`소스 편집: ${source.title ?? KIND_LABELS[source.kind]}`}
-                      className="ctl source-card-edit"
+                      className="source-card-edit"
                       disabled={busy}
                       onClick={() => handleEdit(source)}
                       size="sm"
@@ -188,10 +169,9 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
                     </Button>
                   </div>
                   {source.url !== null ? (
-                    <div className="source-url">
-                      <span className="source-url-label">URL 참조 · 가져오지 않음</span>
+                    <p className="source-url" title={source.url}>
                       <code>{source.url}</code>
-                    </div>
+                    </p>
                   ) : null}
                   <p className="source-content">{source.content}</p>
                 </article>
@@ -219,7 +199,7 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
                 }}
                 value={snapshot.draft.kind}
               >
-                <SelectTrigger className="ctl-input" id="source-kind">
+                <SelectTrigger className="ctl-select" id="source-kind">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -233,7 +213,6 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
             <Field className="form-field" id="source-title" label="제목 (선택)">
               <Input
                 autoComplete="off"
-                className="ctl-input"
                 disabled={busy}
                 maxLength={200}
                 onChange={(event) => flow.updateDraft("title", event.target.value)}
@@ -244,13 +223,12 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
 
             <Field
               className="form-field"
-              description="URL은 참조로만 저장하며 자동으로 가져오지 않습니다."
+              description="주소만 저장되며 내용을 자동으로 가져오지 않습니다."
               id="source-url"
               label="URL 참조 (선택)"
             >
               <Input
                 autoComplete="off"
-                className="ctl-input"
                 disabled={busy}
                 inputMode="url"
                 maxLength={2048}
@@ -260,14 +238,8 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
               />
             </Field>
 
-            <Field
-              className="form-field"
-              description="URL만 입력하려면 아래 명시적 샘플을 선택하거나 사실을 직접 붙여넣으세요."
-              id="source-content"
-              label="붙여넣은 텍스트 · 사실"
-            >
+            <Field className="form-field" id="source-content" label="붙여넣은 텍스트 · 사실">
               <Textarea
-                className="ctl-textarea"
                 disabled={busy}
                 maxLength={200000}
                 onChange={(event) => flow.updateDraft("content", event.target.value)}
@@ -277,17 +249,19 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
               />
             </Field>
 
-            <div className="check-row">
-              <Checkbox
-                checked={snapshot.draft.useSample}
-                disabled={busy}
-                id="source-use-sample"
-                onCheckedChange={(checked) => flow.updateDraft("useSample", checked === true)}
-              />
-              <Label className="check-row-label" htmlFor="source-use-sample">
-                URL만 입력한 경우 명시적 샘플 텍스트 사용
-              </Label>
-            </div>
+            {showSample ? (
+              <div className="check-row">
+                <Checkbox
+                  checked={snapshot.draft.useSample}
+                  disabled={busy}
+                  id="source-use-sample"
+                  onCheckedChange={(checked) => flow.updateDraft("useSample", checked === true)}
+                />
+                <Label className="check-row-label" htmlFor="source-use-sample">
+                  URL만 입력한 경우 명시적 샘플 텍스트 사용
+                </Label>
+              </div>
+            ) : null}
 
             {snapshot.formProblem !== null ? (
               <Alert
@@ -307,7 +281,6 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
                 {snapshot.formProblem.code === "conflict" ? (
                   <div className="alert-actions">
                     <Button
-                      className="ctl"
                       disabled={conflictReloadBusy}
                       onClick={() => {
                         void handleConflictReload();
@@ -341,7 +314,7 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
             ) : null}
 
             <div className="form-actions">
-              <Button className="ctl" disabled={busy} size="sm" type="submit" variant="primary">
+              <Button disabled={busy} size="sm" type="submit" variant="primary">
                 {snapshot.submitting
                   ? "저장 중…"
                   : snapshot.editing === null
@@ -350,7 +323,6 @@ export function Sources({ client, workspaceId, workspaceName }: SourcesProps) {
               </Button>
               {snapshot.editing !== null ? (
                 <Button
-                  className="ctl"
                   disabled={busy}
                   onClick={handleCancel}
                   size="sm"

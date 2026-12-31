@@ -7,6 +7,7 @@ import { basename, join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { createServer as createViteServer } from "vite";
 import { createViteConfig } from "../frontend/vite.config.ts";
+import { createAuthService, SESSION_COOKIE_NAME } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioHttpServer } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
@@ -289,7 +290,7 @@ interface AxNode {
 
 describe("composer Chromium keyboard regressions", () => {
   it("preserves dirty drafts, focus, accessible names and ledger spacing", {
-    timeout: 90000,
+    timeout: 120000,
   }, async (t: TestContext) => {
     const chromePath = findChromium();
     if (chromePath === null) {
@@ -311,11 +312,17 @@ describe("composer Chromium keyboard regressions", () => {
 
     db = openStudioDatabase(join(dir, "studio.sqlite"));
     const service = createStudioService(db);
-    apiServer = createStudioHttpServer({ service });
+    const authService = createAuthService(db);
+    const reg = authService.register({ email: "e2e@example.com", password: "e2e-password-1" });
+    assert.equal(reg.ok, true);
+    if (!reg.ok) return;
+    const sessionCookie = `${SESSION_COOKIE_NAME}=${encodeURIComponent(reg.token)}`;
+    apiServer = createStudioHttpServer({ service, authService });
     const { origin } = await apiServer.listen(0);
 
     async function api<T>(path: string, init?: RequestInit): Promise<T> {
       const headers = new Headers(init?.headers);
+      headers.set("Cookie", sessionCookie);
       if (init?.method !== undefined && init.method !== "GET") {
         headers.set("Origin", origin);
       }
@@ -375,6 +382,14 @@ describe("composer Chromium keyboard regressions", () => {
     await send("Page.enable");
     await send("Runtime.enable");
     await send("Accessibility.enable");
+    await send("Network.enable");
+    await send("Network.setCookie", {
+      name: SESSION_COOKIE_NAME,
+      value: reg.token,
+      url: webOrigin,
+      httpOnly: true,
+      sameSite: "Lax",
+    });
     await viewport(1440, 900);
 
     async function waitFor(expression: string, label: string): Promise<void> {
@@ -418,6 +433,68 @@ describe("composer Chromium keyboard regressions", () => {
           })()`,
       );
       assert.equal(clicked, true, `${label} dialog button exists`);
+    }
+    async function clickButtonLabel(label: string): Promise<void> {
+      const clicked = await evaluate(
+        `(() => {
+            const button = Array.from(document.querySelectorAll('button')).find((el) => el.textContent?.trim() === ${q(label)});
+            if (!button) return false;
+            button.click();
+            return true;
+          })()`,
+      );
+      assert.equal(clicked, true, `${label} button exists`);
+    }
+    async function clickTab(label: string): Promise<void> {
+      const clicked = await evaluate(
+        `(() => {
+            const trigger = Array.from(document.querySelectorAll('[role="tab"]')).find((el) => el.textContent?.trim() === ${q(label)});
+            if (!trigger) return false;
+            trigger.click();
+            return true;
+          })()`,
+      );
+      assert.equal(clicked, true, `${label} tab exists`);
+      await sleep(60);
+    }
+    async function mouseClickExpression(expression: string, label: string): Promise<void> {
+      const point = await evaluate(
+        `(() => {
+            const el = ${expression};
+            if (!el) return null;
+            const rect = el.getBoundingClientRect();
+            return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+          })()`,
+      );
+      assert.ok(point !== null && typeof point === "object", `${label} exists`);
+      const { x, y } = point as { readonly x: number; readonly y: number };
+      await send("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        x,
+        y,
+        button: "left",
+        clickCount: 1,
+      });
+      await send("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x,
+        y,
+        button: "left",
+        clickCount: 1,
+      });
+      await sleep(80);
+    }
+    async function visibleEditorPanels(): Promise<unknown> {
+      return await evaluate(
+        `(() => {
+            const panels = Array.from(document.querySelectorAll('.editor-panel'));
+            const visible = panels.filter((panel) => {
+              const style = getComputedStyle(panel);
+              return !panel.hidden && style.display !== 'none';
+            });
+            return { total: panels.length, visible: visible.length };
+          })()`,
+      );
     }
     async function focusRadio(id: string): Promise<void> {
       const focused = await evaluate(
@@ -670,10 +747,10 @@ describe("composer Chromium keyboard regressions", () => {
     // Wrapping from the first scene to the last scrolls the first out of view.
     // On conflict, restore it below the sticky header only while it owns focus.
     for (const [width, height] of [
-      [390, 844],
-      [768, 1024],
-      [1024, 768],
-      [1440, 900],
+      [390, 360],
+      [768, 360],
+      [1024, 360],
+      [1440, 360],
     ] as const) {
       await viewport(width, height);
       for (const tabAway of [false, true]) {
@@ -725,9 +802,165 @@ describe("composer Chromium keyboard regressions", () => {
       assert.ok(sceneRadioNames.includes(`${role} 장면 미리보기`), `${role} radio name`);
     }
 
+    // Switching editor tabs keeps force-mounted values and shows only the active panel.
+    await setInput("composer-draft-name", "Tab Unsaved Draft");
+    await setInput("scene-hook-title", "Tab Unsaved Scene");
+    await setInput("copy-youtube-title", "Tab Unsaved Copy");
+    await waitFor(
+      `document.body.textContent?.includes("저장되지 않은 변경") === true`,
+      "dirty after tab edits",
+    );
+    assert.deepEqual(await visibleEditorPanels(), { total: 3, visible: 1 });
+    for (const tab of ["채널 카피", "설정", "장면"] as const) {
+      await clickTab(tab);
+      assert.deepEqual(
+        await visibleEditorPanels(),
+        { total: 3, visible: 1 },
+        `${tab} tab shows one editor panel`,
+      );
+      assert.equal(
+        await evaluate(`document.getElementById("composer-draft-name")?.value`),
+        "Tab Unsaved Draft",
+      );
+      assert.equal(
+        await evaluate(`document.getElementById("scene-hook-title")?.value`),
+        "Tab Unsaved Scene",
+      );
+      assert.equal(
+        await evaluate(`document.getElementById("copy-youtube-title")?.value`),
+        "Tab Unsaved Copy",
+      );
+    }
+
+    // Creating a storyboard while dirty asks first and cancel keeps edits and drafts intact.
+    const draftsBeforeCreate = await api("/api/workspaces/growth/drafts");
+    await clickButtonLabel("새 스토리보드");
+    await waitFor(`document.getElementById("composer-create-form") !== null`, "create form");
+    await evaluate(
+      `document.getElementById("composer-create-form").querySelector('button[type="submit"]').click()`,
+    );
+    await waitFor(`document.querySelector('[role="alertdialog"]') !== null`, "dirty create dialog");
+    assert.equal(
+      await evaluate(
+        `document.querySelector('[role="alertdialog"]')?.textContent?.includes("변경 버리고 만들기")`,
+      ),
+      true,
+      "dirty create dialog offers discard-and-create",
+    );
+    await clickDialogButton("취소");
+    await waitFor(
+      `document.querySelector('[role="alertdialog"]') === null`,
+      "create dialog closed",
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("composer-draft-name")?.value`),
+      "Tab Unsaved Draft",
+    );
+    assert.deepEqual(await api("/api/workspaces/growth/drafts"), draftsBeforeCreate);
+
+    // Cancelling a dirty workspace switch falls back to main content because the
+    // remembered workspace menu item is unmounted when the dropdown closes.
+    await viewport(1440, 900);
+    await mouseClickExpression(
+      `document.querySelector('button[aria-label^="워크스페이스 전환"]')`,
+      "workspace menu trigger",
+    );
+    await waitFor(`document.querySelector('[role="menuitem"]') !== null`, "workspace menu items");
+    await mouseClickExpression(
+      `Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"]')).find((el) => el.textContent?.includes("Theorvane Launch"))`,
+      "Theorvane Launch workspace option",
+    );
+    await waitFor(
+      `document.querySelector('[role="alertdialog"]') !== null`,
+      "dirty workspace leave dialog",
+    );
+    assert.equal(
+      await evaluate(
+        `document.querySelector('[role="alertdialog"]')?.textContent?.includes("저장하지 않고 나갈까요?")`,
+      ),
+      true,
+      "dirty workspace leave dialog is the leave guard",
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("composer-draft-name")?.value`),
+      "Tab Unsaved Draft",
+    );
+    await key("Escape");
+    await waitFor(
+      `document.querySelector('[role="alertdialog"]') === null`,
+      "workspace leave dialog canceled",
+    );
+    await waitFor(
+      `document.activeElement?.id === "main-content"`,
+      "workspace leave cancel focus falls back to main",
+    );
+    assert.equal(await activeElementId(), "main-content");
+    assert.match(
+      (await evaluate(`document.querySelector(".topbar-workspace")?.textContent ?? ""`)) as string,
+      /Theorvane Growth/,
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("composer-draft-name")?.value`),
+      "Tab Unsaved Draft",
+    );
+
+    // Leaving for Sources with a dirty draft warns; cancel keeps route/value, confirm lands on Sources.
+    const clickSourcesStep = async (): Promise<void> => {
+      const clicked = await evaluate(
+        `(() => { const link = document.querySelector('.step-link[href="#/sources"]'); if (!link) return false; link.click(); return true; })()`,
+      );
+      assert.equal(clicked, true, "sources step link exists");
+    };
+    await clickSourcesStep();
+    await waitFor(`document.querySelector('[role="alertdialog"]') !== null`, "leave dialog");
+    assert.equal(await evaluate("location.hash"), "#/composer");
+    assert.equal(
+      await evaluate(
+        `document.getElementById("view-composer") !== null && document.getElementById("view-sources") === null`,
+      ),
+      true,
+      "dirty leave keeps the composer route",
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("composer-draft-name")?.value`),
+      "Tab Unsaved Draft",
+    );
+    await clickDialogButton("계속 편집");
+    await waitFor(
+      `document.querySelector('[role="alertdialog"]') === null`,
+      "leave dialog canceled",
+    );
+    assert.equal(await evaluate("location.hash"), "#/composer");
+    assert.equal(await evaluate(`document.getElementById("view-composer") !== null`), true);
+    assert.equal(
+      await evaluate(`document.getElementById("composer-draft-name")?.value`),
+      "Tab Unsaved Draft",
+    );
+    await clickSourcesStep();
+    await waitFor(`document.querySelector('[role="alertdialog"]') !== null`, "leave dialog again");
+    await clickDialogButton("저장하지 않고 나가기");
+    await waitFor(
+      `location.hash === "#/sources" && document.getElementById("view-sources") !== null`,
+      "sources route",
+    );
+    await waitFor(`document.querySelector(".source-card") !== null`, "sources loaded");
+
     // Ledger timestamps stay separated from event bodies at mobile, tablet and desktop widths.
     await viewport(390, 844);
     await go("#/calendar");
+    await waitFor(`document.querySelector("details.fold") !== null`, "calendar activity fold");
+    await evaluate(`(() => {
+        const details = Array.from(document.querySelectorAll("details.fold")).find((item) =>
+          item.querySelector("summary")?.textContent?.includes("활동 기록"),
+        );
+        if (!details) return false;
+        if (!details.open) details.querySelector("summary")?.click();
+        return details.open;
+      })()`);
+    await waitFor(
+      `Array.from(document.querySelectorAll("details.fold")).some((item) => item.open && item.querySelector("summary")?.textContent?.includes("활동 기록"))`,
+      "activity fold open",
+    );
     await waitFor(`document.querySelectorAll(".event-item").length > 0`, "calendar ledger events");
     await sleep(150);
     for (const [width, height] of [

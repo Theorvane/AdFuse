@@ -16,12 +16,14 @@ import {
   type StudioErrorResponse,
   type WorkspaceSettingsResponse,
 } from "../src/studio.ts";
+import { type AuthFailure, type AuthService, SESSION_COOKIE_NAME, SESSION_TTL_MS } from "./auth.ts";
 import type { ServiceFailure, StudioService } from "./studio-service.ts";
 
 export const MAX_STUDIO_BODY_BYTES = 1024 * 1024;
 
 export interface StudioHttpServerOptions {
   readonly service: StudioService;
+  readonly authService: AuthService;
   readonly staticDir?: string;
 }
 
@@ -41,7 +43,12 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".woff2": "font/woff2",
 };
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Cache-Control": "no-store",
@@ -49,8 +56,52 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
     "Content-Type": "application/json; charset=utf-8",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
+    ...extraHeaders,
   });
   res.end(body);
+}
+
+function readSessionToken(req: IncomingMessage): string | null {
+  const header = req.headers.cookie;
+  if (typeof header !== "string" || header.length === 0) return null;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    if (name !== SESSION_COOKIE_NAME) continue;
+    const rawValue = part.slice(eq + 1).trim();
+    if (rawValue.length === 0) return null;
+    try {
+      return decodeURIComponent(rawValue);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function sessionCookieHeader(token: string): string {
+  const maxAgeSeconds = Math.floor(SESSION_TTL_MS / 1000);
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`;
+}
+
+function clearSessionCookieHeader(): string {
+  return `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
+}
+
+function httpStatusForCode(code: StudioErrorCode): number {
+  switch (code) {
+    case "conflict":
+      return 409;
+    case "unauthorized":
+      return 401;
+    case "forbidden":
+      return 403;
+    case "unavailable":
+      return 503;
+    default:
+      return 400;
+  }
 }
 
 function sendError(
@@ -199,14 +250,110 @@ function toApiPath(pathname: string): string | null {
   return null;
 }
 
-function sendServiceFailure(res: ServerResponse, failure: ServiceFailure): void {
-  sendError(
-    res,
-    failure.code === "conflict" ? 409 : 400,
-    failure.code,
-    failure.message,
-    failure.issues,
-  );
+function sendServiceFailure(res: ServerResponse, failure: ServiceFailure | AuthFailure): void {
+  sendError(res, httpStatusForCode(failure.code), failure.code, failure.message, failure.issues);
+}
+
+async function handleAuthApiRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  method: string,
+  apiPath: string,
+  authService: AuthService,
+): Promise<boolean> {
+  if (apiPath === "/api/auth/status" || apiPath === "/api/auth/status/") {
+    if (method !== "GET") {
+      res.setHeader("Allow", "GET");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return true;
+    }
+    const status = authService.getStatus(readSessionToken(req));
+    sendJson(res, 200, status);
+    return true;
+  }
+
+  if (apiPath === "/api/auth/register" || apiPath === "/api/auth/register/") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return true;
+    }
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return true;
+    }
+    const result = authService.register(bodyResult.body);
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return true;
+    }
+    sendJson(res, 201, result.response, { "Set-Cookie": sessionCookieHeader(result.token) });
+    return true;
+  }
+
+  if (apiPath === "/api/auth/login" || apiPath === "/api/auth/login/") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return true;
+    }
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return true;
+    }
+    const result = authService.login(bodyResult.body);
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return true;
+    }
+    sendJson(res, 200, result.response, { "Set-Cookie": sessionCookieHeader(result.token) });
+    return true;
+  }
+
+  if (apiPath === "/api/auth/logout" || apiPath === "/api/auth/logout/") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return true;
+    }
+    authService.logout(readSessionToken(req));
+    sendJson(res, 200, { ok: true }, { "Set-Cookie": clearSessionCookieHeader() });
+    return true;
+  }
+
+  if (apiPath === "/api/admin/settings" || apiPath === "/api/admin/settings/") {
+    const actor = authService.authenticate(readSessionToken(req));
+    if (method === "GET") {
+      const result = authService.getAdminSettings(actor);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return true;
+      }
+      sendJson(res, 200, result.response);
+      return true;
+    }
+    if (method === "POST") {
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) {
+        sendError(res, bodyResult.status, "invalid", bodyResult.message);
+        return true;
+      }
+      const result = authService.updateAdminSettings(actor, bodyResult.body);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return true;
+      }
+      sendJson(res, 200, result.response);
+      return true;
+    }
+    res.setHeader("Allow", "GET, POST");
+    sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+    return true;
+  }
+
+  return false;
 }
 
 async function handleApiRequest(
@@ -215,11 +362,22 @@ async function handleApiRequest(
   method: string,
   apiPath: string,
   service: StudioService,
+  authService: AuthService,
 ): Promise<void> {
+  if (await handleAuthApiRequest(req, res, method, apiPath, authService)) {
+    return;
+  }
+
   const match =
     /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset|drafts|composer)\/?$/.exec(apiPath);
   if (match === null) {
     sendError(res, 404, "invalid", "API route not found.");
+    return;
+  }
+
+  const actor = authService.authenticate(readSessionToken(req));
+  if (actor === null) {
+    sendError(res, 401, "unauthorized", "로그인이 필요합니다.");
     return;
   }
 
@@ -483,6 +641,7 @@ async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
   service: StudioService,
+  authService: AuthService,
   staticDir: string | undefined,
 ): Promise<void> {
   const boundaryFailure = checkRequestBoundary(req);
@@ -501,7 +660,7 @@ async function handleRequest(
   const method = (req.method ?? "GET").toUpperCase();
   const apiPath = toApiPath(requestUrl.pathname);
   if (apiPath !== null) {
-    await handleApiRequest(req, res, method, apiPath, service);
+    await handleApiRequest(req, res, method, apiPath, service, authService);
     return;
   }
   if (staticDir !== undefined) {
@@ -513,13 +672,15 @@ async function handleRequest(
 
 export function createStudioHttpServer(options: StudioHttpServerOptions): StudioHttpServer {
   const server = createServer((req, res) => {
-    void handleRequest(req, res, options.service, options.staticDir).catch(() => {
-      if (!res.headersSent) {
-        sendError(res, 503, "unavailable", "Local Studio service is unavailable.");
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    });
+    void handleRequest(req, res, options.service, options.authService, options.staticDir).catch(
+      () => {
+        if (!res.headersSent) {
+          sendError(res, 503, "unavailable", "Local Studio service is unavailable.");
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      },
+    );
   });
 
   return {
