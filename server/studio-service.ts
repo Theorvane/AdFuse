@@ -87,7 +87,6 @@ import {
   insertStudioStoryboardDraft,
   insertStudioVideoArtifact,
   insertStudioVideoRenderJob,
-  invalidateStudioCostEstimate,
   isStudioCostEstimateBindingCurrent,
   listStudioBudgetLedgerEntries,
   listStudioCostApprovals,
@@ -100,7 +99,7 @@ import {
   releaseStudioCostApproval,
   reserveStudioCostApproval,
   resetStudioWorkspaceConfig,
-  sweepStudioCostExpiry,
+  sweepStudioCostState,
   updateStudioBrandKit,
   updateStudioComposerState,
   updateStudioSource,
@@ -1087,25 +1086,6 @@ function readStudioCostData(db: DatabaseSync, workspaceId: WorkspaceId, nowIso: 
   };
 }
 
-function sweepStudioCostState(db: DatabaseSync, workspaceId: WorkspaceId, nowIso: string): boolean {
-  if (!sweepStudioCostExpiry(db, workspaceId, nowIso)) return false;
-  const active = listStudioCostEstimates(db, workspaceId).filter(
-    (estimate) => estimate.status === "pending" || estimate.status === "approved",
-  );
-  for (const estimate of active) {
-    if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) {
-      const result = invalidateStudioCostEstimate(db, {
-        workspaceId,
-        estimateId: estimate.id,
-        expectedRevision: estimate.revision,
-        nowIso,
-      });
-      if (result === "conflict") return false;
-    }
-  }
-  return true;
-}
-
 export function createStudioService(
   db: DatabaseSync,
   options: StudioServiceOptions = {},
@@ -1927,12 +1907,7 @@ export function createStudioService(
         );
       }
       if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) {
-        invalidateStudioCostEstimate(db, {
-          workspaceId,
-          estimateId: estimate.id,
-          expectedRevision: estimate.revision,
-          nowIso,
-        });
+        sweepStudioCostState(db, workspaceId, nowIso);
         return conflict(
           "Cost estimate binding changed after the estimate was created. Create a fresh estimate and approval.",
         );
@@ -2007,17 +1982,7 @@ export function createStudioService(
         estimate.status !== "approved" ||
         !isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)
       ) {
-        if (
-          estimate !== null &&
-          (estimate.status === "pending" || estimate.status === "approved")
-        ) {
-          invalidateStudioCostEstimate(db, {
-            workspaceId,
-            estimateId: estimate.id,
-            expectedRevision: estimate.revision,
-            nowIso,
-          });
-        }
+        sweepStudioCostState(db, workspaceId, nowIso);
         return conflict(
           "Cost approval binding is no longer current for the target workspace. Create a fresh estimate and approval.",
         );
@@ -2098,17 +2063,7 @@ export function createStudioService(
         estimate.status !== "approved" ||
         !isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)
       ) {
-        if (
-          estimate !== null &&
-          (estimate.status === "pending" || estimate.status === "approved")
-        ) {
-          invalidateStudioCostEstimate(db, {
-            workspaceId,
-            estimateId: estimate.id,
-            expectedRevision: estimate.revision,
-            nowIso,
-          });
-        }
+        sweepStudioCostState(db, workspaceId, nowIso);
         return conflict(
           "Cost approval binding is no longer current for the target workspace. Create a fresh estimate and approval.",
         );

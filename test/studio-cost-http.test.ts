@@ -28,9 +28,13 @@ interface RunningServer {
   readonly db: ReturnType<typeof openStudioDatabase>;
 }
 
-async function startServer(t: TestContext, dbPath: string): Promise<RunningServer> {
+async function startServer(
+  t: TestContext,
+  dbPath: string,
+  now?: () => Date,
+): Promise<RunningServer> {
   const db = openStudioDatabase(dbPath);
-  const service = createStudioService(db);
+  const service = createStudioService(db, now ? { now } : {});
   const server = createStudioHttpServer({ service });
   const { origin } = await server.listen(0);
   let closed = false;
@@ -63,6 +67,100 @@ async function postJson<T>(
 }
 
 describe("local cost approval and budget ledger HTTP transport", () => {
+  for (const scenario of ["expiry", "invalidation", "mixed invalidation", "damaged settlement"]) {
+    it(`returns 409 without partial or duplicate settlement on ${scenario}`, async (t) => {
+      let time = Date.parse("2026-12-01T00:00:00.000Z");
+      const { db, origin } = await startServer(
+        t,
+        join(createTempDir(t), "sweep.sqlite"),
+        () => new Date(time),
+      );
+      const base = `${origin}/api/workspaces/growth`;
+      const { draft } = await postJson<CreateStoryboardDraftResponse>(
+        `${base}/drafts`,
+        origin,
+        { sourceId: "seed-growth-manual", name: "Sweep" },
+        201,
+      );
+      const { job } = await postJson<CreateVideoRenderJobResponse>(
+        `${base}/video/jobs`,
+        origin,
+        {
+          draftId: draft.id,
+          expectedDraftRevision: 1,
+          expectedBrandRevision: 1,
+          format: "9:16",
+          channel: "youtube",
+        },
+        201,
+      );
+      async function reserve() {
+        const { estimate } = await postJson<CostEstimateResponse>(
+          `${base}/cost/estimates`,
+          origin,
+          {
+            jobId: job.id,
+            expectedJobRevision: 1,
+            expectedDraftRevision: 1,
+            expectedBrandRevision: 1,
+          },
+          201,
+        );
+        return postJson<CostApprovalActionResponse>(
+          `${base}/cost/approvals`,
+          origin,
+          {
+            estimateId: estimate.id,
+            expectedRevision: 1,
+            executionMode: "simulated",
+            confirmedTotalKrw: estimate.totalKrw,
+          },
+          200,
+        );
+      }
+      const first = await reserve();
+      time += 1000;
+      if (scenario === "mixed invalidation") {
+        await reserve();
+        db.prepare("UPDATE budget_ledger_entries SET amount_krw = 1 WHERE id = ?").run(
+          first.ledgerEntry.id,
+        );
+      } else if (scenario === "damaged settlement") {
+        await postJson(
+          `${base}/cost/consumptions`,
+          origin,
+          {
+            approvalId: first.approval.id,
+            expectedRevision: 1,
+            executionMode: "simulated",
+          },
+          200,
+        );
+        await reserve();
+        db.exec("UPDATE budget_ledger_entries SET amount_krw = 1 WHERE entry_type = 'consume'");
+      } else {
+        db.prepare(`INSERT INTO budget_ledger_entries
+          SELECT 'led_11111111-1111-4111-8111-111111111111', workspace_id, estimate_id,
+                 approval_id, job_id, 'consume', spend_kind, amount_krw, NULL, created_at
+          FROM budget_ledger_entries WHERE id = ?`).run(first.ledgerEntry.id);
+      }
+      if (scenario === "expiry") time += 16 * 60_000;
+      else db.exec("UPDATE brand_kits SET revision = revision + 1 WHERE workspace_id = 'growth'");
+      const snapshot = () => [
+        db.prepare("SELECT * FROM cost_estimates ORDER BY id").all(),
+        db.prepare("SELECT * FROM cost_approvals ORDER BY id").all(),
+        db.prepare("SELECT * FROM budget_ledger_entries ORDER BY id").all(),
+      ];
+      const before = snapshot();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await fetch(`${base}/cost`);
+        assert.equal(response.status, 409);
+        assert.equal(((await response.json()) as StudioErrorResponse).error.code, "conflict");
+        assert.deepEqual(snapshot(), before);
+      }
+    });
+  }
+
   it("serves estimate, approval, consumption, and release endpoints with validation, conflicts, and isolation", async (t) => {
     const dir = createTempDir(t);
     const server = await startServer(t, join(dir, "cost-http.sqlite"));

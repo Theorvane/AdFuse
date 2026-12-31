@@ -902,6 +902,78 @@ describe("cost studio flow", () => {
     assert.equal(costWriteSnapshot(controlled.client, "growth").pending.size, 0);
   });
 
+  for (const mode of ["load", "reload"] as const) {
+    it(`refreshes completed video and draft reads after a preview save during cost ${mode}`, async () => {
+      const controlled = createControlledClient();
+      const preview = job({ revision: 2, status: "preview" });
+      const client: StudioClient = {
+        ...controlled.client,
+        async saveVideoArtifact() {
+          return {
+            job: preview,
+            artifact: {
+              id: "art_11111111-1111-4111-8111-111111111111",
+              workspaceId: "growth",
+              jobId: JOB_ID,
+              draftId: preview.draftId,
+              draftRevision: 1,
+              brandRevision: 1,
+              brandSnapshot: brandSnapshot(),
+              kind: "preview-frame",
+              mimeType: "image/png",
+              filename: "frame.png",
+              byteSize: 3,
+              sha256: "a".repeat(64),
+              createdAt: preview.updatedAt,
+            },
+          };
+        },
+      };
+      const video = createVideoStudioFlow(client, "growth");
+      const flow = createCostStudioFlow(client, "growth");
+      const initial = { drafts: [draft()], video: videoData([job()], JOB_ID) };
+      const videoLoad = video.load();
+      await resolveGet(controlled, 0, { ...initial, composer: composerState("drf_cost") });
+      assert.equal(await videoLoad, true);
+      if (mode === "reload") {
+        const first = flow.load();
+        await resolveGet(controlled, 1, initial);
+        controlled.costGets[0]?.deferred.resolve(costData());
+        assert.equal(await first, true);
+        const action = flow.createEstimate();
+        controlled.estimateCreates[0]?.deferred.reject(new StudioClientError("conflict", "Stale"));
+        assert.equal(await action, false);
+      }
+      const index = controlled.draftLists.length;
+      const loading = mode === "load" ? flow.load() : flow.reloadAfterConflict();
+      await resolveGet(controlled, index, mode === "load" ? initial : { video: initial.video });
+      if (mode === "reload") controlled.costGets[index - 1]?.deferred.resolve(costData());
+      await flush();
+      assert.equal(
+        await video.saveArtifact(job(), {
+          kind: "preview-frame",
+          filename: "frame.png",
+          mimeType: "image/png",
+          bytesBase64: "AAAA",
+        }),
+        true,
+      );
+      if (mode === "load") controlled.costGets[index - 1]?.deferred.resolve(costData());
+      else controlled.draftLists[index]?.deferred.resolve([draft()]);
+      await flush();
+      assert.equal(controlled.videoGets.length, index + 2);
+      assert.equal(controlled.draftLists.length, index + 2);
+      controlled.costGets[index]?.deferred.resolve(costData());
+      await resolveGet(controlled, index + 1, {
+        drafts: [{ ...draft(), revision: 2 }],
+        video: videoData([preview], JOB_ID),
+      });
+      assert.equal(await loading, true);
+      assert.equal(flow.getSnapshot().jobs[0]?.revision, 2);
+      assert.equal(flow.getSnapshot().drafts[0]?.revision, 2);
+    });
+  }
+
   it("re-reads cost data when a write completes after the cost read while draft and video reads are pending", async () => {
     const controlled = createControlledClient();
     const flow = createCostStudioFlow(controlled.client, "growth");

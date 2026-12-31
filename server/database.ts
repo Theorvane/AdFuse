@@ -10,6 +10,7 @@ import {
   type BrandSnapshot,
   type BudgetLedgerEntry,
   brandPresetFor,
+  COST_ESTIMATE_TTL_MS,
   COST_EXECUTION_MODE,
   type ComposerState,
   type CostApproval,
@@ -2069,16 +2070,23 @@ function isCanonicalIsoTimestamp(value: unknown): value is string {
   return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value;
 }
 
+class CostIntegrityError extends Error {}
+
 function parseStoredCostLineItems(raw: string, estimateId: string): CostLineItem[] {
-  const parsed = JSON.parse(raw) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new CostIntegrityError(`Stored cost estimate ${estimateId} has invalid line items`);
+  }
   if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error(`Stored cost estimate ${estimateId} has invalid line items`);
+    throw new CostIntegrityError(`Stored cost estimate ${estimateId} has invalid line items`);
   }
   const items: CostLineItem[] = [];
   const seenKinds = new Set<CostLineItemKind>();
   for (const item of parsed) {
     if (typeof item !== "object" || item === null || Array.isArray(item)) {
-      throw new Error(`Stored cost estimate ${estimateId} has invalid line items`);
+      throw new CostIntegrityError(`Stored cost estimate ${estimateId} has invalid line items`);
     }
     const record = item as Record<string, unknown>;
     if (
@@ -2099,7 +2107,7 @@ function parseStoredCostLineItems(raw: string, estimateId: string): CostLineItem
       record.spendKind !== "simulated" ||
       record.approvalRequired !== true
     ) {
-      throw new Error(`Stored cost estimate ${estimateId} has invalid line items`);
+      throw new CostIntegrityError(`Stored cost estimate ${estimateId} has invalid line items`);
     }
     seenKinds.add(record.kind);
     items.push({
@@ -2131,9 +2139,12 @@ function rowToCostEstimate(row: CostEstimateRow, approvalId: string | null): Cos
     row.execution_mode !== COST_EXECUTION_MODE ||
     !isPositiveSafeRevision(Number(row.revision)) ||
     !isCostEstimateStatus(row.status) ||
+    !isCanonicalIsoTimestamp(row.created_at) ||
+    !isCanonicalIsoTimestamp(row.expires_at) ||
+    Date.parse(row.expires_at) - Date.parse(row.created_at) !== COST_ESTIMATE_TTL_MS ||
     Number(row.free_path_krw) !== 0
   ) {
-    throw new Error(`Stored cost estimate ${String(row.id)} has invalid metadata`);
+    throw new CostIntegrityError(`Stored cost estimate ${String(row.id)} has invalid metadata`);
   }
   const items = parseStoredCostLineItems(row.items_json, row.id);
   const totalKrw = Number(row.total_krw);
@@ -2141,13 +2152,13 @@ function rowToCostEstimate(row: CostEstimateRow, approvalId: string | null): Cos
     !isNonNegativeSafeInteger(totalKrw) ||
     totalKrw !== items.reduce((sum, item) => sum + item.amountKrw, 0)
   ) {
-    throw new Error(`Stored cost estimate ${row.id} has invalid total`);
+    throw new CostIntegrityError(`Stored cost estimate ${row.id} has invalid total`);
   }
   if (approvalId !== null && !isCostApprovalId(approvalId)) {
-    throw new Error(`Stored cost estimate ${row.id} has invalid approval id`);
+    throw new CostIntegrityError(`Stored cost estimate ${row.id} has invalid approval id`);
   }
   if (row.status === "pending" && approvalId !== null) {
-    throw new Error(`Stored cost estimate ${row.id} has an unexpected approval`);
+    throw new CostIntegrityError(`Stored cost estimate ${row.id} has an unexpected approval`);
   }
   if (
     (row.status === "approved" ||
@@ -2156,7 +2167,7 @@ function rowToCostEstimate(row: CostEstimateRow, approvalId: string | null): Cos
       row.status === "released") &&
     approvalId === null
   ) {
-    throw new Error(`Stored cost estimate ${row.id} is missing its approval`);
+    throw new CostIntegrityError(`Stored cost estimate ${row.id} is missing its approval`);
   }
   return {
     id: row.id,
@@ -2199,13 +2210,13 @@ function rowToCostApproval(row: CostApprovalRow): CostApproval {
     !isCostApprovalStatus(row.status) ||
     !isPositiveSafeRevision(Number(row.revision))
   ) {
-    throw new Error(`Stored cost approval ${String(row.id)} has invalid metadata`);
+    throw new CostIntegrityError(`Stored cost approval ${String(row.id)} has invalid metadata`);
   }
   if (row.status === "reserved" && row.settled_at !== null) {
-    throw new Error(`Stored cost approval ${row.id} has an unexpected settled time`);
+    throw new CostIntegrityError(`Stored cost approval ${row.id} has an unexpected settled time`);
   }
   if (row.status !== "reserved" && typeof row.settled_at !== "string") {
-    throw new Error(`Stored cost approval ${row.id} is missing its settled time`);
+    throw new CostIntegrityError(`Stored cost approval ${row.id} is missing its settled time`);
   }
   return {
     id: row.id,
@@ -2243,7 +2254,9 @@ function rowToBudgetLedgerEntry(row: BudgetLedgerEntryRow): BudgetLedgerEntry {
     (row.note !== null && typeof row.note !== "string") ||
     typeof row.created_at !== "string"
   ) {
-    throw new Error(`Stored budget ledger entry ${String(row.id)} has invalid metadata`);
+    throw new CostIntegrityError(
+      `Stored budget ledger entry ${String(row.id)} has invalid metadata`,
+    );
   }
   return {
     id: row.id,
@@ -2320,7 +2333,9 @@ export function listStudioCostEstimates(
   const approvalByEstimate = new Map<string, string>();
   for (const row of approvalRows) {
     if (approvalByEstimate.has(row.estimate_id)) {
-      throw new Error(`Stored cost approvals contain duplicate estimate ${row.estimate_id}`);
+      throw new CostIntegrityError(
+        `Stored cost approvals contain duplicate estimate ${row.estimate_id}`,
+      );
     }
     approvalByEstimate.set(row.estimate_id, row.id);
   }
@@ -2523,41 +2538,13 @@ export function insertStudioCostEstimate(db: DatabaseSync, estimate: CostEstimat
   );
 }
 
-type CloseReservedApprovalResult = "closed" | "skipped" | "conflict";
-
-function closeReservedStudioApprovalInsideTransaction(
+function releaseSweptApproval(
   db: DatabaseSync,
-  workspaceId: WorkspaceId,
-  approvalId: string,
-  status: "declined" | "released" | "expired" | "invalidated",
-  note: string,
+  approval: CostApproval,
+  status: "expired" | "invalidated",
   nowIso: string,
-): CloseReservedApprovalResult {
-  const row = db
-    .prepare(
-      `SELECT ${COST_APPROVAL_COLUMNS}
-       FROM cost_approvals
-       WHERE workspace_id = ? AND id = ?`,
-    )
-    .get(workspaceId, approvalId) as unknown as CostApprovalRow | undefined;
-  if (row === undefined) return "skipped";
-  const approval = rowToCostApproval(row);
-  if (approval.status !== "reserved") return "skipped";
-  const estimate = getStudioCostEstimate(db, workspaceId, approval.estimateId);
-  if (estimate === null || estimate.status !== "approved") return "conflict";
-  const reserveEntry = readValidatedReserveEntryInsideTransaction(
-    db,
-    workspaceId,
-    approval,
-    estimate,
-  );
-  if (reserveEntry === null) return "conflict";
-  const existingRelease = db
-    .prepare(
-      "SELECT 1 AS present FROM budget_ledger_entries WHERE approval_id = ? AND entry_type = 'release'",
-    )
-    .get(approvalId) as unknown as { readonly present: number } | undefined;
-  if (existingRelease !== undefined) return "conflict";
+): void {
+  const { workspaceId } = approval;
   db.prepare(
     `INSERT INTO budget_ledger_entries (
        id, workspace_id, estimate_id, approval_id, job_id, entry_type,
@@ -2566,12 +2553,12 @@ function closeReservedStudioApprovalInsideTransaction(
   ).run(
     `led_${randomUUID()}`,
     workspaceId,
-    reserveEntry.estimateId,
-    reserveEntry.approvalId,
-    reserveEntry.jobId,
-    reserveEntry.spendKind,
-    reserveEntry.amountKrw,
-    note,
+    approval.estimateId,
+    approval.id,
+    approval.jobId,
+    approval.spendKind,
+    approval.amountKrw,
+    status,
     nowIso,
   );
   const result = db
@@ -2580,124 +2567,82 @@ function closeReservedStudioApprovalInsideTransaction(
        SET status = ?, settled_at = ?, revision = revision + 1, updated_at = ?
        WHERE workspace_id = ? AND id = ? AND status = 'reserved' AND revision = ?`,
     )
-    .run(status, nowIso, nowIso, workspaceId, approvalId, approval.revision);
-  return Number(result.changes) === 1 ? "closed" : "conflict";
+    .run(status, nowIso, nowIso, workspaceId, approval.id, approval.revision);
+  if (Number(result.changes) !== 1)
+    throw new CostIntegrityError("Reservation changed during sweep");
 }
 
-export function sweepStudioCostExpiry(
+// Expiry and binding changes can affect the same batch. Validate every lifecycle
+// under the write lock before releasing any funds, including historical settlements
+// that contribute to the budget returned by this request.
+export function sweepStudioCostState(
   db: DatabaseSync,
   workspaceId: WorkspaceId,
   nowIso: string,
 ): boolean {
   db.exec("BEGIN IMMEDIATE");
   try {
+    const estimates = listStudioCostEstimates(db, workspaceId);
+    const approvals = new Map(listStudioCostApprovals(db, workspaceId).map((a) => [a.id, a]));
+    // Include mis-scoped entries linked to an approval in this workspace.
     const rows = db
-      .prepare(
-        `SELECT ${COST_ESTIMATE_COLUMNS.split(",")
-          .map((column) => `e.${column.trim()}`)
-          .join(", ")},
-          (SELECT a.id FROM cost_approvals a WHERE a.workspace_id = e.workspace_id AND a.estimate_id = e.id) AS approval_id
-         FROM cost_estimates e
-         WHERE e.workspace_id = ?
-           AND e.status IN ('pending', 'approved')
-           AND e.expires_at <= ?`,
-      )
-      .all(workspaceId, nowIso) as unknown as CostEstimateWithApprovalRow[];
+      .prepare(`SELECT ${BUDGET_LEDGER_ENTRY_COLUMNS}
+      FROM budget_ledger_entries WHERE workspace_id = ?
+      OR approval_id IN (SELECT id FROM cost_approvals WHERE workspace_id = ?)`)
+      .all(workspaceId, workspaceId) as unknown as BudgetLedgerEntryRow[];
+    const ledger = new Map<string, BudgetLedgerEntry[]>();
     for (const row of rows) {
-      const estimate = rowToCostEstimate(row, row.approval_id);
-      if (estimate.status === "approved" && estimate.approvalId !== null) {
-        const closed = closeReservedStudioApprovalInsideTransaction(
-          db,
-          workspaceId,
-          estimate.approvalId,
-          "expired",
-          "expired",
-          nowIso,
-        );
-        if (closed === "conflict") {
-          db.exec("ROLLBACK");
-          return false;
+      const entry = rowToBudgetLedgerEntry(row);
+      const entries = ledger.get(entry.approvalId) ?? [];
+      entries.push(entry);
+      ledger.set(entry.approvalId, entries);
+    }
+    const changes: {
+      estimate: CostEstimate;
+      approval: CostApproval | undefined;
+      status: "expired" | "invalidated";
+    }[] = [];
+    for (const estimate of estimates) {
+      const approval =
+        estimate.approvalId === null ? undefined : approvals.get(estimate.approvalId);
+      if (approval !== undefined) {
+        if (!validLedgerLifecycle(estimate, approval, ledger.get(approval.id) ?? [])) {
+          throw new CostIntegrityError("Inconsistent approval ledger");
         }
+        ledger.delete(approval.id);
+        approvals.delete(approval.id);
       }
-      const estimateResult = db
-        .prepare(
-          `UPDATE cost_estimates
-           SET status = 'expired', revision = revision + 1, updated_at = ?
-           WHERE workspace_id = ? AND id = ? AND revision = ?
-             AND status IN ('pending', 'approved')`,
-        )
-        .run(nowIso, workspaceId, estimate.id, estimate.revision);
-      if (Number(estimateResult.changes) !== 1) {
-        db.exec("ROLLBACK");
-        return false;
+      if (estimate.status !== "pending" && estimate.status !== "approved") continue;
+      if (estimate.expiresAt <= nowIso) {
+        changes.push({ estimate, approval, status: "expired" });
+      } else if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) {
+        changes.push({ estimate, approval, status: "invalidated" });
       }
+    }
+    if (approvals.size !== 0 || ledger.size !== 0) {
+      throw new CostIntegrityError("Unmatched approval or ledger entry");
+    }
+    const update = db.prepare(`UPDATE cost_estimates
+      SET status = ?, revision = revision + 1, updated_at = ?
+      WHERE workspace_id = ? AND id = ? AND revision = ? AND status = ?`);
+    for (const { estimate, approval, status } of changes) {
+      if (approval !== undefined) releaseSweptApproval(db, approval, status, nowIso);
+      const result = update.run(
+        status,
+        nowIso,
+        workspaceId,
+        estimate.id,
+        estimate.revision,
+        estimate.status,
+      );
+      if (Number(result.changes) !== 1)
+        throw new CostIntegrityError("Estimate changed during sweep");
     }
     db.exec("COMMIT");
     return true;
   } catch (error) {
     db.exec("ROLLBACK");
-    throw error;
-  }
-}
-
-export interface StudioCostEstimateInvalidate {
-  readonly workspaceId: WorkspaceId;
-  readonly estimateId: string;
-  readonly expectedRevision: number;
-  readonly nowIso: string;
-}
-
-export type StudioCostEstimateInvalidateResult = "invalidated" | "skipped" | "conflict";
-
-export function invalidateStudioCostEstimate(
-  db: DatabaseSync,
-  invalidate: StudioCostEstimateInvalidate,
-): StudioCostEstimateInvalidateResult {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const row = estimateRowWithApproval(db, invalidate.workspaceId, invalidate.estimateId);
-    if (row === undefined) {
-      db.exec("ROLLBACK");
-      return "skipped";
-    }
-    const estimate = rowToCostEstimate(row, row.approval_id);
-    if (
-      estimate.revision !== invalidate.expectedRevision ||
-      (estimate.status !== "pending" && estimate.status !== "approved")
-    ) {
-      db.exec("ROLLBACK");
-      return "skipped";
-    }
-    if (estimate.status === "approved" && estimate.approvalId !== null) {
-      const closed = closeReservedStudioApprovalInsideTransaction(
-        db,
-        invalidate.workspaceId,
-        estimate.approvalId,
-        "invalidated",
-        "invalidated",
-        invalidate.nowIso,
-      );
-      if (closed === "conflict") {
-        db.exec("ROLLBACK");
-        return "conflict";
-      }
-    }
-    const result = db
-      .prepare(
-        `UPDATE cost_estimates
-         SET status = 'invalidated', revision = revision + 1, updated_at = ?
-         WHERE workspace_id = ? AND id = ? AND revision = ?
-           AND status IN ('pending', 'approved')`,
-      )
-      .run(invalidate.nowIso, invalidate.workspaceId, estimate.id, invalidate.expectedRevision);
-    if (Number(result.changes) !== 1) {
-      db.exec("ROLLBACK");
-      return "skipped";
-    }
-    db.exec("COMMIT");
-    return "invalidated";
-  } catch (error) {
-    db.exec("ROLLBACK");
+    if (error instanceof CostIntegrityError) return false;
     throw error;
   }
 }
@@ -2835,58 +2780,17 @@ export type SettleStudioCostApprovalResult =
     }
   | { readonly ok: false; readonly reason: "conflict" | "budget" };
 
-function readValidatedReserveEntryInsideTransaction(
-  db: DatabaseSync,
-  workspaceId: WorkspaceId,
-  approval: CostApproval,
+function validLedgerLifecycle(
   estimate: CostEstimate,
-): BudgetLedgerEntry | null {
-  const row = db
-    .prepare(
-      `SELECT ${BUDGET_LEDGER_ENTRY_COLUMNS}
-       FROM budget_ledger_entries
-       WHERE workspace_id = ? AND approval_id = ? AND entry_type = 'reserve'`,
-    )
-    .get(workspaceId, approval.id) as unknown as BudgetLedgerEntryRow | undefined;
-  if (row === undefined) return null;
-  let entry: BudgetLedgerEntry;
-  try {
-    entry = rowToBudgetLedgerEntry(row);
-  } catch {
-    return null;
-  }
-  if (
-    entry.entryType !== "reserve" ||
-    entry.workspaceId !== workspaceId ||
-    entry.approvalId !== approval.id ||
-    entry.estimateId !== estimate.id ||
-    entry.estimateId !== approval.estimateId ||
-    entry.jobId !== approval.jobId ||
-    entry.jobId !== estimate.jobId ||
-    entry.spendKind !== approval.spendKind ||
-    entry.spendKind !== "simulated" ||
-    entry.amountKrw !== approval.amountKrw ||
-    entry.amountKrw !== estimate.totalKrw ||
-    entry.note !== null ||
-    !isCanonicalIsoTimestamp(entry.createdAt) ||
-    entry.createdAt !== approval.createdAt ||
-    entry.createdAt !== approval.approvedAt
-  ) {
-    return null;
-  }
-  return entry;
-}
-
-function validateReservedApprovalInsideTransaction(
-  db: DatabaseSync,
-  workspaceId: WorkspaceId,
   approval: CostApproval,
-  estimate: CostEstimate,
-  nowIso: string,
-): BudgetLedgerEntry | null {
-  if (approval.status !== "reserved" || approval.estimateId !== estimate.id) return null;
-  if (estimate.status !== "approved") return null;
+  entries: readonly BudgetLedgerEntry[],
+): boolean {
+  const reserved = approval.status === "reserved";
   if (
+    estimate.status !== (reserved ? "approved" : approval.status) ||
+    estimate.approvalId !== approval.id ||
+    approval.workspaceId !== estimate.workspaceId ||
+    approval.estimateId !== estimate.id ||
     approval.jobId !== estimate.jobId ||
     approval.jobRevision !== estimate.jobRevision ||
     approval.draftId !== estimate.draftId ||
@@ -2897,24 +2801,68 @@ function validateReservedApprovalInsideTransaction(
     approval.spendKind !== "simulated" ||
     approval.amountKrw !== estimate.totalKrw ||
     approval.expiresAt !== estimate.expiresAt ||
-    approval.expiresAt <= nowIso
+    approval.approvedAt !== approval.createdAt ||
+    approval.approvedAt < estimate.createdAt ||
+    approval.approvedAt >= estimate.expiresAt ||
+    (reserved &&
+      (approval.updatedAt !== approval.approvedAt || estimate.updatedAt !== approval.approvedAt)) ||
+    entries.length !== (reserved ? 1 : 2)
   ) {
-    return null;
+    return false;
   }
+
+  if (!entries.some((entry) => entry.entryType === "reserve")) return false;
+  return entries.every((entry) => {
+    if (
+      entry.workspaceId !== approval.workspaceId ||
+      entry.approvalId !== approval.id ||
+      entry.estimateId !== estimate.id ||
+      entry.jobId !== approval.jobId ||
+      entry.spendKind !== approval.spendKind ||
+      entry.amountKrw !== approval.amountKrw ||
+      !isCanonicalIsoTimestamp(entry.createdAt)
+    ) {
+      return false;
+    }
+    if (entry.entryType === "reserve") {
+      return entry.note === null && entry.createdAt === approval.approvedAt;
+    }
+    const consumed = approval.status === "consumed";
+    return (
+      !reserved &&
+      entry.entryType === (consumed ? "consume" : "release") &&
+      entry.note === (consumed ? null : approval.status) &&
+      entry.createdAt === approval.settledAt &&
+      entry.createdAt === approval.updatedAt &&
+      entry.createdAt === estimate.updatedAt &&
+      entry.createdAt >= approval.approvedAt &&
+      (approval.status === "expired"
+        ? entry.createdAt >= approval.expiresAt
+        : entry.createdAt < approval.expiresAt)
+    );
+  });
+}
+
+function validateReservedApprovalInsideTransaction(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  approval: CostApproval,
+  estimate: CostEstimate,
+  nowIso: string,
+): BudgetLedgerEntry | null {
+  if (approval.status !== "reserved" || approval.expiresAt <= nowIso) return null;
   if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) return null;
-  const reserveEntry = readValidatedReserveEntryInsideTransaction(
-    db,
-    workspaceId,
-    approval,
-    estimate,
-  );
-  if (reserveEntry === null) return null;
-  const settlementEntry = db
-    .prepare(
-      "SELECT 1 AS present FROM budget_ledger_entries WHERE workspace_id = ? AND approval_id = ? AND entry_type IN ('consume', 'release') LIMIT 1",
-    )
-    .get(workspaceId, approval.id) as unknown as { readonly present: number } | undefined;
-  return settlementEntry === undefined ? reserveEntry : null;
+  const rows = db
+    .prepare(`SELECT ${BUDGET_LEDGER_ENTRY_COLUMNS}
+      FROM budget_ledger_entries WHERE approval_id = ?`)
+    .all(approval.id) as unknown as BudgetLedgerEntryRow[];
+  try {
+    const entries = rows.map(rowToBudgetLedgerEntry);
+    return validLedgerLifecycle(estimate, approval, entries) ? (entries[0] ?? null) : null;
+  } catch (error) {
+    if (error instanceof CostIntegrityError) return null;
+    throw error;
+  }
 }
 
 export function consumeStudioCostApproval(

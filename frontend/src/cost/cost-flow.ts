@@ -10,7 +10,6 @@ import type {
   StoryboardDraft,
   StudioErrorCode,
   VideoRenderJob,
-  VideoStudioData,
   VideoStudioState,
 } from "../../../src/studio.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
@@ -177,34 +176,6 @@ export function pendingCostWriteDrain(
   const initial = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
   if (initial.pending.size === 0) return null;
   return Promise.allSettled([...initial.pending]).then(() => undefined);
-}
-
-interface ReconciledFetch<T> {
-  readonly value: T;
-  readonly version: number;
-}
-
-async function fetchCostReconciled<T>(
-  client: StudioClient,
-  workspaceId: string,
-  fetcher: () => Promise<T>,
-  isCancelled: () => boolean,
-  excludeOwner?: symbol,
-): Promise<ReconciledFetch<T> | null> {
-  for (;;) {
-    const before = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
-    const result = await fetcher();
-    if (isCancelled()) return null;
-    const after = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
-    const pending = new Set<Promise<void>>([...before.pending, ...after.pending]);
-    if (before.version === after.version && pending.size === 0) {
-      return { value: result, version: after.version };
-    }
-    if (pending.size > 0) {
-      await Promise.allSettled([...pending]);
-      if (isCancelled()) return null;
-    }
-  }
 }
 
 function costProblemFromError(error: unknown): CostProblem {
@@ -394,74 +365,30 @@ export function createCostStudioFlow(client: StudioClient, workspaceId: string):
     );
   }
 
-  async function fetchCostViewReconciled(isCancelled: () => boolean): Promise<{
-    readonly drafts: StoryboardDraft[];
-    readonly videoData: VideoStudioData;
-    readonly costData: CostStudioData;
-  } | null> {
-    const [draftsResult, videoResult, initialCostResult] = await Promise.all([
-      fetchCostReconciled(
-        client,
-        workspaceId,
-        () => client.listDrafts(workspaceId),
-        isCancelled,
-        owner,
-      ),
-      fetchCostReconciled(
-        client,
-        workspaceId,
-        () => client.getVideoStudio(workspaceId),
-        isCancelled,
-        owner,
-      ),
-      fetchCostReconciled(
-        client,
-        workspaceId,
-        () => client.getCostStudio(workspaceId),
-        isCancelled,
-        owner,
-      ),
-    ]);
-    if (
-      draftsResult === null ||
-      videoResult === null ||
-      initialCostResult === null ||
-      isCancelled()
-    ) {
-      return null;
-    }
-    let costResult = initialCostResult;
-    for (;;) {
-      const currentVersion = costWriteSnapshotForOwner(client, workspaceId, owner).version;
-      if (currentVersion === costResult.version) {
-        return {
-          drafts: draftsResult.value,
-          videoData: videoResult.value,
-          costData: costResult.value,
-        };
-      }
-      const refreshed = await fetchCostReconciled(
-        client,
-        workspaceId,
-        () => client.getCostStudio(workspaceId),
-        isCancelled,
-        owner,
-      );
-      if (refreshed === null || isCancelled()) return null;
-      costResult = refreshed;
-    }
-  }
-
-  function load(): Promise<boolean> {
-    if (disposed || state.submitting || state.reloading) return Promise.resolve(false);
-    requestGeneration += 1;
-    const generation = requestGeneration;
+  async function refreshView(reloading: boolean): Promise<boolean> {
+    const generation = ++requestGeneration;
     const isCancelled = () => disposed || generation !== requestGeneration;
-    setState({ ...state, loading: true, loadProblem: null });
-    return fetchCostViewReconciled(isCancelled).then(
-      (loaded) => {
-        if (loaded === null || isCancelled()) return false;
-        const { drafts, videoData, costData } = loaded;
+    setState(
+      reloading
+        ? { ...state, reloading: true, reloadProblem: null }
+        : { ...state, loading: true, loadProblem: null },
+    );
+    // A write can invalidate any completed member while the other reads are
+    // pending. Check one version around the entire view and commit synchronously.
+    while (!isCancelled()) {
+      const before = costWriteSnapshotForOwner(client, workspaceId, owner);
+      try {
+        const [drafts, videoData, costData] = await Promise.all([
+          client.listDrafts(workspaceId),
+          client.getVideoStudio(workspaceId),
+          client.getCostStudio(workspaceId),
+        ]);
+        if (isCancelled()) return false;
+        const after = costWriteSnapshotForOwner(client, workspaceId, owner);
+        if (before.version !== after.version || after.pending.size > 0) {
+          if (after.pending.size > 0) await Promise.allSettled(after.pending);
+          continue;
+        }
         const jobs = sortJobs(videoData.jobs);
         const estimates = sortEstimates(costData.estimates);
         setState({
@@ -476,19 +403,44 @@ export function createCostStudioFlow(client: StudioClient, workspaceId: string):
           selectedJobId: chooseJobId(state.selectedJobId, jobs, videoData.videoState),
           selectedEstimateId: chooseEstimateId(state.selectedEstimateId, estimates),
           loading: false,
+          reloading: false,
           loadProblem: null,
-          actionProblem: null,
-          actionNotice: null,
           reloadProblem: null,
+          actionProblem: null,
+          actionNotice: reloading ? "최신 비용 상태를 불러왔습니다. 다시 시도해 주세요." : null,
         });
         return true;
-      },
-      (error: unknown) => {
+      } catch (error) {
         if (isCancelled()) return false;
-        setState({ ...state, loading: false, loadProblem: costProblemFromError(error) });
+        const problem = costProblemFromError(error);
+        if (reloading) {
+          setState({
+            ...state,
+            reloading: false,
+            reloadProblem: {
+              ...problem,
+              title: "최신 비용 상태를 불러오지 못했습니다.",
+              detail: `${problem.title} ${problem.detail}`,
+            },
+          });
+        } else {
+          setState({ ...state, loading: false, loadProblem: problem });
+        }
         return false;
-      },
-    );
+      }
+    }
+    return false;
+  }
+
+  function load(): Promise<boolean> {
+    if (disposed || state.submitting || state.reloading) return Promise.resolve(false);
+    return refreshView(false);
+  }
+
+  function reloadAfterConflict(): Promise<boolean> {
+    if (disposed || state.submitting || state.reloading) return Promise.resolve(false);
+    if (state.actionProblem?.code !== "conflict") return Promise.resolve(false);
+    return refreshView(true);
   }
 
   function selectJob(jobId: string): boolean {
@@ -620,55 +572,6 @@ export function createCostStudioFlow(client: StudioClient, workspaceId: string):
             ? "승인을 거절하고 예약한 예산을 반환했습니다."
             : "승인을 해제하고 예약한 예산을 반환했습니다.",
         );
-      },
-    );
-  }
-
-  function reloadAfterConflict(): Promise<boolean> {
-    if (disposed || state.submitting || state.reloading) return Promise.resolve(false);
-    if (state.actionProblem?.code !== "conflict") return Promise.resolve(false);
-    requestGeneration += 1;
-    const generation = requestGeneration;
-    const isCancelled = () => disposed || generation !== requestGeneration;
-    setState({ ...state, reloading: true, reloadProblem: null });
-    return fetchCostViewReconciled(isCancelled).then(
-      (loaded) => {
-        if (loaded === null || isCancelled()) return false;
-        const { drafts, videoData, costData } = loaded;
-        const jobs = sortJobs(videoData.jobs);
-        const estimates = sortEstimates(costData.estimates);
-        setState({
-          ...state,
-          drafts: sortDrafts(drafts),
-          videoState: videoData.videoState,
-          jobs,
-          estimates,
-          approvals: sortApprovals(costData.approvals),
-          ledger: sortLedger(costData.ledger),
-          budget: costData.budget,
-          selectedJobId: chooseJobId(state.selectedJobId, jobs, videoData.videoState),
-          selectedEstimateId: chooseEstimateId(state.selectedEstimateId, estimates),
-          loadProblem: null,
-          actionProblem: null,
-          actionNotice: "최신 비용 상태를 불러왔습니다. 다시 시도해 주세요.",
-          reloading: false,
-          reloadProblem: null,
-        });
-        return true;
-      },
-      (error: unknown) => {
-        if (isCancelled()) return false;
-        const problem = costProblemFromError(error);
-        setState({
-          ...state,
-          reloading: false,
-          reloadProblem: {
-            ...problem,
-            title: "최신 비용 상태를 불러오지 못했습니다.",
-            detail: `${problem.title} ${problem.detail}`,
-          },
-        });
-        return false;
       },
     );
   }
