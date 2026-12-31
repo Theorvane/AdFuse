@@ -4,6 +4,9 @@ import { extname, resolve, sep } from "node:path";
 import {
   type BrandKitResponse,
   type ComposerStateResponse,
+  type CostApprovalActionResponse,
+  type CostEstimateResponse,
+  type CostStudioData,
   type CreateStoryboardDraftResponse,
   type CreateVideoRenderJobResponse,
   isLoopbackHostname,
@@ -425,7 +428,7 @@ async function handleApiRequest(
   }
 
   const match =
-    /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset|drafts|composer|video(?:\/jobs|\/artifacts)?)\/?$/.exec(
+    /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset|drafts|composer|video(?:\/jobs|\/artifacts)?|cost(?:\/estimates|\/approvals|\/consumptions|\/releases)?)\/?$/.exec(
       apiPath,
     );
   if (match === null) {
@@ -689,6 +692,141 @@ async function handleApiRequest(
     const payload: SaveVideoArtifactResponse = {
       artifact: result.artifact,
       job: result.job,
+    };
+    sendJson(res, 200, payload);
+    return;
+  }
+
+  if (resource === "cost") {
+    if (method === "GET") {
+      const result = service.getCostStudio(workspaceId);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: CostStudioData = {
+        estimates: result.estimates,
+        approvals: result.approvals,
+        ledger: result.ledger,
+        budget: result.budget,
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+    res.setHeader("Allow", "GET");
+    sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+    return;
+  }
+
+  if (resource === "cost/estimates") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return;
+    }
+    const result = service.createCostEstimate(workspaceId, bodyResult.body);
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    const payload: CostEstimateResponse = {
+      estimate: result.estimate,
+      estimates: result.estimates,
+      approvals: result.approvals,
+      ledger: result.ledger,
+      budget: result.budget,
+    };
+    sendJson(res, 201, payload);
+    return;
+  }
+
+  if (resource === "cost/approvals") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return;
+    }
+    const result = service.approveCostEstimate(workspaceId, bodyResult.body);
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    const payload: CostApprovalActionResponse = {
+      estimate: result.estimate,
+      approval: result.approval,
+      ledgerEntry: result.ledgerEntry,
+      estimates: result.estimates,
+      approvals: result.approvals,
+      ledger: result.ledger,
+      budget: result.budget,
+    };
+    sendJson(res, 200, payload);
+    return;
+  }
+
+  if (resource === "cost/consumptions") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return;
+    }
+    const result = service.consumeCostApproval(workspaceId, bodyResult.body);
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    const payload: CostApprovalActionResponse = {
+      estimate: result.estimate,
+      approval: result.approval,
+      ledgerEntry: result.ledgerEntry,
+      estimates: result.estimates,
+      approvals: result.approvals,
+      ledger: result.ledger,
+      budget: result.budget,
+    };
+    sendJson(res, 200, payload);
+    return;
+  }
+
+  if (resource === "cost/releases") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return;
+    }
+    const result = service.releaseCostApproval(workspaceId, bodyResult.body);
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    const payload: CostApprovalActionResponse = {
+      estimate: result.estimate,
+      approval: result.approval,
+      ledgerEntry: result.ledgerEntry,
+      estimates: result.estimates,
+      approvals: result.approvals,
+      ledger: result.ledger,
+      budget: result.budget,
     };
     sendJson(res, 200, payload);
     return;

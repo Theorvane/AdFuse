@@ -567,6 +567,284 @@ export function contrastFeedbackLabel(ratio: number): string {
   return "대비 낮음";
 }
 
+export const COST_EXECUTION_MODE = "simulated" as const;
+export type CostExecutionMode = typeof COST_EXECUTION_MODE;
+
+export const COST_SPEND_KINDS = ["simulated", "real"] as const;
+export type CostSpendKind = (typeof COST_SPEND_KINDS)[number];
+
+export const COST_LINE_ITEM_KINDS = ["video", "speech", "keyframes"] as const;
+export type CostLineItemKind = (typeof COST_LINE_ITEM_KINDS)[number];
+
+export const COST_ESTIMATE_STATUSES = [
+  "pending",
+  "approved",
+  "consumed",
+  "declined",
+  "released",
+  "expired",
+  "invalidated",
+] as const;
+export type CostEstimateStatus = (typeof COST_ESTIMATE_STATUSES)[number];
+
+export const COST_APPROVAL_STATUSES = [
+  "reserved",
+  "consumed",
+  "declined",
+  "released",
+  "expired",
+  "invalidated",
+] as const;
+export type CostApprovalStatus = (typeof COST_APPROVAL_STATUSES)[number];
+
+export const COST_RELEASE_DISPOSITIONS = ["declined", "released"] as const;
+export type CostReleaseDisposition = (typeof COST_RELEASE_DISPOSITIONS)[number];
+
+export const BUDGET_LEDGER_ENTRY_TYPES = ["reserve", "consume", "release"] as const;
+export type BudgetLedgerEntryType = (typeof BUDGET_LEDGER_ENTRY_TYPES)[number];
+
+export const COST_ESTIMATE_TTL_MS = 15 * 60 * 1000;
+export const COST_FREE_PATH_KRW = 0;
+const KST_UTC_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+export function isKstMonthKey(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(value);
+}
+
+export function kstMonthBoundsFor(month: string): {
+  readonly startIso: string;
+  readonly endIso: string;
+} | null {
+  if (!isKstMonthKey(month)) return null;
+  const year = Number(month.slice(0, 4));
+  const monthIndex = Number(month.slice(5, 7)) - 1;
+  const startMs = Date.UTC(year, monthIndex, 1) - KST_UTC_OFFSET_MS;
+  const endMs = Date.UTC(year, monthIndex + 1, 1) - KST_UTC_OFFSET_MS;
+  return {
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString(),
+  };
+}
+
+export function kstMonthKeyForIso(value: string): string | null {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return null;
+  const kst = new Date(timestamp + KST_UTC_OFFSET_MS);
+  const year = String(kst.getUTCFullYear()).padStart(4, "0");
+  const month = String(kst.getUTCMonth() + 1).padStart(2, "0");
+  const key = `${year}-${month}`;
+  return isKstMonthKey(key) ? key : null;
+}
+
+export interface CostLineItem {
+  readonly kind: CostLineItemKind;
+  readonly label: string;
+  readonly unit: string;
+  readonly quantity: number;
+  readonly unitPriceKrw: number;
+  readonly amountKrw: number;
+  readonly spendKind: CostSpendKind;
+  readonly approvalRequired: true;
+}
+
+export const COST_MOCK_LINE_ITEMS: readonly CostLineItem[] = [
+  {
+    kind: "video",
+    label: "영상 생성",
+    unit: "클립",
+    quantity: 1,
+    unitPriceKrw: 18000,
+    amountKrw: 18000,
+    spendKind: "simulated",
+    approvalRequired: true,
+  },
+  {
+    kind: "speech",
+    label: "음성 합성",
+    unit: "트랙",
+    quantity: 1,
+    unitPriceKrw: 6000,
+    amountKrw: 6000,
+    spendKind: "simulated",
+    approvalRequired: true,
+  },
+  {
+    kind: "keyframes",
+    label: "키프레임 생성",
+    unit: "세트",
+    quantity: 1,
+    unitPriceKrw: 5000,
+    amountKrw: 5000,
+    spendKind: "simulated",
+    approvalRequired: true,
+  },
+];
+
+export const COST_MOCK_TOTAL_KRW = COST_MOCK_LINE_ITEMS.reduce(
+  (total, item) => total + item.amountKrw,
+  0,
+);
+
+export function isCostEstimateId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^est_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isCostApprovalId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^apr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isBudgetLedgerEntryId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^led_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isCostSpendKind(value: unknown): value is CostSpendKind {
+  return typeof value === "string" && (COST_SPEND_KINDS as readonly string[]).includes(value);
+}
+
+export function isCostLineItemKind(value: unknown): value is CostLineItemKind {
+  return typeof value === "string" && (COST_LINE_ITEM_KINDS as readonly string[]).includes(value);
+}
+
+export function isCostEstimateStatus(value: unknown): value is CostEstimateStatus {
+  return typeof value === "string" && (COST_ESTIMATE_STATUSES as readonly string[]).includes(value);
+}
+
+export function isCostApprovalStatus(value: unknown): value is CostApprovalStatus {
+  return typeof value === "string" && (COST_APPROVAL_STATUSES as readonly string[]).includes(value);
+}
+
+export function isCostReleaseDisposition(value: unknown): value is CostReleaseDisposition {
+  return (
+    typeof value === "string" && (COST_RELEASE_DISPOSITIONS as readonly string[]).includes(value)
+  );
+}
+
+export function isBudgetLedgerEntryType(value: unknown): value is BudgetLedgerEntryType {
+  return (
+    typeof value === "string" && (BUDGET_LEDGER_ENTRY_TYPES as readonly string[]).includes(value)
+  );
+}
+
+export interface CostEstimate {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly jobId: string;
+  readonly jobRevision: number;
+  readonly draftId: string;
+  readonly draftRevision: number;
+  readonly brandRevision: number;
+  readonly bindingSha256: string;
+  readonly executionMode: CostExecutionMode;
+  readonly items: readonly CostLineItem[];
+  readonly totalKrw: number;
+  readonly freePathKrw: number;
+  readonly status: CostEstimateStatus;
+  readonly approvalId: string | null;
+  readonly revision: number;
+  readonly expiresAt: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CostApproval {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly estimateId: string;
+  readonly jobId: string;
+  readonly jobRevision: number;
+  readonly draftId: string;
+  readonly draftRevision: number;
+  readonly brandRevision: number;
+  readonly bindingSha256: string;
+  readonly executionMode: CostExecutionMode;
+  readonly spendKind: CostSpendKind;
+  readonly amountKrw: number;
+  readonly status: CostApprovalStatus;
+  readonly revision: number;
+  readonly expiresAt: string;
+  readonly approvedAt: string;
+  readonly settledAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface BudgetLedgerEntry {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly estimateId: string;
+  readonly approvalId: string;
+  readonly jobId: string;
+  readonly entryType: BudgetLedgerEntryType;
+  readonly spendKind: CostSpendKind;
+  readonly amountKrw: number;
+  readonly note: string | null;
+  readonly createdAt: string;
+}
+
+export interface CostBudgetSummary {
+  readonly workspaceId: WorkspaceId;
+  readonly month: string;
+  readonly monthlyBudgetKrw: number;
+  readonly spentKrw: number;
+  readonly reservedKrw: number;
+  readonly availableKrw: number;
+  readonly simulatedSpentKrw: number;
+  readonly realSpentKrw: number;
+  readonly currency: "KRW";
+}
+
+export interface CostStudioData {
+  readonly estimates: readonly CostEstimate[];
+  readonly approvals: readonly CostApproval[];
+  readonly ledger: readonly BudgetLedgerEntry[];
+  readonly budget: CostBudgetSummary;
+}
+
+export interface CreateCostEstimateRequest {
+  readonly jobId: string;
+  readonly expectedJobRevision: number;
+  readonly expectedDraftRevision: number;
+  readonly expectedBrandRevision: number;
+}
+
+export interface CostEstimateResponse extends CostStudioData {
+  readonly estimate: CostEstimate;
+}
+
+export interface ApproveCostEstimateRequest {
+  readonly estimateId: string;
+  readonly expectedRevision: number;
+  readonly executionMode: CostExecutionMode;
+  readonly confirmedTotalKrw: number;
+}
+
+export interface ConsumeCostApprovalRequest {
+  readonly approvalId: string;
+  readonly expectedRevision: number;
+  readonly executionMode: CostExecutionMode;
+}
+
+export interface ReleaseCostApprovalRequest {
+  readonly approvalId: string;
+  readonly expectedRevision: number;
+  readonly disposition?: CostReleaseDisposition;
+}
+
+export interface CostApprovalActionResponse extends CostStudioData {
+  readonly estimate: CostEstimate;
+  readonly approval: CostApproval;
+  readonly ledgerEntry: BudgetLedgerEntry;
+}
+
 export const STUDIO_ERROR_CODES = [
   "invalid",
   "conflict",

@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -7,11 +8,28 @@ import {
   type BrandKitInput,
   type BrandPresetId,
   type BrandSnapshot,
+  type BudgetLedgerEntry,
   brandPresetFor,
+  COST_ESTIMATE_TTL_MS,
+  COST_EXECUTION_MODE,
   type ComposerState,
+  type CostApproval,
+  type CostBudgetSummary,
+  type CostEstimate,
+  type CostLineItem,
+  type CostLineItemKind,
+  type CostReleaseDisposition,
   type DeliveryFormat,
   isBrandPresetId,
   isBrandTone,
+  isBudgetLedgerEntryId,
+  isBudgetLedgerEntryType,
+  isCostApprovalId,
+  isCostApprovalStatus,
+  isCostEstimateId,
+  isCostEstimateStatus,
+  isCostLineItemKind,
+  isCostSpendKind,
   isDeliveryFormat,
   isHexColor,
   isMediaAssetKind,
@@ -24,6 +42,8 @@ import {
   isVideoJobId,
   isVideoJobStatus,
   isWorkspaceId,
+  kstMonthBoundsFor,
+  kstMonthKeyForIso,
   MAX_VIDEO_ARTIFACT_BYTES,
   type MediaAsset,
   type ScheduleSlotMinutes,
@@ -413,7 +433,81 @@ Step 3: Approve the exact creative and schedule before publishing.',
     `,
   },
   {
-    id: "006_auth_accounts_schema",
+    id: "006_cost_approval_ledger_schema",
+    sql: `
+      CREATE TABLE cost_estimates (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        job_id TEXT NOT NULL REFERENCES video_render_jobs(id) ON DELETE RESTRICT,
+        job_revision INTEGER NOT NULL CHECK (job_revision >= 1),
+        draft_id TEXT NOT NULL,
+        draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+        brand_revision INTEGER NOT NULL CHECK (brand_revision >= 1),
+        binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64),
+        execution_mode TEXT NOT NULL CHECK (execution_mode = 'simulated'),
+        items_json TEXT NOT NULL,
+        total_krw INTEGER NOT NULL CHECK (total_krw >= 0),
+        free_path_krw INTEGER NOT NULL CHECK (free_path_krw = 0),
+        status TEXT NOT NULL CHECK (
+          status IN ('pending', 'approved', 'consumed', 'declined', 'released', 'expired', 'invalidated')
+        ),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX cost_estimates_workspace_created_idx
+        ON cost_estimates (workspace_id, created_at DESC, id ASC);
+
+      CREATE TABLE cost_approvals (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        estimate_id TEXT NOT NULL REFERENCES cost_estimates(id) ON DELETE RESTRICT,
+        job_id TEXT NOT NULL,
+        job_revision INTEGER NOT NULL CHECK (job_revision >= 1),
+        draft_id TEXT NOT NULL,
+        draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+        brand_revision INTEGER NOT NULL CHECK (brand_revision >= 1),
+        binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64),
+        execution_mode TEXT NOT NULL CHECK (execution_mode = 'simulated'),
+        spend_kind TEXT NOT NULL CHECK (spend_kind IN ('simulated', 'real')),
+        amount_krw INTEGER NOT NULL CHECK (amount_krw >= 0),
+        status TEXT NOT NULL CHECK (
+          status IN ('reserved', 'consumed', 'declined', 'released', 'expired', 'invalidated')
+        ),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        expires_at TEXT NOT NULL,
+        approved_at TEXT NOT NULL,
+        settled_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (estimate_id)
+      );
+
+      CREATE INDEX cost_approvals_workspace_created_idx
+        ON cost_approvals (workspace_id, created_at DESC, id ASC);
+
+      CREATE TABLE budget_ledger_entries (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        estimate_id TEXT NOT NULL REFERENCES cost_estimates(id) ON DELETE RESTRICT,
+        approval_id TEXT NOT NULL REFERENCES cost_approvals(id) ON DELETE RESTRICT,
+        job_id TEXT NOT NULL,
+        entry_type TEXT NOT NULL CHECK (entry_type IN ('reserve', 'consume', 'release')),
+        spend_kind TEXT NOT NULL CHECK (spend_kind IN ('simulated', 'real')),
+        amount_krw INTEGER NOT NULL CHECK (amount_krw >= 0),
+        note TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (approval_id, entry_type)
+      );
+
+      CREATE INDEX budget_ledger_entries_workspace_created_idx
+        ON budget_ledger_entries (workspace_id, created_at DESC, id ASC);
+    `,
+  },
+  {
+    id: "007_auth_accounts_schema",
     sql: `
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
@@ -1918,4 +2012,1106 @@ export function getStudioVideoArtifactContent(
     throw new Error(`Stored video artifact ${artifact.id} has mismatched byte size`);
   }
   return { artifact, bytes: Uint8Array.from(row.bytes) };
+}
+
+interface CostEstimateRow {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly job_id: string;
+  readonly job_revision: number;
+  readonly draft_id: string;
+  readonly draft_revision: number;
+  readonly brand_revision: number;
+  readonly binding_sha256: string;
+  readonly execution_mode: string;
+  readonly items_json: string;
+  readonly total_krw: number;
+  readonly free_path_krw: number;
+  readonly status: string;
+  readonly revision: number;
+  readonly expires_at: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface CostEstimateWithApprovalRow extends CostEstimateRow {
+  readonly approval_id: string | null;
+}
+
+interface CostApprovalRow {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly estimate_id: string;
+  readonly job_id: string;
+  readonly job_revision: number;
+  readonly draft_id: string;
+  readonly draft_revision: number;
+  readonly brand_revision: number;
+  readonly binding_sha256: string;
+  readonly execution_mode: string;
+  readonly spend_kind: string;
+  readonly amount_krw: number;
+  readonly status: string;
+  readonly revision: number;
+  readonly expires_at: string;
+  readonly approved_at: string;
+  readonly settled_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface BudgetLedgerEntryRow {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly estimate_id: string;
+  readonly approval_id: string;
+  readonly job_id: string;
+  readonly entry_type: string;
+  readonly spend_kind: string;
+  readonly amount_krw: number;
+  readonly note: string | null;
+  readonly created_at: string;
+}
+
+const COST_ESTIMATE_COLUMNS = `
+  id, workspace_id, job_id, job_revision, draft_id, draft_revision, brand_revision,
+  binding_sha256, execution_mode, items_json, total_krw, free_path_krw, status,
+  revision, expires_at, created_at, updated_at
+`;
+
+const COST_APPROVAL_COLUMNS = `
+  id, workspace_id, estimate_id, job_id, job_revision, draft_id, draft_revision,
+  brand_revision, binding_sha256, execution_mode, spend_kind, amount_krw, status,
+  revision, expires_at, approved_at, settled_at, created_at, updated_at
+`;
+
+const BUDGET_LEDGER_ENTRY_COLUMNS = `
+  id, workspace_id, estimate_id, approval_id, job_id, entry_type, spend_kind,
+  amount_krw, note, created_at
+`;
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isCanonicalIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return false;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value;
+}
+
+class CostIntegrityError extends Error {}
+
+function parseStoredCostLineItems(raw: string, estimateId: string): CostLineItem[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new CostIntegrityError(`Stored cost estimate ${estimateId} has invalid line items`);
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new CostIntegrityError(`Stored cost estimate ${estimateId} has invalid line items`);
+  }
+  const items: CostLineItem[] = [];
+  const seenKinds = new Set<CostLineItemKind>();
+  for (const item of parsed) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new CostIntegrityError(`Stored cost estimate ${estimateId} has invalid line items`);
+    }
+    const record = item as Record<string, unknown>;
+    if (
+      !isCostLineItemKind(record.kind) ||
+      seenKinds.has(record.kind) ||
+      typeof record.label !== "string" ||
+      record.label.trim().length === 0 ||
+      record.label.length > 60 ||
+      typeof record.unit !== "string" ||
+      record.unit.trim().length === 0 ||
+      record.unit.length > 20 ||
+      typeof record.quantity !== "number" ||
+      !Number.isSafeInteger(record.quantity) ||
+      record.quantity < 1 ||
+      !isNonNegativeSafeInteger(record.unitPriceKrw) ||
+      !isNonNegativeSafeInteger(record.amountKrw) ||
+      record.amountKrw !== record.quantity * record.unitPriceKrw ||
+      record.spendKind !== "simulated" ||
+      record.approvalRequired !== true
+    ) {
+      throw new CostIntegrityError(`Stored cost estimate ${estimateId} has invalid line items`);
+    }
+    seenKinds.add(record.kind);
+    items.push({
+      kind: record.kind,
+      label: record.label,
+      unit: record.unit,
+      quantity: record.quantity,
+      unitPriceKrw: record.unitPriceKrw,
+      amountKrw: record.amountKrw,
+      spendKind: "simulated",
+      approvalRequired: true,
+    });
+  }
+  return items;
+}
+
+function rowToCostEstimate(row: CostEstimateRow, approvalId: string | null): CostEstimate {
+  if (
+    !isWorkspaceId(row.workspace_id) ||
+    !isCostEstimateId(row.id) ||
+    !isVideoJobId(row.job_id) ||
+    typeof row.draft_id !== "string" ||
+    row.draft_id.trim().length === 0 ||
+    !isPositiveSafeRevision(Number(row.job_revision)) ||
+    !isPositiveSafeRevision(Number(row.draft_revision)) ||
+    !isPositiveSafeRevision(Number(row.brand_revision)) ||
+    typeof row.binding_sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(row.binding_sha256) ||
+    row.execution_mode !== COST_EXECUTION_MODE ||
+    !isPositiveSafeRevision(Number(row.revision)) ||
+    !isCostEstimateStatus(row.status) ||
+    !isCanonicalIsoTimestamp(row.created_at) ||
+    !isCanonicalIsoTimestamp(row.expires_at) ||
+    Date.parse(row.expires_at) - Date.parse(row.created_at) !== COST_ESTIMATE_TTL_MS ||
+    Number(row.free_path_krw) !== 0
+  ) {
+    throw new CostIntegrityError(`Stored cost estimate ${String(row.id)} has invalid metadata`);
+  }
+  const items = parseStoredCostLineItems(row.items_json, row.id);
+  const totalKrw = Number(row.total_krw);
+  if (
+    !isNonNegativeSafeInteger(totalKrw) ||
+    totalKrw !== items.reduce((sum, item) => sum + item.amountKrw, 0)
+  ) {
+    throw new CostIntegrityError(`Stored cost estimate ${row.id} has invalid total`);
+  }
+  if (approvalId !== null && !isCostApprovalId(approvalId)) {
+    throw new CostIntegrityError(`Stored cost estimate ${row.id} has invalid approval id`);
+  }
+  if (row.status === "pending" && approvalId !== null) {
+    throw new CostIntegrityError(`Stored cost estimate ${row.id} has an unexpected approval`);
+  }
+  if (
+    (row.status === "approved" ||
+      row.status === "consumed" ||
+      row.status === "declined" ||
+      row.status === "released") &&
+    approvalId === null
+  ) {
+    throw new CostIntegrityError(`Stored cost estimate ${row.id} is missing its approval`);
+  }
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    jobId: row.job_id,
+    jobRevision: Number(row.job_revision),
+    draftId: row.draft_id,
+    draftRevision: Number(row.draft_revision),
+    brandRevision: Number(row.brand_revision),
+    bindingSha256: row.binding_sha256,
+    executionMode: COST_EXECUTION_MODE,
+    items,
+    totalKrw,
+    freePathKrw: 0,
+    status: row.status,
+    approvalId,
+    revision: Number(row.revision),
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToCostApproval(row: CostApprovalRow): CostApproval {
+  if (
+    !isWorkspaceId(row.workspace_id) ||
+    !isCostApprovalId(row.id) ||
+    !isCostEstimateId(row.estimate_id) ||
+    !isVideoJobId(row.job_id) ||
+    typeof row.draft_id !== "string" ||
+    row.draft_id.trim().length === 0 ||
+    !isPositiveSafeRevision(Number(row.job_revision)) ||
+    !isPositiveSafeRevision(Number(row.draft_revision)) ||
+    !isPositiveSafeRevision(Number(row.brand_revision)) ||
+    typeof row.binding_sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(row.binding_sha256) ||
+    row.execution_mode !== COST_EXECUTION_MODE ||
+    !isCostSpendKind(row.spend_kind) ||
+    !isNonNegativeSafeInteger(Number(row.amount_krw)) ||
+    !isCostApprovalStatus(row.status) ||
+    !isPositiveSafeRevision(Number(row.revision))
+  ) {
+    throw new CostIntegrityError(`Stored cost approval ${String(row.id)} has invalid metadata`);
+  }
+  if (row.status === "reserved" && row.settled_at !== null) {
+    throw new CostIntegrityError(`Stored cost approval ${row.id} has an unexpected settled time`);
+  }
+  if (row.status !== "reserved" && typeof row.settled_at !== "string") {
+    throw new CostIntegrityError(`Stored cost approval ${row.id} is missing its settled time`);
+  }
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    estimateId: row.estimate_id,
+    jobId: row.job_id,
+    jobRevision: Number(row.job_revision),
+    draftId: row.draft_id,
+    draftRevision: Number(row.draft_revision),
+    brandRevision: Number(row.brand_revision),
+    bindingSha256: row.binding_sha256,
+    executionMode: COST_EXECUTION_MODE,
+    spendKind: row.spend_kind,
+    amountKrw: Number(row.amount_krw),
+    status: row.status,
+    revision: Number(row.revision),
+    expiresAt: row.expires_at,
+    approvedAt: row.approved_at,
+    settledAt: row.settled_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToBudgetLedgerEntry(row: BudgetLedgerEntryRow): BudgetLedgerEntry {
+  if (
+    !isWorkspaceId(row.workspace_id) ||
+    !isBudgetLedgerEntryId(row.id) ||
+    !isCostEstimateId(row.estimate_id) ||
+    !isCostApprovalId(row.approval_id) ||
+    !isVideoJobId(row.job_id) ||
+    !isBudgetLedgerEntryType(row.entry_type) ||
+    !isCostSpendKind(row.spend_kind) ||
+    !isNonNegativeSafeInteger(Number(row.amount_krw)) ||
+    (row.note !== null && typeof row.note !== "string") ||
+    typeof row.created_at !== "string"
+  ) {
+    throw new CostIntegrityError(
+      `Stored budget ledger entry ${String(row.id)} has invalid metadata`,
+    );
+  }
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    estimateId: row.estimate_id,
+    approvalId: row.approval_id,
+    jobId: row.job_id,
+    entryType: row.entry_type,
+    spendKind: row.spend_kind,
+    amountKrw: Number(row.amount_krw),
+    note: row.note,
+    createdAt: row.created_at,
+  };
+}
+
+function estimateRowWithApproval(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  estimateId: string,
+): CostEstimateWithApprovalRow | undefined {
+  return db
+    .prepare(
+      `SELECT ${COST_ESTIMATE_COLUMNS.split(",")
+        .map((column) => `e.${column.trim()}`)
+        .join(", ")},
+        (SELECT a.id FROM cost_approvals a WHERE a.workspace_id = e.workspace_id AND a.estimate_id = e.id) AS approval_id
+       FROM cost_estimates e
+       WHERE e.workspace_id = ? AND e.id = ?`,
+    )
+    .get(workspaceId, estimateId) as unknown as CostEstimateWithApprovalRow | undefined;
+}
+
+export function costBindingSha256(job: VideoRenderJob): string {
+  const binding = {
+    jobId: job.id,
+    jobRevision: job.revision,
+    draftId: job.draftId,
+    draftRevision: job.draftRevision,
+    brandRevision: job.brandRevision,
+    snapshot: job.snapshot,
+  };
+  return createHash("sha256").update(JSON.stringify(binding)).digest("hex");
+}
+
+export function isStudioCostEstimateBindingCurrent(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  estimate: CostEstimate,
+): boolean {
+  const job = getStudioVideoRenderJob(db, workspaceId, estimate.jobId);
+  if (
+    job === null ||
+    job.revision !== estimate.jobRevision ||
+    job.draftId !== estimate.draftId ||
+    job.draftRevision !== estimate.draftRevision ||
+    job.brandRevision !== estimate.brandRevision
+  ) {
+    return false;
+  }
+  const draft = getStudioStoryboardDraft(db, workspaceId, estimate.draftId);
+  if (draft === null || draft.revision !== estimate.draftRevision) return false;
+  const brand = getStudioBrandKit(db, workspaceId);
+  if (brand.revision !== estimate.brandRevision) return false;
+  return costBindingSha256(job) === estimate.bindingSha256;
+}
+
+export function listStudioCostEstimates(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+): CostEstimate[] {
+  const approvalRows = db
+    .prepare("SELECT estimate_id, id FROM cost_approvals WHERE workspace_id = ?")
+    .all(workspaceId) as unknown as { readonly estimate_id: string; readonly id: string }[];
+  const approvalByEstimate = new Map<string, string>();
+  for (const row of approvalRows) {
+    if (approvalByEstimate.has(row.estimate_id)) {
+      throw new CostIntegrityError(
+        `Stored cost approvals contain duplicate estimate ${row.estimate_id}`,
+      );
+    }
+    approvalByEstimate.set(row.estimate_id, row.id);
+  }
+  const rows = db
+    .prepare(
+      `SELECT ${COST_ESTIMATE_COLUMNS}
+       FROM cost_estimates
+       WHERE workspace_id = ?
+       ORDER BY created_at DESC, id ASC`,
+    )
+    .all(workspaceId) as unknown as CostEstimateRow[];
+  return rows.map((row) => rowToCostEstimate(row, approvalByEstimate.get(row.id) ?? null));
+}
+
+export function getStudioCostEstimate(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  estimateId: string,
+): CostEstimate | null {
+  const row = estimateRowWithApproval(db, workspaceId, estimateId);
+  if (row === undefined) return null;
+  return rowToCostEstimate(row, row.approval_id);
+}
+
+export function listStudioCostApprovals(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+): CostApproval[] {
+  const rows = db
+    .prepare(
+      `SELECT ${COST_APPROVAL_COLUMNS}
+       FROM cost_approvals
+       WHERE workspace_id = ?
+       ORDER BY created_at DESC, id ASC`,
+    )
+    .all(workspaceId) as unknown as CostApprovalRow[];
+  return rows.map(rowToCostApproval);
+}
+
+export function getStudioCostApproval(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  approvalId: string,
+): CostApproval | null {
+  const row = db
+    .prepare(
+      `SELECT ${COST_APPROVAL_COLUMNS}
+       FROM cost_approvals
+       WHERE workspace_id = ? AND id = ?`,
+    )
+    .get(workspaceId, approvalId) as unknown as CostApprovalRow | undefined;
+  return row === undefined ? null : rowToCostApproval(row);
+}
+
+export function listStudioBudgetLedgerEntries(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+): BudgetLedgerEntry[] {
+  const rows = db
+    .prepare(
+      `SELECT ${BUDGET_LEDGER_ENTRY_COLUMNS}
+       FROM budget_ledger_entries
+       WHERE workspace_id = ?
+       ORDER BY created_at DESC, id ASC`,
+    )
+    .all(workspaceId) as unknown as BudgetLedgerEntryRow[];
+  return rows.map(rowToBudgetLedgerEntry);
+}
+
+function getStudioBudgetLedgerEntry(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  entryId: string,
+): BudgetLedgerEntry | null {
+  const row = db
+    .prepare(
+      `SELECT ${BUDGET_LEDGER_ENTRY_COLUMNS}
+       FROM budget_ledger_entries
+       WHERE workspace_id = ? AND id = ?`,
+    )
+    .get(workspaceId, entryId) as unknown as BudgetLedgerEntryRow | undefined;
+  return row === undefined ? null : rowToBudgetLedgerEntry(row);
+}
+
+export function getStudioBudgetSummary(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  nowIso: string = new Date().toISOString(),
+): CostBudgetSummary {
+  const month = kstMonthKeyForIso(nowIso);
+  const bounds = month === null ? null : kstMonthBoundsFor(month);
+  if (month === null || bounds === null) {
+    throw new Error(`Budget summary timestamp for ${workspaceId} is invalid`);
+  }
+  const settings = getStudioWorkspaceSettings(db, workspaceId);
+  // Attribute each approval's reserve/consume/release lifecycle to the KST month
+  // of its reserve entry so settlement rows that cross midnight KST stay paired
+  // with their reservation and prior months never consume the new month's budget.
+  const consumedRows = db
+    .prepare(
+      `SELECT spend_kind, amount_krw
+       FROM budget_ledger_entries
+       WHERE workspace_id = ?
+         AND entry_type = 'consume'
+         AND created_at >= ?
+         AND created_at < ?`,
+    )
+    .all(workspaceId, bounds.startIso, bounds.endIso) as unknown as {
+    readonly spend_kind: string;
+    readonly amount_krw: number;
+  }[];
+  let spentTotal = 0;
+  let simulatedSpentKrw = 0;
+  let realSpentKrw = 0;
+  for (const row of consumedRows) {
+    if (!isCostSpendKind(row.spend_kind) || !isNonNegativeSafeInteger(Number(row.amount_krw))) {
+      throw new Error(`Stored budget ledger for ${workspaceId} has invalid metadata`);
+    }
+    const amount = Number(row.amount_krw);
+    spentTotal += amount;
+    if (row.spend_kind === "simulated") simulatedSpentKrw += amount;
+    else realSpentKrw += amount;
+  }
+  // Reservations belong to the KST month of their reserve row; settlement rows
+  // that cross midnight KST stay paired with that approval so prior months never
+  // consume or release the new month's budget.
+  const reservationRows = db
+    .prepare(
+      `SELECT l.entry_type, l.amount_krw
+       FROM budget_ledger_entries l
+       JOIN budget_ledger_entries r
+         ON r.workspace_id = l.workspace_id
+        AND r.approval_id = l.approval_id
+        AND r.entry_type = 'reserve'
+       WHERE l.workspace_id = ?
+         AND r.created_at >= ?
+         AND r.created_at < ?`,
+    )
+    .all(workspaceId, bounds.startIso, bounds.endIso) as unknown as {
+    readonly entry_type: string;
+    readonly amount_krw: number;
+  }[];
+  let reserveTotal = 0;
+  let releaseTotal = 0;
+  let reservedConsumedTotal = 0;
+  for (const row of reservationRows) {
+    if (
+      !isBudgetLedgerEntryType(row.entry_type) ||
+      !isNonNegativeSafeInteger(Number(row.amount_krw))
+    ) {
+      throw new Error(`Stored budget ledger for ${workspaceId} has invalid metadata`);
+    }
+    const amount = Number(row.amount_krw);
+    if (row.entry_type === "reserve") reserveTotal += amount;
+    else if (row.entry_type === "release") releaseTotal += amount;
+    else reservedConsumedTotal += amount;
+  }
+  const reservedKrw = reserveTotal - releaseTotal - reservedConsumedTotal;
+  if (reservedKrw < 0) {
+    throw new Error(`Stored budget ledger for ${workspaceId} has a negative reservation`);
+  }
+  return {
+    workspaceId,
+    month,
+    monthlyBudgetKrw: settings.monthlyBudgetKrw,
+    spentKrw: spentTotal,
+    reservedKrw,
+    availableKrw: Math.max(0, settings.monthlyBudgetKrw - spentTotal - reservedKrw),
+    simulatedSpentKrw,
+    realSpentKrw,
+    currency: "KRW",
+  };
+}
+
+export function insertStudioCostEstimate(db: DatabaseSync, estimate: CostEstimate): void {
+  db.prepare(
+    `INSERT INTO cost_estimates (
+       id, workspace_id, job_id, job_revision, draft_id, draft_revision, brand_revision,
+       binding_sha256, execution_mode, items_json, total_krw, free_path_krw, status,
+       revision, expires_at, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    estimate.id,
+    estimate.workspaceId,
+    estimate.jobId,
+    estimate.jobRevision,
+    estimate.draftId,
+    estimate.draftRevision,
+    estimate.brandRevision,
+    estimate.bindingSha256,
+    estimate.executionMode,
+    JSON.stringify(estimate.items),
+    estimate.totalKrw,
+    estimate.freePathKrw,
+    estimate.status,
+    estimate.revision,
+    estimate.expiresAt,
+    estimate.createdAt,
+    estimate.updatedAt,
+  );
+}
+
+function releaseSweptApproval(
+  db: DatabaseSync,
+  approval: CostApproval,
+  status: "expired" | "invalidated",
+  nowIso: string,
+): void {
+  const { workspaceId } = approval;
+  db.prepare(
+    `INSERT INTO budget_ledger_entries (
+       id, workspace_id, estimate_id, approval_id, job_id, entry_type,
+       spend_kind, amount_krw, note, created_at
+     ) VALUES (?, ?, ?, ?, ?, 'release', ?, ?, ?, ?)`,
+  ).run(
+    `led_${randomUUID()}`,
+    workspaceId,
+    approval.estimateId,
+    approval.id,
+    approval.jobId,
+    approval.spendKind,
+    approval.amountKrw,
+    status,
+    nowIso,
+  );
+  const result = db
+    .prepare(
+      `UPDATE cost_approvals
+       SET status = ?, settled_at = ?, revision = revision + 1, updated_at = ?
+       WHERE workspace_id = ? AND id = ? AND status = 'reserved' AND revision = ?`,
+    )
+    .run(status, nowIso, nowIso, workspaceId, approval.id, approval.revision);
+  if (Number(result.changes) !== 1)
+    throw new CostIntegrityError("Reservation changed during sweep");
+}
+
+// Expiry and binding changes can affect the same batch. Validate every lifecycle
+// under the write lock before releasing any funds, including historical settlements
+// that contribute to the budget returned by this request.
+export function sweepStudioCostState(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  nowIso: string,
+): boolean {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const estimates = listStudioCostEstimates(db, workspaceId);
+    const approvals = new Map(listStudioCostApprovals(db, workspaceId).map((a) => [a.id, a]));
+    // Include mis-scoped entries linked to an approval in this workspace.
+    const rows = db
+      .prepare(`SELECT ${BUDGET_LEDGER_ENTRY_COLUMNS}
+      FROM budget_ledger_entries WHERE workspace_id = ?
+      OR approval_id IN (SELECT id FROM cost_approvals WHERE workspace_id = ?)`)
+      .all(workspaceId, workspaceId) as unknown as BudgetLedgerEntryRow[];
+    const ledger = new Map<string, BudgetLedgerEntry[]>();
+    for (const row of rows) {
+      const entry = rowToBudgetLedgerEntry(row);
+      const entries = ledger.get(entry.approvalId) ?? [];
+      entries.push(entry);
+      ledger.set(entry.approvalId, entries);
+    }
+    const changes: {
+      estimate: CostEstimate;
+      approval: CostApproval | undefined;
+      status: "expired" | "invalidated";
+    }[] = [];
+    for (const estimate of estimates) {
+      const approval =
+        estimate.approvalId === null ? undefined : approvals.get(estimate.approvalId);
+      if (approval !== undefined) {
+        if (!validLedgerLifecycle(estimate, approval, ledger.get(approval.id) ?? [])) {
+          throw new CostIntegrityError("Inconsistent approval ledger");
+        }
+        ledger.delete(approval.id);
+        approvals.delete(approval.id);
+      }
+      if (estimate.status !== "pending" && estimate.status !== "approved") continue;
+      if (estimate.expiresAt <= nowIso) {
+        changes.push({ estimate, approval, status: "expired" });
+      } else if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) {
+        changes.push({ estimate, approval, status: "invalidated" });
+      }
+    }
+    if (approvals.size !== 0 || ledger.size !== 0) {
+      throw new CostIntegrityError("Unmatched approval or ledger entry");
+    }
+    const update = db.prepare(`UPDATE cost_estimates
+      SET status = ?, revision = revision + 1, updated_at = ?
+      WHERE workspace_id = ? AND id = ? AND revision = ? AND status = ?`);
+    for (const { estimate, approval, status } of changes) {
+      if (approval !== undefined) releaseSweptApproval(db, approval, status, nowIso);
+      const result = update.run(
+        status,
+        nowIso,
+        workspaceId,
+        estimate.id,
+        estimate.revision,
+        estimate.status,
+      );
+      if (Number(result.changes) !== 1)
+        throw new CostIntegrityError("Estimate changed during sweep");
+    }
+    db.exec("COMMIT");
+    return true;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    if (error instanceof CostIntegrityError) return false;
+    throw error;
+  }
+}
+
+export interface ReserveStudioCostApprovalInput {
+  readonly workspaceId: WorkspaceId;
+  readonly estimateId: string;
+  readonly expectedEstimateRevision: number;
+  readonly nowIso: string;
+}
+
+export type ReserveStudioCostApprovalResult =
+  | {
+      readonly ok: true;
+      readonly approval: CostApproval;
+      readonly estimate: CostEstimate;
+      readonly reserveEntry: BudgetLedgerEntry;
+    }
+  | { readonly ok: false; readonly reason: "conflict" | "budget" };
+
+export function reserveStudioCostApproval(
+  db: DatabaseSync,
+  input: ReserveStudioCostApprovalInput,
+): ReserveStudioCostApprovalResult {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const row = estimateRowWithApproval(db, input.workspaceId, input.estimateId);
+    if (row === undefined) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const estimate = rowToCostEstimate(row, row.approval_id);
+    if (
+      estimate.revision !== input.expectedEstimateRevision ||
+      estimate.status !== "pending" ||
+      estimate.expiresAt <= input.nowIso ||
+      !isStudioCostEstimateBindingCurrent(db, input.workspaceId, estimate)
+    ) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const budget = getStudioBudgetSummary(db, input.workspaceId, input.nowIso);
+    if (estimate.totalKrw > budget.availableKrw) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "budget" };
+    }
+    const estimateResult = db
+      .prepare(
+        `UPDATE cost_estimates
+         SET status = 'approved', revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND revision = ? AND status = 'pending'`,
+      )
+      .run(input.nowIso, input.workspaceId, estimate.id, estimate.revision);
+    if (Number(estimateResult.changes) !== 1) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const approvalId = `apr_${randomUUID()}`;
+    const reserveId = `led_${randomUUID()}`;
+    db.prepare(
+      `INSERT INTO cost_approvals (
+         id, workspace_id, estimate_id, job_id, job_revision, draft_id, draft_revision,
+         brand_revision, binding_sha256, execution_mode, spend_kind, amount_krw, status,
+         revision, expires_at, approved_at, settled_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      approvalId,
+      input.workspaceId,
+      estimate.id,
+      estimate.jobId,
+      estimate.jobRevision,
+      estimate.draftId,
+      estimate.draftRevision,
+      estimate.brandRevision,
+      estimate.bindingSha256,
+      estimate.executionMode,
+      "simulated",
+      estimate.totalKrw,
+      "reserved",
+      1,
+      estimate.expiresAt,
+      input.nowIso,
+      null,
+      input.nowIso,
+      input.nowIso,
+    );
+    db.prepare(
+      `INSERT INTO budget_ledger_entries (
+         id, workspace_id, estimate_id, approval_id, job_id, entry_type,
+         spend_kind, amount_krw, note, created_at
+       ) VALUES (?, ?, ?, ?, ?, 'reserve', ?, ?, ?, ?)`,
+    ).run(
+      reserveId,
+      input.workspaceId,
+      estimate.id,
+      approvalId,
+      estimate.jobId,
+      "simulated",
+      estimate.totalKrw,
+      null,
+      input.nowIso,
+    );
+    const storedEstimate = getStudioCostEstimate(db, input.workspaceId, estimate.id);
+    const storedApproval = getStudioCostApproval(db, input.workspaceId, approvalId);
+    const storedEntry = getStudioBudgetLedgerEntry(db, input.workspaceId, reserveId);
+    if (storedEstimate === null || storedApproval === null || storedEntry === null) {
+      throw new Error(`Reserved cost approval ${approvalId} was not stored`);
+    }
+    db.exec("COMMIT");
+    return {
+      ok: true,
+      approval: storedApproval,
+      estimate: storedEstimate,
+      reserveEntry: storedEntry,
+    };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export interface ConsumeStudioCostApprovalInput {
+  readonly workspaceId: WorkspaceId;
+  readonly approvalId: string;
+  readonly expectedRevision: number;
+  readonly nowIso: string;
+}
+
+export type SettleStudioCostApprovalResult =
+  | {
+      readonly ok: true;
+      readonly approval: CostApproval;
+      readonly estimate: CostEstimate;
+      readonly ledgerEntry: BudgetLedgerEntry;
+    }
+  | { readonly ok: false; readonly reason: "conflict" | "budget" };
+
+function validLedgerLifecycle(
+  estimate: CostEstimate,
+  approval: CostApproval,
+  entries: readonly BudgetLedgerEntry[],
+): boolean {
+  const reserved = approval.status === "reserved";
+  if (
+    estimate.status !== (reserved ? "approved" : approval.status) ||
+    estimate.approvalId !== approval.id ||
+    approval.workspaceId !== estimate.workspaceId ||
+    approval.estimateId !== estimate.id ||
+    approval.jobId !== estimate.jobId ||
+    approval.jobRevision !== estimate.jobRevision ||
+    approval.draftId !== estimate.draftId ||
+    approval.draftRevision !== estimate.draftRevision ||
+    approval.brandRevision !== estimate.brandRevision ||
+    approval.bindingSha256 !== estimate.bindingSha256 ||
+    approval.executionMode !== estimate.executionMode ||
+    approval.spendKind !== "simulated" ||
+    approval.amountKrw !== estimate.totalKrw ||
+    approval.expiresAt !== estimate.expiresAt ||
+    approval.approvedAt !== approval.createdAt ||
+    approval.approvedAt < estimate.createdAt ||
+    approval.approvedAt >= estimate.expiresAt ||
+    (reserved &&
+      (approval.updatedAt !== approval.approvedAt || estimate.updatedAt !== approval.approvedAt)) ||
+    entries.length !== (reserved ? 1 : 2)
+  ) {
+    return false;
+  }
+
+  if (!entries.some((entry) => entry.entryType === "reserve")) return false;
+  return entries.every((entry) => {
+    if (
+      entry.workspaceId !== approval.workspaceId ||
+      entry.approvalId !== approval.id ||
+      entry.estimateId !== estimate.id ||
+      entry.jobId !== approval.jobId ||
+      entry.spendKind !== approval.spendKind ||
+      entry.amountKrw !== approval.amountKrw ||
+      !isCanonicalIsoTimestamp(entry.createdAt)
+    ) {
+      return false;
+    }
+    if (entry.entryType === "reserve") {
+      return entry.note === null && entry.createdAt === approval.approvedAt;
+    }
+    const consumed = approval.status === "consumed";
+    return (
+      !reserved &&
+      entry.entryType === (consumed ? "consume" : "release") &&
+      entry.note === (consumed ? null : approval.status) &&
+      entry.createdAt === approval.settledAt &&
+      entry.createdAt === approval.updatedAt &&
+      entry.createdAt === estimate.updatedAt &&
+      entry.createdAt >= approval.approvedAt &&
+      (approval.status === "expired"
+        ? entry.createdAt >= approval.expiresAt
+        : entry.createdAt < approval.expiresAt)
+    );
+  });
+}
+
+function validateReservedApprovalInsideTransaction(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  approval: CostApproval,
+  estimate: CostEstimate,
+  nowIso: string,
+): BudgetLedgerEntry | null {
+  if (approval.status !== "reserved" || approval.expiresAt <= nowIso) return null;
+  if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) return null;
+  const rows = db
+    .prepare(`SELECT ${BUDGET_LEDGER_ENTRY_COLUMNS}
+      FROM budget_ledger_entries WHERE approval_id = ?`)
+    .all(approval.id) as unknown as BudgetLedgerEntryRow[];
+  try {
+    const entries = rows.map(rowToBudgetLedgerEntry);
+    return validLedgerLifecycle(estimate, approval, entries) ? (entries[0] ?? null) : null;
+  } catch (error) {
+    if (error instanceof CostIntegrityError) return null;
+    throw error;
+  }
+}
+
+export function consumeStudioCostApproval(
+  db: DatabaseSync,
+  input: ConsumeStudioCostApprovalInput,
+): SettleStudioCostApprovalResult {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const approvalRow = db
+      .prepare(
+        `SELECT ${COST_APPROVAL_COLUMNS}
+         FROM cost_approvals
+         WHERE workspace_id = ? AND id = ?`,
+      )
+      .get(input.workspaceId, input.approvalId) as unknown as CostApprovalRow | undefined;
+    if (approvalRow === undefined) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const approval = rowToCostApproval(approvalRow);
+    if (approval.revision !== input.expectedRevision || approval.status !== "reserved") {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const estimate = getStudioCostEstimate(db, input.workspaceId, approval.estimateId);
+    const reserveEntry =
+      estimate === null
+        ? null
+        : validateReservedApprovalInsideTransaction(
+            db,
+            input.workspaceId,
+            approval,
+            estimate,
+            input.nowIso,
+          );
+    if (estimate === null || reserveEntry === null) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const month = kstMonthKeyForIso(input.nowIso);
+    const monthBounds = month === null ? null : kstMonthBoundsFor(month);
+    if (month === null || monthBounds === null) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const budget = getStudioBudgetSummary(db, input.workspaceId, input.nowIso);
+    const reserveInCurrentMonth =
+      reserveEntry.createdAt >= monthBounds.startIso && reserveEntry.createdAt < monthBounds.endIso;
+    const committedAfter =
+      budget.spentKrw + budget.reservedKrw + (reserveInCurrentMonth ? 0 : approval.amountKrw);
+    if (committedAfter > budget.monthlyBudgetKrw) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "budget" };
+    }
+    const approvalResult = db
+      .prepare(
+        `UPDATE cost_approvals
+         SET status = 'consumed', settled_at = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND revision = ? AND status = 'reserved'`,
+      )
+      .run(input.nowIso, input.nowIso, input.workspaceId, approval.id, input.expectedRevision);
+    if (Number(approvalResult.changes) !== 1) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const estimateResult = db
+      .prepare(
+        `UPDATE cost_estimates
+         SET status = 'consumed', revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND status = 'approved'`,
+      )
+      .run(input.nowIso, input.workspaceId, estimate.id);
+    if (Number(estimateResult.changes) !== 1) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const consumeId = `led_${randomUUID()}`;
+    db.prepare(
+      `INSERT INTO budget_ledger_entries (
+         id, workspace_id, estimate_id, approval_id, job_id, entry_type,
+         spend_kind, amount_krw, note, created_at
+       ) VALUES (?, ?, ?, ?, ?, 'consume', ?, ?, ?, ?)`,
+    ).run(
+      consumeId,
+      input.workspaceId,
+      approval.estimateId,
+      approval.id,
+      approval.jobId,
+      approval.spendKind,
+      approval.amountKrw,
+      null,
+      input.nowIso,
+    );
+    const storedApproval = getStudioCostApproval(db, input.workspaceId, approval.id);
+    const storedEstimate = getStudioCostEstimate(db, input.workspaceId, approval.estimateId);
+    const storedEntry = getStudioBudgetLedgerEntry(db, input.workspaceId, consumeId);
+    if (storedApproval === null || storedEstimate === null || storedEntry === null) {
+      throw new Error(`Consumed cost approval ${approval.id} was not stored`);
+    }
+    db.exec("COMMIT");
+    return {
+      ok: true,
+      approval: storedApproval,
+      estimate: storedEstimate,
+      ledgerEntry: storedEntry,
+    };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export interface ReleaseStudioCostApprovalInput {
+  readonly workspaceId: WorkspaceId;
+  readonly approvalId: string;
+  readonly expectedRevision: number;
+  readonly disposition: CostReleaseDisposition;
+  readonly nowIso: string;
+}
+
+export function releaseStudioCostApproval(
+  db: DatabaseSync,
+  input: ReleaseStudioCostApprovalInput,
+): SettleStudioCostApprovalResult {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const approvalRow = db
+      .prepare(
+        `SELECT ${COST_APPROVAL_COLUMNS}
+         FROM cost_approvals
+         WHERE workspace_id = ? AND id = ?`,
+      )
+      .get(input.workspaceId, input.approvalId) as unknown as CostApprovalRow | undefined;
+    if (approvalRow === undefined) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const approval = rowToCostApproval(approvalRow);
+    if (approval.revision !== input.expectedRevision || approval.status !== "reserved") {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const estimate = getStudioCostEstimate(db, input.workspaceId, approval.estimateId);
+    const reserveEntry =
+      estimate === null
+        ? null
+        : validateReservedApprovalInsideTransaction(
+            db,
+            input.workspaceId,
+            approval,
+            estimate,
+            input.nowIso,
+          );
+    if (estimate === null || reserveEntry === null) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const approvalResult = db
+      .prepare(
+        `UPDATE cost_approvals
+         SET status = ?, settled_at = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND revision = ? AND status = 'reserved'`,
+      )
+      .run(
+        input.disposition,
+        input.nowIso,
+        input.nowIso,
+        input.workspaceId,
+        approval.id,
+        input.expectedRevision,
+      );
+    if (Number(approvalResult.changes) !== 1) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const estimateResult = db
+      .prepare(
+        `UPDATE cost_estimates
+         SET status = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND status = 'approved'`,
+      )
+      .run(input.disposition, input.nowIso, input.workspaceId, estimate.id);
+    if (Number(estimateResult.changes) !== 1) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const releaseId = `led_${randomUUID()}`;
+    db.prepare(
+      `INSERT INTO budget_ledger_entries (
+         id, workspace_id, estimate_id, approval_id, job_id, entry_type,
+         spend_kind, amount_krw, note, created_at
+       ) VALUES (?, ?, ?, ?, ?, 'release', ?, ?, ?, ?)`,
+    ).run(
+      releaseId,
+      input.workspaceId,
+      approval.estimateId,
+      approval.id,
+      approval.jobId,
+      approval.spendKind,
+      approval.amountKrw,
+      input.disposition,
+      input.nowIso,
+    );
+    const storedApproval = getStudioCostApproval(db, input.workspaceId, approval.id);
+    const storedEstimate = getStudioCostEstimate(db, input.workspaceId, approval.estimateId);
+    const storedEntry = getStudioBudgetLedgerEntry(db, input.workspaceId, releaseId);
+    if (storedApproval === null || storedEstimate === null || storedEntry === null) {
+      throw new Error(`Released cost approval ${approval.id} was not stored`);
+    }
+    db.exec("COMMIT");
+    return {
+      ok: true,
+      approval: storedApproval,
+      estimate: storedEstimate,
+      ledgerEntry: storedEntry,
+    };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }

@@ -64,15 +64,24 @@ import {
   SunIcon,
 } from "./components/Icons.tsx";
 import { Composer } from "./composer/Composer.tsx";
+import { CostStudio } from "./cost/CostStudio.tsx";
 import { BrandKit } from "./settings/BrandKit.tsx";
 import { Settings } from "./settings/Settings.tsx";
 import type { StudioClient } from "./sources/client.ts";
 import { Sources } from "./sources/Sources.tsx";
 import { VideoStudio } from "./video/VideoStudio.tsx";
 
-type Route = "calendar" | "composer" | "video" | "sources" | "brand" | "settings";
+type Route = "calendar" | "composer" | "video" | "cost" | "sources" | "brand" | "settings";
 
-const ROUTES: readonly Route[] = ["calendar", "composer", "video", "sources", "brand", "settings"];
+const ROUTES: readonly Route[] = [
+  "calendar",
+  "composer",
+  "video",
+  "cost",
+  "sources",
+  "brand",
+  "settings",
+];
 
 interface NavItem {
   readonly id: Route;
@@ -83,7 +92,12 @@ interface NavItem {
 
 const NAV_ITEMS: readonly NavItem[] = [
   { id: "calendar", label: "캘린더", icon: CalendarIcon, routes: ["calendar"] },
-  { id: "composer", label: "제작", icon: CreateIcon, routes: ["composer", "sources", "video"] },
+  {
+    id: "composer",
+    label: "제작",
+    icon: CreateIcon,
+    routes: ["composer", "sources", "video", "cost"],
+  },
   { id: "brand", label: "브랜드", icon: BrandIcon, routes: ["brand"] },
   { id: "settings", label: "설정", icon: SettingsIcon, routes: ["settings"] },
 ];
@@ -92,6 +106,7 @@ const CREATE_STEPS: readonly { readonly id: Route; readonly label: string }[] = 
   { id: "sources", label: "소스" },
   { id: "composer", label: "스토리보드" },
   { id: "video", label: "비디오" },
+  { id: "cost", label: "비용" },
 ];
 
 const THEME_STORAGE_KEY = "adfuse.theme-mode";
@@ -634,7 +649,7 @@ export function App({
             </header>
 
             <main id="main-content" tabIndex={-1}>
-              {route === "composer" || route === "sources" || route === "video"
+              {route === "composer" || route === "sources" || route === "video" || route === "cost"
                 ? renderCreateSteps()
                 : null}
               {route === "calendar" ? (
@@ -661,6 +676,13 @@ export function App({
                 />
               ) : route === "video" ? (
                 <VideoStudio
+                  client={client}
+                  key={workspaceId}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
+                />
+              ) : route === "cost" ? (
+                <CostStudio
                   client={client}
                   key={workspaceId}
                   workspaceId={workspaceId}

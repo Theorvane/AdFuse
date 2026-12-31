@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import { Slider, Toggle, ToggleGroup, ToggleGroupItem } from "@theorvane/design-system";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 const TARBALL =
   "https://github.com/Theorvane/design-system/releases/download/v2.5.0/theorvane-design-system-2.5.0.tgz";
@@ -71,5 +74,65 @@ describe("design-system 2.5.0 upgrade", () => {
     assert.equal(/\.tv-[a-z]/i.test(css), false);
     assert.equal(css.includes("!important"), false);
     assert.equal(/filter-chip\[aria-pressed/.test(css), false);
+  });
+
+  it("renders v2.5 Toggle, multiple ToggleGroup and localized Slider DOM semantics", () => {
+    const toggleOn = renderToStaticMarkup(
+      createElement(
+        Toggle,
+        { "aria-label": "YouTube 연결 해제", onPressedChange: () => undefined, pressed: true },
+        "연결 해제",
+      ),
+    );
+    assert.equal(toggleOn.startsWith("<button"), true);
+    assert.match(toggleOn, /aria-pressed="true"/);
+    assert.match(toggleOn, /data-state="on"/);
+    const toggleOff = renderToStaticMarkup(
+      createElement(
+        Toggle,
+        { "aria-label": "TikTok 연결", onPressedChange: () => undefined, pressed: false },
+        "연결하기",
+      ),
+    );
+    assert.match(toggleOff, /aria-pressed="false"/);
+    assert.match(toggleOff, /data-state="off"/);
+
+    const group = renderToStaticMarkup(
+      createElement(
+        ToggleGroup,
+        { "aria-label": "채널 필터", type: "multiple", value: ["youtube"] },
+        createElement(
+          ToggleGroupItem,
+          { className: "filter-chip ctl", value: "youtube" },
+          "YouTube",
+        ),
+        createElement(ToggleGroupItem, { className: "filter-chip ctl", value: "tiktok" }, "TikTok"),
+      ),
+    );
+    assert.match(group, /role="toolbar"/);
+    assert.match(group, /aria-label="채널 필터"/);
+    assert.match(group, /aria-pressed="true" data-state="on"[^>]*>YouTube</);
+    assert.match(group, /aria-pressed="false" data-state="off"[^>]*>TikTok</);
+
+    const valueTexts: string[] = [];
+    const slider = renderToStaticMarkup(
+      createElement(Slider, {
+        "aria-label": "타임라인 위치",
+        getValueText: (value: number) => {
+          const text = `경과 ${value.toFixed(1)} / 전체 10.0`;
+          valueTexts.push(text);
+          return text;
+        },
+        max: 10,
+        min: 0,
+        value: [2],
+      }),
+    );
+    assert.equal(valueTexts.includes("경과 2.0 / 전체 10.0"), true);
+    assert.match(slider, /role="slider"/);
+    assert.match(slider, /aria-label="타임라인 위치"/);
+    assert.match(slider, /aria-valuemin="0"/);
+    assert.match(slider, /aria-valuemax="10"/);
+    assert.match(slider, /aria-valuetext="경과 2\.0 \/ 전체 10\.0"/);
   });
 });
