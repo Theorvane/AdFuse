@@ -5,6 +5,7 @@ import type {
   SourceKind,
   StudioErrorCode,
 } from "../../../src/studio.ts";
+import { authAccessProblem } from "../auth/auth-actions.ts";
 import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { type StudioClient, StudioClientError } from "./client.ts";
 
@@ -160,6 +161,10 @@ function problemFromError(error: unknown): SourceProblem {
         "현재 워크스페이스에 없는 소스이거나 revision이 오래되었습니다. 최신 목록을 불러온 뒤 다시 편집해 주세요.",
       issues: [],
     };
+  }
+  const accessProblem = authAccessProblem(error.code);
+  if (accessProblem !== null) {
+    return { ...accessProblem, issues: [] };
   }
   return {
     code: "unavailable",

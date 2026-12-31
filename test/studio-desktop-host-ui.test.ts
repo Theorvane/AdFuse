@@ -93,6 +93,10 @@ describe("desktop host status in the DS v2.5 calm flat shell", () => {
     );
     assert.equal(DESKTOP_CLIENT.includes("XMLHttpRequest"), false);
     assert.equal(DESKTOP_CLIENT.includes("WebSocket"), false);
+    assert.match(MAIN, /createDesktopAuthClient/);
+    assert.match(MAIN, /createAuthClient/);
+    assert.match(APP, /AuthScreen/);
+    assert.equal(APP.includes("topbar-new"), false, "PR #13 workspace-menu campaign action stays");
     assert.match(DESKTOP_CLIENT, /isDesktopBridge\(bridge\)/);
     assert.match(DESKTOP_CLIENT, /SYNTHETIC_DESKTOP_DOCUMENT_BASE/);
     assert.equal(DESKTOP_HOST.includes("createHash"), true);

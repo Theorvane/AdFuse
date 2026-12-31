@@ -29,12 +29,12 @@ import {
 } from "../src/desktop-contract.ts";
 
 describe("desktop contract: allowlisted preload operations and security posture", () => {
-  it("defines exactly the 33 named operations and channels with one-to-one mapping", () => {
-    assert.equal(DESKTOP_BRIDGE_METHODS.length, 33);
-    assert.equal(DESKTOP_IPC_CHANNELS.length, 33);
-    assert.equal(DESKTOP_OPERATIONS.length, 33);
-    assert.equal(new Set(DESKTOP_BRIDGE_METHODS).size, 33);
-    assert.equal(new Set(DESKTOP_IPC_CHANNELS).size, 33);
+  it("defines exactly 39 named operations and channels with one-to-one mapping", () => {
+    assert.equal(DESKTOP_BRIDGE_METHODS.length, 39);
+    assert.equal(DESKTOP_IPC_CHANNELS.length, 39);
+    assert.equal(DESKTOP_OPERATIONS.length, 39);
+    assert.equal(new Set(DESKTOP_BRIDGE_METHODS).size, 39);
+    assert.equal(new Set(DESKTOP_IPC_CHANNELS).size, 39);
     for (const operation of DESKTOP_OPERATIONS) {
       assert.equal(desktopOperationForChannel(operation.channel), operation);
       assert.equal(desktopOperationForMethod(operation.method), operation);
@@ -45,6 +45,17 @@ describe("desktop contract: allowlisted preload operations and security posture"
       if (operation.kind === "read") {
         assert.deepEqual(operation.payloadKeys, []);
         assert.equal(operation.maxPayloadBytes, MAX_DESKTOP_PAYLOAD_BYTES);
+      } else if (operation.kind === "auth") {
+        assert.equal(operation.maxPayloadBytes, MAX_DESKTOP_PAYLOAD_BYTES);
+        if (
+          operation.method === "register" ||
+          operation.method === "login" ||
+          operation.method === "updateAdminSettings"
+        ) {
+          assert.ok(operation.payloadKeys.length > 0);
+        } else {
+          assert.deepEqual(operation.payloadKeys, []);
+        }
       } else {
         assert.ok(operation.payloadKeys.length > 0);
       }

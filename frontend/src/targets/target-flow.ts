@@ -9,6 +9,7 @@ import type {
   VideoStudioState,
   WorkspaceSettings,
 } from "../../../src/studio.ts";
+import { authAccessProblem } from "../auth/auth-actions.ts";
 import { costWriteSnapshot } from "../cost/cost-flow.ts";
 import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
@@ -130,6 +131,10 @@ function targetProblemFromError(error: unknown): TargetProblem {
       detail: "서버가 실행 중인지 확인한 뒤 다시 시도해 주세요.",
       issues: [],
     };
+  }
+  const accessProblem = authAccessProblem(error.code);
+  if (accessProblem !== null) {
+    return { ...accessProblem, issues: [] };
   }
   if (error.code === "invalid") {
     return {

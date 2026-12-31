@@ -1,3 +1,4 @@
+import { type AuthService, createAuthService } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioService, type StudioService } from "../server/studio-service.ts";
 import { DESKTOP_ASSET_ORIGIN } from "./assets.ts";
@@ -18,6 +19,7 @@ export interface DesktopHarnessOptions {
 
 export interface DesktopHarness {
   readonly service: StudioService;
+  readonly authService: AuthService;
   readonly host: DesktopHost;
   readonly bridge: StudioPreloadBridge;
   readonly invokedChannels: readonly string[];
@@ -28,9 +30,11 @@ export interface DesktopHarness {
 export function createDesktopHarness(options: DesktopHarnessOptions): DesktopHarness {
   const db = openStudioDatabase(options.dbPath);
   const service = createStudioService(db, options.now === undefined ? {} : { now: options.now });
+  const authService = createAuthService(db);
   const allowedOrigins = options.allowedOrigins ?? [DESKTOP_ASSET_ORIGIN];
   const host = createDesktopHost({
     service,
+    authService,
     allowedOrigins,
     ...(options.allowedWorkspaces === undefined
       ? {}
@@ -56,6 +60,7 @@ export function createDesktopHarness(options: DesktopHarnessOptions): DesktopHar
 
   return {
     service,
+    authService,
     host,
     bridge,
     invokedChannels,

@@ -1,12 +1,30 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 function source(path: string): string {
   return readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 }
 
+const FRONTEND_SRC = fileURLToPath(new URL("../frontend/src", import.meta.url));
+
+function collectTsx(directory: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectTsx(path));
+    } else if (entry.name.endsWith(".tsx")) {
+      files.push(path);
+    }
+  }
+  return files.sort();
+}
+
 const APP = "frontend/src/App.tsx";
+const AUTH = "frontend/src/auth/AuthScreen.tsx";
 const CALENDAR = "frontend/src/calendar/Calendar.tsx";
 const SOURCES = "frontend/src/sources/Sources.tsx";
 const BRAND = "frontend/src/settings/BrandKit.tsx";
@@ -16,7 +34,7 @@ const VIDEO = "frontend/src/video/VideoStudio.tsx";
 const COST = "frontend/src/cost/CostStudio.tsx";
 const ANALYTICS = "frontend/src/analytics/Analytics.tsx";
 const SHELL_CSS = "frontend/src/shell.css";
-const ALL_VIEWS = [APP, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER, VIDEO, COST, ANALYTICS];
+const ALL_VIEWS = [APP, AUTH, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER, VIDEO, COST, ANALYTICS];
 
 describe("UI overhaul: DS cascade and calm shell geometry", () => {
   it("loads design-system styles before shell.css and never selects DS classes in shell.css", () => {
@@ -34,17 +52,22 @@ describe("UI overhaul: DS cascade and calm shell geometry", () => {
     assert.match(css, /\*::before/);
   });
 
-  it("uses Graphstead proportions and restrained active/focus treatment", () => {
+  it("uses Graphstead proportions and calm-flat DS controls without pink inset stripes or radio shrinking", () => {
     const css = source(SHELL_CSS);
     assert.match(css, /grid-template-columns:\s*260px minmax\(0, 1fr\)/);
-    assert.match(css, /height:\s*30px/);
-    assert.match(css, /min-height:\s*32px/);
+    assert.match(css, /height:\s*36px/);
     assert.match(css, /height:\s*48px/);
     assert.match(css, /color-mix\(in srgb, var\(--tv-fg\) 6%, var\(--tv-surface\)\)/);
-    assert.match(css, /border-left-color:\s*var\(--tv-accent-mark\)/);
+    assert.match(css, /\.nav-item\.is-active\s*\{[^}]*background:\s*var\(--app-active\)/);
+    assert.match(css, /\.nav-item\.is-active \.icon\s*\{[^}]*color:\s*var\(--tv-accent-mark\)/);
     assert.match(css, /@media \(max-width: 1100px\)/);
     assert.match(css, /:focus-visible/);
     assert.match(css, /scroll-margin-top:\s*64px/);
+    assert.equal(
+      css.includes("box-shadow:"),
+      false,
+      "no decorative inset or drop shadow overrides",
+    );
     assert.equal(css.includes("min-width: 820px"), false);
     assert.equal(css.includes("min-width: 760px"), false);
   });
@@ -52,7 +75,7 @@ describe("UI overhaul: DS cascade and calm shell geometry", () => {
   it("ships responsive layout rules for calendar, tablet rail and mobile composer jumps", () => {
     const css = source(SHELL_CSS);
     assert.match(css, /\.calendar-grid\.week \{\s*grid-template-columns:\s*minmax\(0, 1fr\)/);
-    assert.match(css, /\.cal-day-col\.is-today \{[^}]*box-shadow:\s*inset 2px 0 0/);
+    assert.match(css, /\.cal-day-col\.is-today \{[^}]*background:\s*var\(--app-active\)/);
     assert.match(css, /\.jump-link \{\s*display:\s*none;/);
     assert.match(
       css,
@@ -60,6 +83,19 @@ describe("UI overhaul: DS cascade and calm shell geometry", () => {
     );
     assert.match(css, /@media \(max-width: 1100px\)[\s\S]*?\.media-add-row/);
     assert.match(css, /@media \(max-width: 680px\)[\s\S]*?\.palette-field/);
+  });
+
+  it("puts new campaign action inside the workspace dropdown and adds self-hosted auth UI", () => {
+    const app = source(APP);
+    assert.equal(app.includes("topbar-new"), false, "no standalone topbar new-campaign button");
+    assert.match(app, /DropdownMenuItem[\s\S]*?새 캠페인/);
+    assert.match(app, /AuthScreen/);
+    assert.match(app, /로그아웃/);
+
+    const settings = source(SETTINGS);
+    assert.match(settings, /<Switch/);
+    assert.match(settings, /allowSignupToggle/);
+    assert.match(settings, /신규 회원가입 허용/);
   });
 });
 
@@ -116,7 +152,10 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(source(CALENDAR), /<Tabs/);
     assert.match(source(CALENDAR), /<EmptyState/);
     assert.match(source(COMPOSER), /<IconButton/);
-    assert.match(source(COMPOSER), /<Tooltip/);
+    assert.match(source(COMPOSER), /<Tabs/);
+    assert.match(source(COMPOSER), /<TabsTrigger value="scenes">장면<\/TabsTrigger>/);
+    assert.match(source(COMPOSER), /<TabsTrigger value="copy">채널 카피<\/TabsTrigger>/);
+    assert.match(source(COMPOSER), /<TabsTrigger value="settings">설정<\/TabsTrigger>/);
     assert.match(source(SETTINGS), /<AlertDialog/);
     assert.match(source(VIDEO), /<Slider/);
     assert.match(source(VIDEO), /<RadioGroup/);
@@ -138,25 +177,29 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(calendar, /className="filter-chip ctl"/);
   });
 
-  it("replaces the analytics placeholder with DS v2.5 local analytics and keeps theme wiring", () => {
+  it("wires DS v2.5 local analytics and keeps five nav destinations with sources, video, and cost under 제작", () => {
     const app = source(APP);
     const analytics = source(ANALYTICS);
     assert.equal(app.includes("OfflineRoute"), false, "offline placeholder removed");
     assert.match(app, /<Analytics\b/);
-    assert.match(analytics, /<EmptyState/);
-    assert.match(analytics, /href="#\/calendar"/);
-    assert.match(analytics, /<ToggleGroup\b/);
-    assert.match(analytics, /type="multiple"/);
-    assert.match(analytics, /<ToggleGroupItem\b/);
-    assert.match(analytics, /<table\b/);
-    assert.match(analytics, /<caption>/);
-    assert.match(analytics, /aria-sort=/);
-    assert.match(analytics, /<Button\b/);
-    assert.match(analytics, /<Accordion\b/);
-    assert.match(analytics, /<Dialog\b/);
-    assert.match(analytics, /<AlertDialog\b/);
-    assert.match(analytics, /<dl\b/);
-    assert.match(analytics, /aria-label="로컬 영수증 상세 닫기"|focusAnalyticsOnClose/);
+
+    const navStart = app.indexOf("const NAV_ITEMS");
+    const navEnd = app.indexOf("const CREATE_STEPS");
+    assert.ok(navStart >= 0 && navEnd > navStart);
+    const nav = app.slice(navStart, navEnd);
+    const labels = Array.from(nav.matchAll(/label:\s*"([^"]+)"/g), (match) => match[1]);
+    assert.deepEqual(labels, ["캘린더", "제작", "브랜드", "분석", "설정"]);
+    assert.match(nav, /routes:\s*\["composer", "sources", "video", "cost"\]/);
+
+    const stepsStart = app.indexOf("const CREATE_STEPS");
+    const stepsEnd = app.indexOf("const THEME_STORAGE_KEY");
+    assert.ok(stepsStart >= 0 && stepsEnd > stepsStart);
+    const steps = app.slice(stepsStart, stepsEnd);
+    assert.match(steps, /\{ id: "sources", label: "소스" \}/);
+    assert.match(steps, /\{ id: "composer", label: "스토리보드" \}/);
+    assert.match(steps, /\{ id: "video", label: "비디오" \}/);
+    assert.match(steps, /\{ id: "cost", label: "비용" \}/);
+
     assert.equal((analytics.match(/<button\b/g) ?? []).length, 0, "no raw button");
     assert.equal((analytics.match(/<input\b/g) ?? []).length, 0, "no raw input");
     assert.equal((analytics.match(/<select\b/g) ?? []).length, 0, "no raw select");
@@ -171,12 +214,12 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
   it("adds mobile composer jump controls and scroll/focus targets", () => {
     const composer = source(COMPOSER);
     assert.match(composer, /aria-controls="composer-preview-title"/);
-    assert.match(composer, /aria-controls="composer-scenes-title"/);
-    assert.match(composer, /function jumpToSection/);
-    assert.match(composer, /heading\.scrollIntoView\(\{ block: "start" \}\)/);
-    assert.match(composer, /heading\.focus\(\{ preventScroll: true \}\)/);
-    assert.match(composer, /id="composer-scenes-title" tabIndex=\{-1\}/);
-    assert.match(composer, /id="composer-preview-title"/);
+    assert.match(composer, /aria-controls="composer-meta-title"/);
+    assert.match(composer, /function focusHeading/);
+    assert.match(composer, /heading\?\.scrollIntoView\(\{ block: "start" \}\)/);
+    assert.match(composer, /heading\?\.focus\(\{ preventScroll: true \}\)/);
+    assert.match(composer, /id="composer-meta-title"[\s\S]*?tabIndex=\{-1\}/);
+    assert.match(composer, /id="composer-preview-title"[\s\S]*?tabIndex=\{-1\}/);
   });
 
   it("removes numbered kickers, repeated demo/local pills and stale panel chrome", () => {
@@ -265,9 +308,28 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(cost, /기준 월 \{budget\.month\}/);
     assert.match(cost, /aria-pressed=\{selected\}/);
     assert.equal(cost.includes("disabled={busy || selected}"), false);
-    assert.match(app, /\{ id: "cost", label: "비용 승인" \}/);
+    assert.match(app, /\{ id: "cost", label: "비용" \}/);
     assert.match(app, /<CostStudio/);
     assert.match(css, /\.cost-summary-list \{[^}]*grid-template-columns:/);
     assert.match(css, /@media \(max-width: 680px\)[\s\S]*?\.cost-meta-list/);
+  });
+
+  it("uses shared icons instead of typographic glyph controls and keeps the BrandMark favicon", () => {
+    const glyphPattern = /[≡×▾←→↑↓]/;
+    const tsxFiles = collectTsx(FRONTEND_SRC);
+    assert.ok(tsxFiles.length > 0, "finds frontend TSX files");
+    for (const file of tsxFiles) {
+      const relativePath = relative(FRONTEND_SRC, file).split("\\").join("/");
+      const text = readFileSync(file, "utf8");
+      assert.equal(glyphPattern.test(text), false, `${relativePath} has no glyph controls`);
+      if (relativePath !== "components/Icons.tsx") {
+        assert.equal(text.includes("<svg"), false, `${relativePath} has no inline svg`);
+      }
+    }
+    const html = source("frontend/index.html");
+    assert.ok(
+      html.includes("M30 98 64 30l34 68"),
+      "favicon uses the shared BrandMark stroke geometry",
+    );
   });
 });

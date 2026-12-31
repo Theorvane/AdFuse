@@ -66,6 +66,7 @@ import {
   type TargetStatus,
   type WorkspaceId,
 } from "../../../src/studio.ts";
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon } from "../components/Icons.tsx";
 import { createQueueStudioFlow, type QueueStudioSnapshot } from "../queue/queue-flow.ts";
 import type { StudioClient } from "../sources/client.ts";
 import {
@@ -1310,7 +1311,7 @@ export function Calendar({
                 size="sm"
                 variant="ghost"
               >
-                <span aria-hidden="true">×</span>
+                <CloseIcon />
               </IconButton>
             </DialogClose>
           </div>
@@ -1501,7 +1502,7 @@ export function Calendar({
                 size="sm"
                 variant="ghost"
               >
-                <span aria-hidden="true">×</span>
+                <CloseIcon />
               </IconButton>
             </DialogClose>
           </div>
@@ -1996,7 +1997,7 @@ export function Calendar({
                 size="sm"
                 variant="ghost"
               >
-                <span aria-hidden="true">×</span>
+                <CloseIcon />
               </IconButton>
             </DialogClose>
           </div>
@@ -2115,7 +2116,7 @@ export function Calendar({
                 size="sm"
                 variant="ghost"
               >
-                <span aria-hidden="true">×</span>
+                <CloseIcon />
               </IconButton>
             </DialogClose>
           </div>
@@ -2654,7 +2655,7 @@ export function Calendar({
                       size="sm"
                       variant="outline"
                     >
-                      ←
+                      <ChevronLeftIcon />
                     </IconButton>
                     <IconButton
                       aria-label="다음 기간"
@@ -2663,7 +2664,7 @@ export function Calendar({
                       size="sm"
                       variant="outline"
                     >
-                      →
+                      <ChevronRightIcon />
                     </IconButton>
                   </div>
                   <Button className="ctl" onClick={onToday} size="sm" variant="secondary">
@@ -2835,7 +2836,7 @@ export function Calendar({
                         type="button"
                         variant="primary"
                       >
-                        검토 · 상세 <span aria-hidden="true">→</span>
+                        검토 · 상세 <ChevronRightIcon />
                       </Button>
                       <Button
                         className="ctl"

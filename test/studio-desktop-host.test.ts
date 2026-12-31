@@ -23,6 +23,7 @@ import {
   DESKTOP_IPC_CHANNELS,
   DESKTOP_OFFLINE_POLICY,
   type DesktopIpcResponse,
+  isPlainRecord,
   MAX_DESKTOP_PAYLOAD_BYTES,
   MAX_DESKTOP_VIDEO_PAYLOAD_BYTES,
 } from "../src/desktop-contract.ts";
@@ -96,8 +97,34 @@ function rawBridgeCall(
   return fn(...args);
 }
 
+function registerSession(harness: DesktopHarness, email = "host-test@example.com"): string {
+  const result = harness.authService.register({
+    email,
+    password: "host-test-password-1",
+  });
+  assert.equal(result.ok, true, result.ok ? "" : result.message);
+  if (!result.ok) throw new Error("test account registration failed");
+  return result.token;
+}
+
+function withAuthToken(host: DesktopHarness["host"], token: string): DesktopHarness["host"] {
+  return {
+    ...host,
+    handleInvoke(channel, request, sender) {
+      if (
+        isPlainRecord(request) &&
+        typeof request.workspaceId === "string" &&
+        !Object.hasOwn(request, "token")
+      ) {
+        return host.handleInvoke(channel, { ...request, token }, sender);
+      }
+      return host.handleInvoke(channel, request, sender);
+    },
+  };
+}
+
 describe("Studio preload bridge contract", () => {
-  it("exposes exactly the 33 allowlisted named operations and never raw ipcRenderer", () => {
+  it("exposes exactly the 39 allowlisted named operations and never raw ipcRenderer", () => {
     const ipc = createFakeIpc(() => okEnvelope({ sources: [] }));
     const bridge = createStudioPreloadBridge({ ipcRenderer: ipc.ipcRenderer });
     assert.equal(Object.isFrozen(bridge), true);
@@ -143,6 +170,7 @@ describe("Studio preload bridge contract", () => {
       readonly args: readonly unknown[];
       readonly response: unknown;
       readonly hasPayload: boolean;
+      readonly auth?: boolean;
     }[] = [
       { method: "listSources", args: ["growth"], response: { sources: [] }, hasPayload: false },
       {
@@ -256,27 +284,148 @@ describe("Studio preload bridge contract", () => {
       { method: "retryPublishAttempt", args: ["growth", {}], response: {}, hasPayload: true },
       { method: "reconcilePublishAttempt", args: ["growth", {}], response: {}, hasPayload: true },
       { method: "getAnalyticsStudio", args: ["growth"], response: {}, hasPayload: false },
+      {
+        method: "getStatus",
+        args: [],
+        response: {
+          authenticated: false,
+          user: null,
+          allowSignup: true,
+          hasUsers: false,
+        },
+        hasPayload: false,
+        auth: true,
+      },
+      {
+        method: "register",
+        args: ["user@example.com", "password-1"],
+        response: {
+          user: {
+            id: "usr_1",
+            email: "user@example.com",
+            role: "admin",
+            createdAt: "2026-12-30T00:00:00.000Z",
+          },
+          allowSignup: true,
+          hasUsers: true,
+          sessionToken: "sess_test_token",
+        },
+        hasPayload: true,
+        auth: true,
+      },
+      {
+        method: "login",
+        args: ["user@example.com", "password-1"],
+        response: {
+          user: {
+            id: "usr_1",
+            email: "user@example.com",
+            role: "admin",
+            createdAt: "2026-12-30T00:00:00.000Z",
+          },
+          allowSignup: true,
+          hasUsers: true,
+          sessionToken: "sess_test_token",
+        },
+        hasPayload: true,
+        auth: true,
+      },
+      { method: "logout", args: [], response: { ok: true }, hasPayload: false, auth: true },
+      {
+        method: "getAdminSettings",
+        args: [],
+        response: { allowSignup: true, users: [] },
+        hasPayload: false,
+        auth: true,
+      },
+      {
+        method: "updateAdminSettings",
+        args: [true],
+        response: { allowSignup: true, users: [] },
+        hasPayload: true,
+        auth: true,
+      },
     ];
-    assert.equal(cases.length, 33);
+    assert.equal(cases.length, 39);
     for (const testCase of cases) {
       const ipc = createFakeIpc(() => okEnvelope(testCase.response));
       const bridge = createStudioPreloadBridge({ ipcRenderer: ipc.ipcRenderer });
-      await rawBridgeCall(bridge, testCase.method, testCase.args);
+      const result = await rawBridgeCall(bridge, testCase.method, testCase.args);
+      if (testCase.method === "register" || testCase.method === "login") {
+        assert.equal(isPlainRecord(result) && "sessionToken" in result, false);
+      }
       assert.equal(ipc.calls.length, 1, testCase.method);
       assert.equal(ipc.calls[0]?.channel, `studio:${testCase.method}`);
       const request = ipc.calls[0]?.request as Record<string, unknown>;
-      assert.equal(request.workspaceId, "growth");
+      if (testCase.auth === true) {
+        assert.equal(Object.hasOwn(request, "workspaceId"), false);
+        assert.equal(Object.hasOwn(request, "token"), false);
+      } else {
+        assert.equal(request.workspaceId, "growth");
+      }
       if (testCase.hasPayload) {
         assert.equal(typeof request.payload, "object");
       } else {
         assert.equal(Object.hasOwn(request, "payload"), false);
       }
-      assert.deepEqual(
-        Object.keys(request).sort(),
-        testCase.hasPayload ? ["payload", "workspaceId"] : ["workspaceId"],
-      );
+      const expectedKeys = [
+        ...(testCase.hasPayload ? ["payload"] : []),
+        ...(testCase.auth === true ? [] : ["workspaceId"]),
+      ].sort();
+      assert.deepEqual(Object.keys(request).sort(), expectedKeys);
       assert.ok(DESKTOP_IPC_CHANNELS.includes(ipc.calls[0]?.channel as never));
     }
+  });
+
+  it("keeps the auth session token inside the preload closure and forwards it only over allowlisted IPC", async () => {
+    const responses: readonly string[] = [
+      "studio:getStatus",
+      "studio:login",
+      "studio:listSources",
+      "studio:logout",
+      "studio:getStatus",
+    ];
+    let index = 0;
+    const ipc = createFakeIpc((channel) => {
+      assert.equal(channel, responses[index]);
+      index += 1;
+      if (channel === "studio:login") {
+        return okEnvelope({
+          user: {
+            id: "usr_1",
+            email: "user@example.com",
+            role: "admin",
+            createdAt: "2026-12-30T00:00:00.000Z",
+          },
+          allowSignup: true,
+          hasUsers: true,
+          sessionToken: "sess_secret_token",
+        });
+      }
+      if (channel === "studio:getStatus") {
+        return okEnvelope({
+          authenticated: false,
+          user: null,
+          allowSignup: true,
+          hasUsers: false,
+        });
+      }
+      if (channel === "studio:listSources") return okEnvelope({ sources: [] });
+      return okEnvelope({ ok: true });
+    });
+    const bridge = createStudioPreloadBridge({ ipcRenderer: ipc.ipcRenderer });
+    await bridge.getStatus();
+    const session = await bridge.login("user@example.com", "password-1");
+    assert.equal("sessionToken" in (session as unknown as Record<string, unknown>), false);
+    await bridge.listSources("growth");
+    await bridge.logout();
+    await bridge.getStatus();
+    const requests = ipc.calls.map((call) => call.request as Record<string, unknown>);
+    assert.equal(Object.hasOwn(requests[0] ?? {}, "token"), false);
+    assert.equal(Object.hasOwn(requests[1] ?? {}, "token"), false);
+    assert.equal(requests[2]?.token, "sess_secret_token");
+    assert.equal(requests[3]?.token, "sess_secret_token");
+    assert.equal(Object.hasOwn(requests[4] ?? {}, "token"), false);
   });
 
   it("rejects malformed arguments, disallowed workspaces, and oversized payloads before IPC", async () => {
@@ -329,6 +478,12 @@ describe("Studio preload bridge contract", () => {
       ["growth", "art_1", { byteSize: 1, sha256: "0".repeat(64), extra: true }],
       /unexpected fields/,
     );
+    await rejectInvalid("getStatus", ["extra"], /arguments/);
+    await rejectInvalid("register", [42, "password-1"], /arguments/);
+    await rejectInvalid("login", ["user@example.com", 42], /arguments/);
+    await rejectInvalid("logout", ["extra"], /arguments/);
+    await rejectInvalid("getAdminSettings", ["extra"], /arguments/);
+    await rejectInvalid("updateAdminSettings", ["yes"], /arguments/);
     await assert.rejects(
       () =>
         rawBridgeCall(bridge, "saveSource", [
@@ -407,6 +562,24 @@ describe("Studio preload bridge contract", () => {
     assert.equal(isDesktopIpcError({ code: "conflict", message: "x", issues: ["a"] }), true);
     assert.equal(isDesktopIpcError({ code: "conflict", message: "x", issues: "a" }), false);
 
+    nextResponse = okEnvelope({
+      user: {
+        id: "usr_1",
+        email: "user@example.com",
+        role: "admin",
+        createdAt: "2026-12-30T00:00:00.000Z",
+      },
+      allowSignup: true,
+      hasUsers: true,
+    });
+    await assert.rejects(
+      () => rawBridgeCall(bridge, "login", ["user@example.com", "password-1"]),
+      (error: unknown) =>
+        error instanceof DesktopIpcError &&
+        error.code === "unavailable" &&
+        error.message === "Unexpected response from the local Studio service.",
+    );
+
     shouldThrow = true;
     await assert.rejects(
       () => rawBridgeCall(bridge, "listSources", ["growth"]),
@@ -429,9 +602,11 @@ describe("desktop IPC host validation and service parity", () => {
       isMainFrame: true,
       webContentsId: 7,
     };
+    const token = registerSession(harness);
+    const authenticated = withAuthToken(host, token);
     assert.equal(host.offlinePolicy, DESKTOP_OFFLINE_POLICY);
-    assert.equal(host.channelAllowlist.length, 33);
-    const ok = host.handleInvoke("studio:listSources", { workspaceId: "growth" }, sender);
+    assert.equal(host.channelAllowlist.length, 39);
+    const ok = authenticated.handleInvoke("studio:listSources", { workspaceId: "growth" }, sender);
     assert.equal(ok.ok, true);
     if (ok.ok) {
       const value = ok.value as { readonly sources: readonly unknown[] };
@@ -451,7 +626,11 @@ describe("desktop IPC host validation and service parity", () => {
       { frameUrl: "", isMainFrame: true },
     ];
     for (const badSender of senderRejections) {
-      const result = host.handleInvoke("studio:listSources", { workspaceId: "growth" }, badSender);
+      const result = authenticated.handleInvoke(
+        "studio:listSources",
+        { workspaceId: "growth" },
+        badSender,
+      );
       assert.equal(result.ok, false);
       if (!result.ok) assert.equal(result.error.code, "invalid");
     }
@@ -539,7 +718,7 @@ describe("desktop IPC host validation and service parity", () => {
       },
     ];
     for (const testCase of requestRejections) {
-      const result = host.handleInvoke(testCase.channel, testCase.request, sender);
+      const result = authenticated.handleInvoke(testCase.channel, testCase.request, sender);
       assert.equal(result.ok, false, testCase.channel);
       if (!result.ok) {
         assert.equal(result.error.code, "invalid", testCase.channel);
@@ -548,7 +727,7 @@ describe("desktop IPC host validation and service parity", () => {
     }
     const cyclic: Record<string, unknown> = { input: {} };
     (cyclic.input as Record<string, unknown>).self = cyclic;
-    const cyclicResult = host.handleInvoke(
+    const cyclicResult = authenticated.handleInvoke(
       "studio:saveSource",
       { workspaceId: "growth", payload: cyclic },
       sender,
@@ -556,7 +735,7 @@ describe("desktop IPC host validation and service parity", () => {
     assert.equal(cyclicResult.ok, false);
     if (!cyclicResult.ok) assert.match(cyclicResult.error.message, /JSON-compatible/);
 
-    const oversized = host.handleInvoke(
+    const oversized = authenticated.handleInvoke(
       "studio:saveSource",
       {
         workspaceId: "growth",
@@ -567,7 +746,7 @@ describe("desktop IPC host validation and service parity", () => {
     assert.equal(oversized.ok, false);
     if (!oversized.ok) assert.equal(oversized.error.message, "Request body is too large.");
 
-    const videoWithinCap = host.handleInvoke(
+    const videoWithinCap = authenticated.handleInvoke(
       "studio:saveVideoArtifact",
       {
         workspaceId: "growth",
@@ -586,7 +765,7 @@ describe("desktop IPC host validation and service parity", () => {
     if (!videoWithinCap.ok)
       assert.notEqual(videoWithinCap.error.message, "Request body is too large.");
 
-    const videoOversized = host.handleInvoke(
+    const videoOversized = authenticated.handleInvoke(
       "studio:saveVideoArtifact",
       {
         workspaceId: "growth",
@@ -598,11 +777,15 @@ describe("desktop IPC host validation and service parity", () => {
     if (!videoOversized.ok)
       assert.equal(videoOversized.error.message, "Request body is too large.");
 
-    const limitedWorkspaceHost = createDesktopHost({
-      service: harness.service,
-      allowedOrigins: ["http://127.0.0.1:4317"],
-      allowedWorkspaces: ["growth"],
-    });
+    const limitedWorkspaceHost = withAuthToken(
+      createDesktopHost({
+        service: harness.service,
+        authService: harness.authService,
+        allowedOrigins: ["http://127.0.0.1:4317"],
+        allowedWorkspaces: ["growth"],
+      }),
+      token,
+    );
     const limited = limitedWorkspaceHost.handleInvoke(
       "studio:listSources",
       { workspaceId: "launch" },
@@ -622,7 +805,12 @@ describe("desktop IPC host validation and service parity", () => {
       [" http://127.0.0.1:4317"],
     ]) {
       assert.throws(
-        () => createDesktopHost({ service: harness.service, allowedOrigins }),
+        () =>
+          createDesktopHost({
+            service: harness.service,
+            authService: harness.authService,
+            allowedOrigins,
+          }),
         /origin allowlist/,
         JSON.stringify(allowedOrigins),
       );
@@ -631,6 +819,7 @@ describe("desktop IPC host validation and service parity", () => {
       () =>
         createDesktopHost({
           service: harness.service,
+          authService: harness.authService,
           allowedOrigins: ["adfuse://app"],
           allowedWorkspaces: ["evil"],
         }),
@@ -640,20 +829,36 @@ describe("desktop IPC host validation and service parity", () => {
       () =>
         createDesktopHost({
           service: harness.service,
+          authService: harness.authService,
           allowedOrigins: ["adfuse://app"],
           allowedWorkspaces: [],
         }),
       /workspace allowlist/,
     );
     assert.throws(
-      () => createDesktopHost({ service: null as never, allowedOrigins: ["adfuse://app"] }),
+      () =>
+        createDesktopHost({
+          service: null as never,
+          authService: harness.authService,
+          allowedOrigins: ["adfuse://app"],
+        }),
       /Studio service/,
+    );
+    assert.throws(
+      () =>
+        createDesktopHost({
+          service: harness.service,
+          authService: null as never,
+          allowedOrigins: ["adfuse://app"],
+        }),
+      /Auth service/,
     );
   });
 
   it("returns the same invalid/conflict service failures as the HTTP transport", (t) => {
     const harness = makeHarness(t);
-    const host = harness.host;
+    const token = registerSession(harness);
+    const host = withAuthToken(harness.host, token);
     const brand = host.handleInvoke("studio:getBrandKit", { workspaceId: "growth" }, APP_SENDER);
     assert.equal(brand.ok, true);
     if (!brand.ok) return;
@@ -764,10 +969,14 @@ describe("desktop IPC host validation and service parity", () => {
         throw new Error("boom");
       },
     } as StudioService;
-    const host = createDesktopHost({
-      service: throwingService,
-      allowedOrigins: ["adfuse://app"],
-    });
+    const host = withAuthToken(
+      createDesktopHost({
+        service: throwingService,
+        authService: harness.authService,
+        allowedOrigins: ["adfuse://app"],
+      }),
+      registerSession(harness),
+    );
     const expected: readonly [string, string][] = [
       [
         "studio:createTarget",
@@ -810,6 +1019,7 @@ describe("desktop IPC host validation and service parity", () => {
 
   it("registers only allowlisted channels and validates Electron frame senders", (t) => {
     const harness = makeHarness(t, { allowedOrigins: ["http://127.0.0.1:4317"] });
+    const token = registerSession(harness);
     const handlers = new Map<string, (event: unknown, request: unknown) => unknown>();
     const fakeIpcMain = {
       handle(channel: string, listener: (event: unknown, request: unknown) => unknown): void {
@@ -826,27 +1036,39 @@ describe("desktop IPC host validation and service parity", () => {
       senderFrame: { url: "http://127.0.0.1:4317/index.html", parent: null },
       sender: { id: 11 },
     };
-    const success = listener(mainFrameEvent, { workspaceId: "growth" }) as DesktopIpcResponse;
+    const success = listener(mainFrameEvent, {
+      token,
+      workspaceId: "growth",
+    }) as DesktopIpcResponse;
     assert.equal(success.ok, true);
     const subframe = listener(
       { senderFrame: { url: "http://127.0.0.1:4317/index.html", parent: {} } },
-      { workspaceId: "growth" },
+      { token, workspaceId: "growth" },
     ) as DesktopIpcResponse;
     assert.equal(subframe.ok, false);
     if (!subframe.ok) assert.equal(subframe.error.code, "invalid");
-    const missingSender = listener({}, { workspaceId: "growth" }) as DesktopIpcResponse;
+    const missingSender = listener({}, { token, workspaceId: "growth" }) as DesktopIpcResponse;
     assert.equal(missingSender.ok, false);
     const wrongOrigin = listener(
       { senderFrame: { url: "http://127.0.0.1:4318/index.html", parent: null } },
-      { workspaceId: "growth" },
+      { token, workspaceId: "growth" },
     ) as DesktopIpcResponse;
     assert.equal(wrongOrigin.ok, false);
+    const missingToken = listener(mainFrameEvent, { workspaceId: "growth" }) as DesktopIpcResponse;
+    assert.equal(missingToken.ok, false);
+    if (!missingToken.ok) {
+      assert.equal(missingToken.error.code, "unauthorized");
+      assert.equal(missingToken.error.message, "로그인이 필요합니다.");
+    }
     assert.throws(() => registerStudioIpcHandler({} as never, harness.host), /ipcMain/);
   });
 
   it("validates artifact content expectations and returns raw bytes", async (t) => {
     const harness = makeHarness(t);
+    const token = registerSession(harness, "artifact-host@example.com");
+    await harness.bridge.login("artifact-host@example.com", "host-test-password-1");
     const bridge = harness.bridge;
+    const host = withAuthToken(harness.host, token);
     const source = harness.service.saveSource("growth", {
       input: { kind: "manual", content: "artifact host source" },
     });
@@ -890,7 +1112,7 @@ describe("desktop IPC host validation and service parity", () => {
         error.code === "conflict" &&
         /expected size or SHA-256/.test(error.message),
     );
-    const wrongShape = harness.host.handleInvoke(
+    const wrongShape = host.handleInvoke(
       "studio:getVideoArtifactContent",
       {
         workspaceId: "growth",
@@ -900,12 +1122,132 @@ describe("desktop IPC host validation and service parity", () => {
     );
     assert.equal(wrongShape.ok, false);
     if (!wrongShape.ok) assert.equal(wrongShape.error.code, "invalid");
-    const badId = harness.host.handleInvoke(
+    const badId = host.handleInvoke(
       "studio:getVideoArtifactContent",
       { workspaceId: "growth", payload: { artifactId: "../etc/passwd" } },
       APP_SENDER,
     );
     assert.equal(badId.ok, false);
     if (!badId.ok) assert.equal(badId.error.code, "invalid");
+  });
+
+  it("enforces local account session gating and admin guards over IPC", async (t) => {
+    const harness = makeHarness(t);
+    const host = harness.host;
+    const unauthenticated = host.handleInvoke(
+      "studio:listSources",
+      { workspaceId: "growth" },
+      APP_SENDER,
+    );
+    assert.equal(unauthenticated.ok, false);
+    if (!unauthenticated.ok) {
+      assert.equal(unauthenticated.error.code, "unauthorized");
+      assert.equal(unauthenticated.error.message, "로그인이 필요합니다.");
+    }
+    const status = host.handleInvoke("studio:getStatus", {}, APP_SENDER);
+    assert.equal(status.ok, true);
+    if (status.ok) {
+      assert.equal((status.value as { readonly authenticated: boolean }).authenticated, false);
+    }
+    const adminToken = registerSession(harness, "admin@example.com");
+    const authed = host.handleInvoke(
+      "studio:listSources",
+      { token: adminToken, workspaceId: "growth" },
+      APP_SENDER,
+    );
+    assert.equal(authed.ok, true);
+    const adminStatus = host.handleInvoke("studio:getStatus", { token: adminToken }, APP_SENDER);
+    assert.equal(adminStatus.ok, true);
+    if (adminStatus.ok) {
+      const value = adminStatus.value as {
+        readonly authenticated: boolean;
+        readonly user: { readonly role: string };
+      };
+      assert.equal(value.authenticated, true);
+      assert.equal(value.user.role, "admin");
+    }
+    const wrongLogin = host.handleInvoke(
+      "studio:login",
+      { payload: { email: "admin@example.com", password: "wrong-password" } },
+      APP_SENDER,
+    );
+    assert.equal(wrongLogin.ok, false);
+    if (!wrongLogin.ok) assert.equal(wrongLogin.error.code, "unauthorized");
+    const login = host.handleInvoke(
+      "studio:login",
+      { payload: { email: "admin@example.com", password: "host-test-password-1" } },
+      APP_SENDER,
+    );
+    assert.equal(login.ok, true);
+    let sessionToken = "";
+    if (login.ok) {
+      const value = login.value as { readonly sessionToken: string; readonly user: unknown };
+      sessionToken = value.sessionToken;
+      assert.equal(typeof sessionToken, "string");
+      assert.equal(isPlainRecord(value.user), true);
+    }
+    const userRegistration = harness.authService.register({
+      email: "member@example.com",
+      password: "member-password-1",
+    });
+    assert.equal(userRegistration.ok, true);
+    if (!userRegistration.ok) return;
+    const memberToken = userRegistration.token;
+    const memberAdmin = host.handleInvoke(
+      "studio:getAdminSettings",
+      { token: memberToken },
+      APP_SENDER,
+    );
+    assert.equal(memberAdmin.ok, false);
+    if (!memberAdmin.ok) assert.equal(memberAdmin.error.code, "forbidden");
+    const memberUpdate = host.handleInvoke(
+      "studio:updateAdminSettings",
+      { token: memberToken, payload: { allowSignup: false } },
+      APP_SENDER,
+    );
+    assert.equal(memberUpdate.ok, false);
+    if (!memberUpdate.ok) assert.equal(memberUpdate.error.code, "forbidden");
+    const adminSettings = host.handleInvoke(
+      "studio:admin-not-allowlisted",
+      { token: sessionToken },
+      APP_SENDER,
+    );
+    assert.equal(adminSettings.ok, false);
+    if (!adminSettings.ok) assert.equal(adminSettings.error.code, "invalid");
+    const updateSettings = host.handleInvoke(
+      "studio:updateAdminSettings",
+      { token: sessionToken, payload: { allowSignup: false } },
+      APP_SENDER,
+    );
+    assert.equal(updateSettings.ok, true);
+    if (updateSettings.ok) {
+      assert.equal((updateSettings.value as { readonly allowSignup: boolean }).allowSignup, false);
+    }
+    const blockedRegister = host.handleInvoke(
+      "studio:register",
+      { payload: { email: "blocked@example.com", password: "blocked-password-1" } },
+      APP_SENDER,
+    );
+    assert.equal(blockedRegister.ok, false);
+    if (!blockedRegister.ok) assert.equal(blockedRegister.error.code, "forbidden");
+    const logout = host.handleInvoke("studio:logout", { token: sessionToken }, APP_SENDER);
+    assert.equal(logout.ok, true);
+    const afterLogout = host.handleInvoke(
+      "studio:listSources",
+      { token: sessionToken, workspaceId: "growth" },
+      APP_SENDER,
+    );
+    assert.equal(afterLogout.ok, false);
+    if (!afterLogout.ok) assert.equal(afterLogout.error.code, "unauthorized");
+    const malformedAuth = host.handleInvoke("studio:getStatus", { payload: {} }, APP_SENDER);
+    assert.equal(malformedAuth.ok, false);
+    if (!malformedAuth.ok) assert.equal(malformedAuth.error.code, "invalid");
+    const badRegister = host.handleInvoke(
+      "studio:register",
+      { payload: { email: "admin@example.com", password: "short" } },
+      APP_SENDER,
+    );
+    assert.equal(badRegister.ok, false);
+    if (!badRegister.ok) assert.equal(badRegister.error.code, "invalid");
   });
 });

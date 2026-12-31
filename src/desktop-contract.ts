@@ -45,6 +45,12 @@ export const DESKTOP_BRIDGE_METHODS = [
   "retryPublishAttempt",
   "reconcilePublishAttempt",
   "getAnalyticsStudio",
+  "getStatus",
+  "register",
+  "login",
+  "logout",
+  "getAdminSettings",
+  "updateAdminSettings",
 ] as const;
 export type DesktopBridgeMethod = (typeof DESKTOP_BRIDGE_METHODS)[number];
 
@@ -82,10 +88,16 @@ export const DESKTOP_IPC_CHANNELS = [
   "studio:retryPublishAttempt",
   "studio:reconcilePublishAttempt",
   "studio:getAnalyticsStudio",
+  "studio:getStatus",
+  "studio:register",
+  "studio:login",
+  "studio:logout",
+  "studio:getAdminSettings",
+  "studio:updateAdminSettings",
 ] as const;
 export type DesktopIpcChannel = (typeof DESKTOP_IPC_CHANNELS)[number];
 
-export type DesktopOperationKind = "read" | "write" | "content";
+export type DesktopOperationKind = "read" | "write" | "content" | "auth";
 
 export interface DesktopOperationDescriptor {
   readonly channel: DesktopIpcChannel;
@@ -337,6 +349,48 @@ export const DESKTOP_OPERATIONS: readonly DesktopOperationDescriptor[] = [
     method: "getAnalyticsStudio",
     kind: "read",
     payloadKeys: [],
+    maxPayloadBytes: MAX_DESKTOP_PAYLOAD_BYTES,
+  },
+  {
+    channel: "studio:getStatus",
+    method: "getStatus",
+    kind: "auth",
+    payloadKeys: [],
+    maxPayloadBytes: MAX_DESKTOP_PAYLOAD_BYTES,
+  },
+  {
+    channel: "studio:register",
+    method: "register",
+    kind: "auth",
+    payloadKeys: ["email", "password"],
+    maxPayloadBytes: MAX_DESKTOP_PAYLOAD_BYTES,
+  },
+  {
+    channel: "studio:login",
+    method: "login",
+    kind: "auth",
+    payloadKeys: ["email", "password"],
+    maxPayloadBytes: MAX_DESKTOP_PAYLOAD_BYTES,
+  },
+  {
+    channel: "studio:logout",
+    method: "logout",
+    kind: "auth",
+    payloadKeys: [],
+    maxPayloadBytes: MAX_DESKTOP_PAYLOAD_BYTES,
+  },
+  {
+    channel: "studio:getAdminSettings",
+    method: "getAdminSettings",
+    kind: "auth",
+    payloadKeys: [],
+    maxPayloadBytes: MAX_DESKTOP_PAYLOAD_BYTES,
+  },
+  {
+    channel: "studio:updateAdminSettings",
+    method: "updateAdminSettings",
+    kind: "auth",
+    payloadKeys: ["allowSignup"],
     maxPayloadBytes: MAX_DESKTOP_PAYLOAD_BYTES,
   },
 ];

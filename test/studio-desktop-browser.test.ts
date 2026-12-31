@@ -82,6 +82,7 @@ async function runDesktopBrowserChecks(t: TestContext): Promise<void> {
   const serverOptions = viteConfig.server ?? {};
   const vite = await createViteServer({
     ...viteConfig,
+    cacheDir: join(baseDir, "vite-cache"),
     logLevel: "error",
     server: { ...serverOptions, host: "127.0.0.1", port: 0, strictPort: false, hmr: false },
   });
@@ -100,6 +101,13 @@ async function runDesktopBrowserChecks(t: TestContext): Promise<void> {
     harness.close();
     void vite.close();
   });
+  const account = harness.authService.register({
+    email: "desktop-e2e@example.com",
+    password: "desktop-e2e-password-1",
+  });
+  assert.equal(account.ok, true);
+  const signedIn = await harness.bridge.login("desktop-e2e@example.com", "desktop-e2e-password-1");
+  assert.equal(signedIn.user.role, "admin");
   const seeded = harness.service.saveSource("growth", {
     input: {
       kind: "manual",
@@ -251,6 +259,7 @@ async function runDesktopBrowserChecks(t: TestContext): Promise<void> {
   );
   await evaluate("document.activeElement?.blur()");
   assert.ok(harness.invokedChannels.includes("studio:listSources"));
+  assert.ok(harness.invokedChannels.includes("studio:getStatus"));
   assert.equal(
     harness.invokedChannels.every((channel) => channel.startsWith("studio:")),
     true,

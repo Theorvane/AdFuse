@@ -6,6 +6,8 @@ import { describe, it, type TestContext } from "node:test";
 import { createDesktopHarness, type DesktopHarness } from "../desktop/harness.ts";
 import type { StudioPreloadBridge } from "../desktop/preload.ts";
 import { DesktopIpcError } from "../desktop/preload.ts";
+import { AuthClientError } from "../frontend/src/auth/auth-client.ts";
+import { createDesktopAuthClient } from "../frontend/src/host/desktop-auth-client.ts";
 import { createDesktopStudioClient } from "../frontend/src/host/desktop-client.ts";
 import {
   BROWSER_HOST_CAPABILITY,
@@ -395,11 +397,80 @@ describe("desktop StudioClient transport parity and strict validation", () => {
 });
 
 describe("desktop host harness full workflow and HTTP parity", () => {
+  it("gates desktop Studio and auth calls through the same local session rules as HTTP", async (t) => {
+    const harness = makeHarness(t);
+    const client = createDesktopStudioClient(harness.bridge);
+    await assert.rejects(
+      () => client.listSources("growth"),
+      (error: unknown) =>
+        error instanceof StudioClientError &&
+        error.code === "unauthorized" &&
+        error.message === "로그인이 필요합니다.",
+    );
+    const desktopAuth = createDesktopAuthClient(harness.bridge);
+    const initialStatus = await desktopAuth.getStatus();
+    assert.deepEqual(initialStatus, {
+      authenticated: false,
+      user: null,
+      allowSignup: true,
+      hasUsers: false,
+    });
+    const registered = await desktopAuth.register(
+      "desktop-auth@example.com",
+      "desktop-auth-password-1",
+    );
+    assert.equal(registered.user.role, "admin");
+    assert.equal(registered.user.email, "desktop-auth@example.com");
+    assert.equal(registered.allowSignup, true);
+    assert.equal(registered.hasUsers, true);
+    assert.equal("sessionToken" in (registered as unknown as Record<string, unknown>), false);
+    const authedStatus = await desktopAuth.getStatus();
+    assert.equal(authedStatus.authenticated, true);
+    assert.equal(authedStatus.user?.email, "desktop-auth@example.com");
+    const serviceSources = harness.service.listSources("growth");
+    assert.equal(serviceSources.ok, true);
+    if (serviceSources.ok) {
+      assert.deepEqual(await client.listSources("growth"), serviceSources.sources);
+    }
+    const adminSettings = await desktopAuth.getAdminSettings();
+    assert.equal(adminSettings.allowSignup, true);
+    assert.equal(adminSettings.users.length, 1);
+    const updated = await desktopAuth.updateAdminSettings(false);
+    assert.equal(updated.allowSignup, false);
+    await assert.rejects(
+      () => desktopAuth.register("blocked@example.com", "blocked-password-1"),
+      (error: unknown) => error instanceof AuthClientError && error.code === "forbidden",
+    );
+    await desktopAuth.logout();
+    const afterLogout = await desktopAuth.getStatus();
+    assert.equal(afterLogout.authenticated, false);
+    await assert.rejects(
+      () => client.listSources("growth"),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    const loggedIn = await desktopAuth.login("desktop-auth@example.com", "desktop-auth-password-1");
+    assert.equal(loggedIn.user.role, "admin");
+    assert.equal((await desktopAuth.getStatus()).authenticated, true);
+    assert.equal((await client.listSources("growth")).length >= 2, true);
+  });
+
   it("exercises the full offline workflow through preload IPC and matches HTTP reads", {
     timeout: 60000,
   }, async (t) => {
     let clockMs = FIXED_CLOCK;
     const harness = makeHarness(t, { now: () => new Date(clockMs) });
+    const registration = harness.authService.register({
+      email: "desktop-workflow@example.com",
+      password: "desktop-workflow-password-1",
+    });
+    assert.equal(registration.ok, true);
+    if (!registration.ok) return;
+    const sessionToken = registration.token;
+    const workflowLogin = await harness.bridge.login(
+      "desktop-workflow@example.com",
+      "desktop-workflow-password-1",
+    );
+    assert.equal(workflowLogin.user.role, "admin");
     const client = createDesktopStudioClient(harness.bridge);
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (() => {
@@ -950,7 +1021,10 @@ describe("desktop host harness full workflow and HTTP parity", () => {
     }
 
     // Same SQLite service through loopback HTTP versus desktop IPC validates identically.
-    const server = createStudioHttpServer({ service: harness.service });
+    const server = createStudioHttpServer({
+      service: harness.service,
+      authService: harness.authService,
+    });
     const { origin } = await server.listen(0);
     t.after(async () => {
       await server.close();
@@ -958,6 +1032,7 @@ describe("desktop host harness full workflow and HTTP parity", () => {
     const httpFetch: typeof fetch = async (input, init) => {
       const headers = new Headers(init?.headers);
       headers.set("Origin", origin);
+      headers.set("Cookie", `adfuse_session=${encodeURIComponent(sessionToken)}`);
       return await fetch(input, { ...init, headers });
     };
     const httpClient = createStudioClient({

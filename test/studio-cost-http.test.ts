@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { describe, it } from "node:test";
+import { createAuthService } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioHttpServer } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
@@ -16,6 +17,7 @@ import type {
   StudioErrorResponse,
 } from "../src/studio.ts";
 import { COST_MOCK_TOTAL_KRW, isCostApprovalId, isCostEstimateId } from "../src/studio.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 
 function createTempDir(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "adfuse-cost-http-"));
@@ -23,9 +25,14 @@ function createTempDir(t: TestContext): string {
   return dir;
 }
 
+const TEST_EMAIL = "cost-http@example.com";
+const TEST_PASSWORD = "cost-http-password-1";
+
 interface RunningServer {
   readonly origin: string;
   readonly db: ReturnType<typeof openStudioDatabase>;
+  readonly cookie: string;
+  authFetch: typeof fetch;
 }
 
 async function startServer(
@@ -35,7 +42,12 @@ async function startServer(
 ): Promise<RunningServer> {
   const db = openStudioDatabase(dbPath);
   const service = createStudioService(db, now ? { now } : {});
-  const server = createStudioHttpServer({ service });
+  const authService = createAuthService(db);
+  const { cookie } = createAuthenticatedSession(authService, {
+    email: TEST_EMAIL,
+    password: TEST_PASSWORD,
+  });
+  const server = createStudioHttpServer({ service, authService });
   const { origin } = await server.listen(0);
   let closed = false;
   const stop = async (): Promise<void> => {
@@ -47,17 +59,23 @@ async function startServer(
       db.close();
     }
   };
+  const authFetch: RunningServer["authFetch"] = (input, init) => {
+    const headers = new Headers(init?.headers);
+    if (!headers.has("Cookie")) headers.set("Cookie", cookie);
+    return fetch(input, { ...init, headers });
+  };
   t.after(stop);
-  return { origin, db };
+  return { origin, db, cookie, authFetch };
 }
 
 async function postJson<T>(
+  fetchFn: typeof fetch,
   url: string,
   origin: string,
   body: unknown,
   expectedStatus: number,
 ): Promise<T> {
-  const response = await fetch(url, {
+  const response = await fetchFn(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", Origin: origin },
     body: JSON.stringify(body),
@@ -70,19 +88,21 @@ describe("local cost approval and budget ledger HTTP transport", () => {
   for (const scenario of ["expiry", "invalidation", "mixed invalidation", "damaged settlement"]) {
     it(`returns 409 without partial or duplicate settlement on ${scenario}`, async (t) => {
       let time = Date.parse("2026-12-01T00:00:00.000Z");
-      const { db, origin } = await startServer(
+      const { db, origin, authFetch } = await startServer(
         t,
         join(createTempDir(t), "sweep.sqlite"),
         () => new Date(time),
       );
       const base = `${origin}/api/workspaces/growth`;
       const { draft } = await postJson<CreateStoryboardDraftResponse>(
+        authFetch,
         `${base}/drafts`,
         origin,
         { sourceId: "seed-growth-manual", name: "Sweep" },
         201,
       );
       const { job } = await postJson<CreateVideoRenderJobResponse>(
+        authFetch,
         `${base}/video/jobs`,
         origin,
         {
@@ -96,6 +116,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
       );
       async function reserve() {
         const { estimate } = await postJson<CostEstimateResponse>(
+          authFetch,
           `${base}/cost/estimates`,
           origin,
           {
@@ -107,6 +128,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
           201,
         );
         return postJson<CostApprovalActionResponse>(
+          authFetch,
           `${base}/cost/approvals`,
           origin,
           {
@@ -127,6 +149,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
         );
       } else if (scenario === "damaged settlement") {
         await postJson(
+          authFetch,
           `${base}/cost/consumptions`,
           origin,
           {
@@ -153,7 +176,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
       ];
       const before = snapshot();
       for (let attempt = 0; attempt < 2; attempt++) {
-        const response = await fetch(`${base}/cost`);
+        const response = await authFetch(`${base}/cost`);
         assert.equal(response.status, 409);
         assert.equal(((await response.json()) as StudioErrorResponse).error.code, "conflict");
         assert.deepEqual(snapshot(), before);
@@ -166,7 +189,23 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     const server = await startServer(t, join(dir, "cost-http.sqlite"));
     const costUrl = (workspaceId: string) => `${server.origin}/api/workspaces/${workspaceId}/cost`;
 
-    const growthCost = await fetch(costUrl("growth"));
+    const unauthenticatedCost = await fetch(costUrl("growth"));
+    assert.equal(unauthenticatedCost.status, 401);
+    assert.equal(
+      ((await unauthenticatedCost.json()) as StudioErrorResponse).error.code,
+      "unauthorized",
+    );
+    const unauthenticatedEstimate = await fetch(`${costUrl("growth")}/estimates`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: server.origin },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unauthenticatedEstimate.status, 401);
+    assert.equal(
+      ((await unauthenticatedEstimate.json()) as StudioErrorResponse).error.code,
+      "unauthorized",
+    );
+    const growthCost = await server.authFetch(costUrl("growth"));
     assert.equal(growthCost.status, 200);
     const initial = (await growthCost.json()) as CostStudioData;
     assert.deepEqual(initial.estimates, []);
@@ -177,7 +216,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.equal(initial.budget.monthlyBudgetKrw, 300000);
     assert.equal(initial.budget.availableKrw, 300000);
 
-    const launchCost = await fetch(`${server.origin}/studio/api/workspaces/launch/cost`);
+    const launchCost = await server.authFetch(`${server.origin}/studio/api/workspaces/launch/cost`);
     assert.equal(launchCost.status, 200);
     const launchInitial = (await launchCost.json()) as CostStudioData;
     assert.equal(launchInitial.budget.workspaceId, "launch");
@@ -185,12 +224,14 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.deepEqual(launchInitial.estimates, []);
 
     const draftResponse = await postJson<CreateStoryboardDraftResponse>(
+      server.authFetch,
       `${server.origin}/api/workspaces/growth/drafts`,
       server.origin,
       { sourceId: "seed-growth-manual", name: "HTTP Cost Draft" },
       201,
     );
     const jobResponse = await postJson<CreateVideoRenderJobResponse>(
+      server.authFetch,
       `${server.origin}/api/workspaces/growth/video/jobs`,
       server.origin,
       {
@@ -209,27 +250,27 @@ describe("local cost approval and budget ledger HTTP transport", () => {
       expectedBrandRevision: 1,
     };
 
-    const wrongMethod = await fetch(`${costUrl("growth")}/estimates`, {
+    const wrongMethod = await server.authFetch(`${costUrl("growth")}/estimates`, {
       method: "GET",
       headers: { Origin: server.origin },
     });
     assert.equal(wrongMethod.status, 405);
     assert.equal(wrongMethod.headers.get("allow"), "POST");
-    const wrongCostMethod = await fetch(costUrl("growth"), {
+    const wrongCostMethod = await server.authFetch(costUrl("growth"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: "{}",
     });
     assert.equal(wrongCostMethod.status, 405);
     assert.equal(wrongCostMethod.headers.get("allow"), "GET");
-    const wrongContentType = await fetch(`${costUrl("growth")}/estimates`, {
+    const wrongContentType = await server.authFetch(`${costUrl("growth")}/estimates`, {
       method: "POST",
       headers: { "Content-Type": "text/plain", Origin: server.origin },
       body: JSON.stringify(estimateBody),
     });
     assert.equal(wrongContentType.status, 415);
 
-    const invalidEstimate = await fetch(`${costUrl("growth")}/estimates`, {
+    const invalidEstimate = await server.authFetch(`${costUrl("growth")}/estimates`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ jobId: jobResponse.job.id }),
@@ -239,14 +280,14 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.equal(invalidEstimateBody.error.code, "invalid");
     assert.ok(invalidEstimateBody.error.issues && invalidEstimateBody.error.issues.length > 0);
 
-    const crossEstimate = await fetch(`${costUrl("launch")}/estimates`, {
+    const crossEstimate = await server.authFetch(`${costUrl("launch")}/estimates`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify(estimateBody),
     });
     assert.equal(crossEstimate.status, 409);
     assert.equal(((await crossEstimate.json()) as StudioErrorResponse).error.code, "conflict");
-    const staleEstimate = await fetch(`${costUrl("growth")}/estimates`, {
+    const staleEstimate = await server.authFetch(`${costUrl("growth")}/estimates`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ ...estimateBody, expectedJobRevision: 2 }),
@@ -254,6 +295,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.equal(staleEstimate.status, 409);
 
     const created = await postJson<CostEstimateResponse>(
+      server.authFetch,
       `${costUrl("growth")}/estimates`,
       server.origin,
       estimateBody,
@@ -266,7 +308,9 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.equal(created.estimate.freePathKrw, 0);
     assert.equal(created.estimates.length, 1);
 
-    const studioAlias = await fetch(`${server.origin}/studio/api/workspaces/growth/cost`);
+    const studioAlias = await server.authFetch(
+      `${server.origin}/studio/api/workspaces/growth/cost`,
+    );
     assert.equal(studioAlias.status, 200);
     const aliasData = (await studioAlias.json()) as CostStudioData;
     assert.equal(aliasData.estimates[0]?.id, created.estimate.id);
@@ -277,14 +321,14 @@ describe("local cost approval and budget ledger HTTP transport", () => {
       executionMode: "simulated",
       confirmedTotalKrw: COST_MOCK_TOTAL_KRW,
     };
-    const realApproval = await fetch(`${costUrl("growth")}/approvals`, {
+    const realApproval = await server.authFetch(`${costUrl("growth")}/approvals`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ ...approveBody, executionMode: "real" }),
     });
     assert.equal(realApproval.status, 400);
     assert.equal(((await realApproval.json()) as StudioErrorResponse).error.code, "invalid");
-    const crossApproval = await fetch(`${costUrl("launch")}/approvals`, {
+    const crossApproval = await server.authFetch(`${costUrl("launch")}/approvals`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify(approveBody),
@@ -292,6 +336,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.equal(crossApproval.status, 409);
 
     const approved = await postJson<CostApprovalActionResponse>(
+      server.authFetch,
       `${costUrl("growth")}/approvals`,
       server.origin,
       approveBody,
@@ -305,7 +350,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.equal(approved.budget.reservedKrw, COST_MOCK_TOTAL_KRW);
     assert.equal(approved.budget.availableKrw, 300000 - COST_MOCK_TOTAL_KRW);
 
-    const duplicateApproval = await fetch(`${costUrl("growth")}/approvals`, {
+    const duplicateApproval = await server.authFetch(`${costUrl("growth")}/approvals`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ ...approveBody, expectedRevision: 2 }),
@@ -317,13 +362,13 @@ describe("local cost approval and budget ledger HTTP transport", () => {
       expectedRevision: 1,
       executionMode: "simulated",
     };
-    const realConsumption = await fetch(`${costUrl("growth")}/consumptions`, {
+    const realConsumption = await server.authFetch(`${costUrl("growth")}/consumptions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ ...consumeBody, executionMode: "real" }),
     });
     assert.equal(realConsumption.status, 400);
-    const crossConsumption = await fetch(`${costUrl("launch")}/consumptions`, {
+    const crossConsumption = await server.authFetch(`${costUrl("launch")}/consumptions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify(consumeBody),
@@ -331,6 +376,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.equal(crossConsumption.status, 409);
 
     const consumed = await postJson<CostApprovalActionResponse>(
+      server.authFetch,
       `${costUrl("growth")}/consumptions`,
       server.origin,
       consumeBody,
@@ -345,13 +391,13 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.equal(consumed.budget.realSpentKrw, 0);
     assert.equal(consumed.ledger.length, 2);
 
-    const duplicateConsumption = await fetch(`${costUrl("growth")}/consumptions`, {
+    const duplicateConsumption = await server.authFetch(`${costUrl("growth")}/consumptions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ ...consumeBody, expectedRevision: 2 }),
     });
     assert.equal(duplicateConsumption.status, 409);
-    const wrongCostConsumption = await fetch(`${costUrl("growth")}/consumptions`, {
+    const wrongCostConsumption = await server.authFetch(`${costUrl("growth")}/consumptions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({
@@ -363,12 +409,14 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.equal(wrongCostConsumption.status, 400);
 
     const secondEstimate = await postJson<CostEstimateResponse>(
+      server.authFetch,
       `${costUrl("growth")}/estimates`,
       server.origin,
       estimateBody,
       201,
     );
     const secondApproved = await postJson<CostApprovalActionResponse>(
+      server.authFetch,
       `${costUrl("growth")}/approvals`,
       server.origin,
       {
@@ -379,6 +427,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     );
     assert.equal(secondApproved.budget.reservedKrw, COST_MOCK_TOTAL_KRW);
     const released = await postJson<CostApprovalActionResponse>(
+      server.authFetch,
       `${costUrl("growth")}/releases`,
       server.origin,
       {
@@ -394,20 +443,22 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.equal(released.ledgerEntry.note, "declined");
     assert.equal(released.budget.reservedKrw, 0);
     assert.equal(released.budget.availableKrw, 300000 - COST_MOCK_TOTAL_KRW);
-    const releaseConsumed = await fetch(`${costUrl("growth")}/releases`, {
+    const releaseConsumed = await server.authFetch(`${costUrl("growth")}/releases`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Origin: server.origin },
       body: JSON.stringify({ approvalId: approved.approval.id, expectedRevision: 2 }),
     });
     assert.equal(releaseConsumed.status, 409);
-    const wrongReleaseMethod = await fetch(`${costUrl("growth")}/releases`, {
+    const wrongReleaseMethod = await server.authFetch(`${costUrl("growth")}/releases`, {
       method: "GET",
       headers: { Origin: server.origin },
     });
     assert.equal(wrongReleaseMethod.status, 405);
     assert.equal(wrongReleaseMethod.headers.get("allow"), "POST");
 
-    const launchAfter = (await (await fetch(costUrl("launch"))).json()) as CostStudioData;
+    const launchAfter = (await (
+      await server.authFetch(costUrl("launch"))
+    ).json()) as CostStudioData;
     assert.deepEqual(launchAfter.estimates, []);
     assert.deepEqual(launchAfter.approvals, []);
     assert.deepEqual(launchAfter.ledger, []);

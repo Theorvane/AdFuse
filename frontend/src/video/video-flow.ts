@@ -12,6 +12,7 @@ import type {
   VideoStudioState,
   VideoStudioStateInput,
 } from "../../../src/studio.ts";
+import { authAccessProblem } from "../auth/auth-actions.ts";
 import { composerWriteSnapshot } from "../composer/composer-flow.ts";
 import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { configWriteSnapshot } from "../settings/workspace-config-flow.ts";
@@ -225,6 +226,10 @@ function videoProblemFromError(error: unknown): VideoProblem {
         "비디오 작업, 스튜디오 상태 또는 초안이 먼저 갱신되었습니다. 최신 상태를 불러온 뒤 다시 시도해 주세요.",
       issues: [],
     };
+  }
+  const accessProblem = authAccessProblem(error.code);
+  if (accessProblem !== null) {
+    return { ...accessProblem, issues: [] };
   }
   return {
     code: "unavailable",

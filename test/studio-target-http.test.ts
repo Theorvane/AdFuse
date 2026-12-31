@@ -3,10 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
+import { createAuthService } from "../server/auth.ts";
 import { openStudioDatabase } from "../server/database.ts";
 import { createStudioHttpServer } from "../server/http.ts";
 import { createStudioService } from "../server/studio-service.ts";
 import type { TargetInput, TargetMutationResponse, TargetStudioResponse } from "../src/studio.ts";
+import { createAuthenticatedSession } from "./auth-fixture.ts";
 
 const PNG = "iVBORw0KGgo=";
 
@@ -29,7 +31,12 @@ async function setupHttp(t: TestContext) {
   const service = createStudioService(database, {
     now: () => new Date("2026-12-31T00:00:00.000Z"),
   });
-  const server = createStudioHttpServer({ service });
+  const authService = createAuthService(database);
+  const { cookie } = createAuthenticatedSession(authService, {
+    email: "target-http@example.com",
+    password: "target-http-password-1",
+  });
+  const server = createStudioHttpServer({ service, authService });
   const { origin } = await server.listen(0);
   t.after(async () => {
     await server.close();
@@ -44,7 +51,7 @@ async function setupHttp(t: TestContext) {
     } = {},
   ): Promise<{ readonly status: number; readonly body: T }> {
     const method = options.method ?? "GET";
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { Cookie: cookie };
     if (options.originHeader !== "omit") headers.Origin = options.originHeader ?? origin;
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
     const response = await fetch(`${origin}${path}`, {
@@ -274,7 +281,12 @@ describe("target review HTTP boundaries", () => {
     const service = createStudioService(database, {
       now: () => new Date("2026-12-31T00:00:00.000Z"),
     });
-    const server = createStudioHttpServer({ service });
+    const authService = createAuthService(database);
+    const { cookie } = createAuthenticatedSession(authService, {
+      email: "target-lock@example.com",
+      password: "target-lock-password-1",
+    });
+    const server = createStudioHttpServer({ service, authService });
     const { origin } = await server.listen(0);
     const locker = openStudioDatabase(dbPath);
     t.after(async () => {
@@ -290,14 +302,14 @@ describe("target review HTTP boundaries", () => {
     });
     locker.exec("BEGIN IMMEDIATE");
     const response = await fetch(`${origin}/api/workspaces/growth/targets`, {
-      headers: { Origin: origin },
+      headers: { Origin: origin, Cookie: cookie },
     });
     assert.equal(response.status, 409);
     const payload = (await response.json()) as { readonly error: { readonly code: string } };
     assert.equal(payload.error.code, "conflict");
     locker.exec("ROLLBACK");
     const ok = await fetch(`${origin}/api/workspaces/growth/targets`, {
-      headers: { Origin: origin },
+      headers: { Origin: origin, Cookie: cookie },
     });
     assert.equal(ok.status, 200);
   });

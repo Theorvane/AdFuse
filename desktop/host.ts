@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { AuthService } from "../server/auth.ts";
 import type { ServiceFailure, StudioService } from "../server/studio-service.ts";
 import {
   allowedDesktopWorkspaces,
@@ -27,6 +28,7 @@ export interface DesktopSender {
 
 export interface DesktopHostOptions {
   readonly service: StudioService;
+  readonly authService: AuthService;
   readonly allowedOrigins: readonly string[];
   readonly allowedWorkspaces?: readonly string[];
 }
@@ -88,6 +90,19 @@ export function createDesktopHost(options: DesktopHostOptions): DesktopHost {
   if (!isPlainRecord(options) || typeof options.service !== "object" || options.service === null) {
     throw new Error("Desktop host requires a Studio service.");
   }
+  if (
+    typeof options.authService !== "object" ||
+    options.authService === null ||
+    typeof options.authService.getStatus !== "function" ||
+    typeof options.authService.authenticate !== "function" ||
+    typeof options.authService.register !== "function" ||
+    typeof options.authService.login !== "function" ||
+    typeof options.authService.logout !== "function" ||
+    typeof options.authService.getAdminSettings !== "function" ||
+    typeof options.authService.updateAdminSettings !== "function"
+  ) {
+    throw new Error("Desktop host requires an Auth service.");
+  }
   if (!Array.isArray(options.allowedOrigins)) {
     throw new Error("Desktop host requires an explicit origin allowlist.");
   }
@@ -104,6 +119,7 @@ export function createDesktopHost(options: DesktopHostOptions): DesktopHost {
   }
   const allowedWorkspaces = new Set<string>(allowedDesktopWorkspaces(options.allowedWorkspaces));
   const service = options.service;
+  const authService = options.authService;
 
   function execute(
     channel: string,
@@ -432,6 +448,64 @@ export function createDesktopHost(options: DesktopHostOptions): DesktopHost {
     }
   }
 
+  function executeWorkspace(
+    channel: string,
+    workspaceId: string,
+    payload: Record<string, unknown> | undefined,
+    token: string | null,
+  ): DesktopIpcResponse {
+    if (authService.authenticate(token) === null) {
+      return failure("unauthorized", "로그인이 필요합니다.");
+    }
+    return execute(channel, workspaceId, payload);
+  }
+
+  function executeAuth(
+    channel: string,
+    payload: Record<string, unknown> | undefined,
+    token: string | null,
+  ): DesktopIpcResponse {
+    const body = payload ?? {};
+    try {
+      switch (channel) {
+        case "studio:getStatus":
+          return { ok: true, value: authService.getStatus(token) };
+        case "studio:register":
+        case "studio:login": {
+          const result =
+            channel === "studio:register" ? authService.register(body) : authService.login(body);
+          if (!result.ok) return failure(result.code, result.message, result.issues);
+          return {
+            ok: true,
+            value: {
+              user: result.response.user,
+              allowSignup: result.response.allowSignup,
+              hasUsers: result.response.hasUsers,
+              sessionToken: result.token,
+            },
+          };
+        }
+        case "studio:logout":
+          authService.logout(token);
+          return { ok: true, value: { ok: true } };
+        case "studio:getAdminSettings": {
+          const result = authService.getAdminSettings(authService.authenticate(token));
+          if (!result.ok) return failure(result.code, result.message, result.issues);
+          return { ok: true, value: result.response };
+        }
+        case "studio:updateAdminSettings": {
+          const result = authService.updateAdminSettings(authService.authenticate(token), body);
+          if (!result.ok) return failure(result.code, result.message, result.issues);
+          return { ok: true, value: result.response };
+        }
+        default:
+          return invalid("IPC channel is not allowlisted.");
+      }
+    } catch {
+      return failure("unavailable", "Local Studio service request failed.");
+    }
+  }
+
   return {
     channelAllowlist: DESKTOP_IPC_CHANNELS,
     offlinePolicy: DESKTOP_OFFLINE_POLICY,
@@ -455,9 +529,47 @@ export function createDesktopHost(options: DesktopHostOptions): DesktopHost {
 
       if (!isPlainRecord(request)) return invalid("IPC request must be an object.");
       const requestKeys = Object.keys(request);
-      if (requestKeys.some((key) => key !== "workspaceId" && key !== "payload")) {
+      const allowedRequestKeys =
+        operation.kind === "auth"
+          ? new Set(["token", "payload"])
+          : new Set(["token", "workspaceId", "payload"]);
+      if (requestKeys.some((key) => !allowedRequestKeys.has(key))) {
         return invalid("IPC request contains unexpected fields.");
       }
+
+      let token: string | null = null;
+      if (Object.hasOwn(request, "token")) {
+        if (
+          typeof request.token !== "string" ||
+          request.token.length === 0 ||
+          request.token.length > 512 ||
+          request.token.trim() !== request.token
+        ) {
+          return invalid("IPC auth token is invalid.");
+        }
+        token = request.token;
+      }
+
+      if (operation.kind === "auth") {
+        let payload: Record<string, unknown> | undefined;
+        if (operation.payloadKeys.length === 0) {
+          if (Object.hasOwn(request, "payload")) {
+            return invalid("IPC payload contains unexpected fields.");
+          }
+        } else {
+          if (!Object.hasOwn(request, "payload")) return invalid("IPC payload is required.");
+          if (!isPlainRecord(request.payload)) return invalid("IPC payload must be an object.");
+          payload = request.payload;
+          const payloadKeys = Object.keys(payload);
+          if (payloadKeys.some((key) => !operation.payloadKeys.includes(key))) {
+            return invalid("IPC payload contains unexpected fields.");
+          }
+          const validation = validateJsonPayload(payload, operation.maxPayloadBytes);
+          if (!validation.ok) return invalid(validation.message);
+        }
+        return executeAuth(channel, payload, token);
+      }
+
       const workspaceId = request.workspaceId;
       if (typeof workspaceId !== "string" || !allowedWorkspaces.has(workspaceId)) {
         return invalid("Workspace is not allowed.");
@@ -484,7 +596,7 @@ export function createDesktopHost(options: DesktopHostOptions): DesktopHost {
         if (!validation.ok) return invalid(validation.message);
       }
 
-      return execute(channel, workspaceId, payload);
+      return executeWorkspace(channel, workspaceId, payload, token);
     },
   };
 }

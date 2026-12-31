@@ -23,7 +23,16 @@ function errorResponse(
   message: string,
   issues?: readonly string[],
 ): Response {
-  const status = code === "conflict" ? 409 : code === "invalid" ? 400 : 503;
+  const status =
+    code === "unauthorized"
+      ? 401
+      : code === "forbidden"
+        ? 403
+        : code === "conflict"
+          ? 409
+          : code === "invalid"
+            ? 400
+            : 503;
   const error = issues === undefined ? { code, message } : { code, message, issues };
   return jsonResponse({ error }, status);
 }
@@ -410,6 +419,8 @@ function createIpcFetch(bridge: StudioPreloadBridge): typeof fetch {
 
 export interface DesktopStudioClientOptions {
   readonly documentBase?: string;
+  readonly getAuthEpoch?: () => number;
+  readonly onUnauthorized?: (requestEpoch?: number) => void;
 }
 
 export function createDesktopStudioClient(
@@ -428,6 +439,8 @@ export function createDesktopStudioClient(
     fetch: createIpcFetch(bridge),
     apiBase: "./api/",
     documentBase,
+    ...(options.getAuthEpoch === undefined ? {} : { getAuthEpoch: options.getAuthEpoch }),
+    ...(options.onUnauthorized === undefined ? {} : { onUnauthorized: options.onUnauthorized }),
   };
   return createStudioClient(clientOptions);
 }

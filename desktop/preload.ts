@@ -9,8 +9,11 @@ import {
   validateJsonPayload,
 } from "../src/desktop-contract.ts";
 import {
+  type AdminSettingsResponse,
   type AnalyticsStudioData,
   type ApproveCostEstimateRequest,
+  type AuthSessionResponse,
+  type AuthStatusResponse,
   type BrandKit,
   type BrandKitInput,
   type ClaimPublishRequest,
@@ -151,6 +154,12 @@ export interface StudioPreloadBridge {
     input: ReconcilePublishRequest,
   ): Promise<QueueMutationResponse>;
   getAnalyticsStudio(workspaceId: string): Promise<AnalyticsStudioData>;
+  getStatus(): Promise<AuthStatusResponse>;
+  register(email: string, password: string): Promise<AuthSessionResponse>;
+  login(email: string, password: string): Promise<AuthSessionResponse>;
+  logout(): Promise<void>;
+  getAdminSettings(): Promise<AdminSettingsResponse>;
+  updateAdminSettings(allowSignup: boolean): Promise<AdminSettingsResponse>;
 }
 
 export interface DesktopIpcRendererLike {
@@ -308,10 +317,11 @@ export function createStudioPreloadBridge(deps: {
     throw new Error("Studio preload bridge requires an ipcRenderer invoke transport.");
   }
   const ipcRenderer = deps.ipcRenderer;
+  let authToken: string | null = null;
 
-  async function invokeChannel(
+  async function invokeOperation(
     method: string,
-    workspaceId: string,
+    request: Record<string, unknown>,
     payload?: Record<string, unknown>,
   ): Promise<unknown> {
     const operation = desktopOperationForMethod(method);
@@ -322,7 +332,6 @@ export function createStudioPreloadBridge(deps: {
       const serialized = validateJsonPayload(payload, operation.maxPayloadBytes);
       if (!serialized.ok) throw ipcError("invalid", serialized.message);
     }
-    const request = payload === undefined ? { workspaceId } : { workspaceId, payload };
     let response: unknown;
     try {
       response = await ipcRenderer.invoke(operation.channel, request);
@@ -336,6 +345,73 @@ export function createStudioPreloadBridge(deps: {
       throw ipcError(response.error.code, response.error.message, response.error.issues);
     }
     return response.value;
+  }
+
+  async function invokeChannel(
+    method: string,
+    workspaceId: string,
+    payload?: Record<string, unknown>,
+  ): Promise<unknown> {
+    const request: Record<string, unknown> = {
+      ...(authToken === null ? {} : { token: authToken }),
+      workspaceId,
+      ...(payload === undefined ? {} : { payload }),
+    };
+    return await invokeOperation(method, request, payload);
+  }
+
+  async function invokeAuthChannel(
+    method: string,
+    payload?: Record<string, unknown>,
+  ): Promise<unknown> {
+    const operation = desktopOperationForMethod(method);
+    if (operation === null || operation.kind !== "auth") {
+      throw ipcError("invalid", "IPC channel is not allowlisted.");
+    }
+    const request: Record<string, unknown> = {
+      ...(authToken === null ? {} : { token: authToken }),
+      ...(payload === undefined ? {} : { payload }),
+    };
+    return await invokeOperation(method, request, payload);
+  }
+
+  function readAuthSession(value: unknown): {
+    readonly response: AuthSessionResponse;
+    readonly token: string;
+  } {
+    if (!isPlainRecord(value)) {
+      throw ipcError("unavailable", "Unexpected response from the local Studio service.");
+    }
+    const keys = Object.keys(value).sort();
+    if (
+      keys.length !== 4 ||
+      keys[0] !== "allowSignup" ||
+      keys[1] !== "hasUsers" ||
+      keys[2] !== "sessionToken" ||
+      keys[3] !== "user" ||
+      typeof value.sessionToken !== "string" ||
+      value.sessionToken.length === 0 ||
+      typeof value.allowSignup !== "boolean" ||
+      typeof value.hasUsers !== "boolean" ||
+      !isPlainRecord(value.user)
+    ) {
+      throw ipcError("unavailable", "Unexpected response from the local Studio service.");
+    }
+    return {
+      token: value.sessionToken,
+      response: {
+        user: value.user as unknown as AuthSessionResponse["user"],
+        allowSignup: value.allowSignup,
+        hasUsers: value.hasUsers,
+      },
+    };
+  }
+
+  function readObjectValue(value: unknown): Record<string, unknown> {
+    if (!isPlainRecord(value)) {
+      throw ipcError("unavailable", "Unexpected response from the local Studio service.");
+    }
+    return value;
   }
 
   const rawApi = {
@@ -645,6 +721,49 @@ export function createStudioPreloadBridge(deps: {
       expectArgs("getAnalyticsStudio", args, 1, 1);
       const workspaceId = requireWorkspace("getAnalyticsStudio", args);
       return (await invokeChannel("getAnalyticsStudio", workspaceId)) as AnalyticsStudioData;
+    },
+    async getStatus(...args: unknown[]): Promise<AuthStatusResponse> {
+      expectArgs("getStatus", args, 0, 0);
+      const value = await invokeAuthChannel("getStatus");
+      return readObjectValue(value) as unknown as AuthStatusResponse;
+    },
+    async register(...args: unknown[]): Promise<AuthSessionResponse> {
+      expectArgs("register", args, 2, 2);
+      if (typeof args[0] !== "string" || typeof args[1] !== "string") {
+        throw ipcError("invalid", "IPC arguments for register are invalid.");
+      }
+      const value = await invokeAuthChannel("register", { email: args[0], password: args[1] });
+      const session = readAuthSession(value);
+      authToken = session.token;
+      return session.response;
+    },
+    async login(...args: unknown[]): Promise<AuthSessionResponse> {
+      expectArgs("login", args, 2, 2);
+      if (typeof args[0] !== "string" || typeof args[1] !== "string") {
+        throw ipcError("invalid", "IPC arguments for login are invalid.");
+      }
+      const value = await invokeAuthChannel("login", { email: args[0], password: args[1] });
+      const session = readAuthSession(value);
+      authToken = session.token;
+      return session.response;
+    },
+    async logout(...args: unknown[]): Promise<void> {
+      expectArgs("logout", args, 0, 0);
+      await invokeAuthChannel("logout");
+      authToken = null;
+    },
+    async getAdminSettings(...args: unknown[]): Promise<AdminSettingsResponse> {
+      expectArgs("getAdminSettings", args, 0, 0);
+      const value = await invokeAuthChannel("getAdminSettings");
+      return readObjectValue(value) as unknown as AdminSettingsResponse;
+    },
+    async updateAdminSettings(...args: unknown[]): Promise<AdminSettingsResponse> {
+      expectArgs("updateAdminSettings", args, 1, 1);
+      if (typeof args[0] !== "boolean") {
+        throw ipcError("invalid", "IPC arguments for updateAdminSettings are invalid.");
+      }
+      const value = await invokeAuthChannel("updateAdminSettings", { allowSignup: args[0] });
+      return readObjectValue(value) as unknown as AdminSettingsResponse;
     },
   };
 

@@ -692,6 +692,37 @@ Step 3: Approve the exact creative and schedule before publishing.',
         ON publish_events (workspace_id, occurred_at DESC, id ASC);
     `,
   },
+  {
+    id: "009_auth_accounts_schema",
+    sql: `
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('admin', 'user')),
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS auth_sessions_user_idx
+        ON auth_sessions (user_id);
+
+      CREATE TABLE IF NOT EXISTS auth_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        allow_signup INTEGER NOT NULL CHECK (allow_signup IN (0, 1)),
+        updated_at TEXT NOT NULL
+      );
+
+      INSERT OR IGNORE INTO auth_settings (id, allow_signup, updated_at)
+      VALUES (1, 1, '${SEED_TIMESTAMP}');
+    `,
+  },
 ];
 
 export function applyMigrations(
