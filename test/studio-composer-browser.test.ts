@@ -1188,10 +1188,11 @@ describe("composer Chromium keyboard regressions", () => {
     );
     await waitFor(`document.querySelector(".source-card") !== null`, "sources loaded");
 
-    // Phase 7 Calendar renders without horizontal overflow at mobile, tablet and desktop widths.
+    // Phase 8 Calendar history rows keep at least 8px time-to-body gap and no horizontal overflow.
     await viewport(390, 844);
     await go("#/calendar");
     await waitFor(`document.getElementById("view-calendar") !== null`, "calendar view");
+    await waitFor(`document.querySelectorAll(".event-item").length > 0`, "calendar history rows");
     await sleep(150);
     for (const [width, height] of [
       [390, 844],
@@ -1200,10 +1201,21 @@ describe("composer Chromium keyboard regressions", () => {
     ] as const) {
       await viewport(width, height);
       await sleep(120);
-      const overflow = (await evaluate(
-        `document.documentElement.scrollWidth - innerWidth`,
-      )) as number;
-      assert.ok(overflow <= 0, `no horizontal overflow at ${width}`);
+      const gaps = await evaluate(
+        `Array.from(document.querySelectorAll(".event-item")).map((item) => {
+            const time = item.querySelector(".event-time")?.getBoundingClientRect();
+            const body = item.querySelector(".event-body")?.getBoundingClientRect();
+            if (!time || !body) return null;
+            return { gap: body.left - time.right, overflow: document.documentElement.scrollWidth - innerWidth };
+          })`,
+      );
+      assert.ok(Array.isArray(gaps) && gaps.length > 0);
+      for (const gap of gaps as Array<{ readonly gap: number; readonly overflow: number } | null>) {
+        assert.ok(gap !== null);
+        if (gap === null) continue;
+        assert.ok(gap.gap >= 8, `calendar history time gap at ${width}: ${gap.gap}`);
+        assert.ok(gap.overflow <= 0, `no horizontal overflow at ${width}`);
+      }
     }
 
     // Deferred rejected admin signup toggle disables the switch while pending, then recovers.

@@ -36,6 +36,14 @@ export function CalendarIcon(props: IconProps) {
   );
 }
 
+export function AnalyticsIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M4 19V11M10 19V5M16 19v-6M21 19H3" />
+    </Icon>
+  );
+}
+
 export function CreateIcon(props: IconProps) {
   return (
     <Icon {...props}>

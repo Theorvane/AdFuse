@@ -49,6 +49,7 @@ import {
   useState,
 } from "react";
 import type { AuthSessionResponse, AuthUser } from "../../src/studio.ts";
+import { Analytics } from "./analytics/Analytics.tsx";
 import { AuthScreen } from "./auth/AuthScreen.tsx";
 import {
   applyLogoutOutcome,
@@ -73,6 +74,7 @@ import {
 } from "./calendar/calendar.ts";
 import { WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
 import {
+  AnalyticsIcon,
   BrandIcon,
   BrandLogo,
   CalendarIcon,
@@ -94,7 +96,8 @@ import type { StudioClient } from "./sources/client.ts";
 import { Sources } from "./sources/Sources.tsx";
 import { VideoStudio } from "./video/VideoStudio.tsx";
 
-type Route = "calendar" | "composer" | "video" | "cost" | "sources" | "brand" | "settings";
+type Route =
+  "calendar" | "composer" | "video" | "cost" | "sources" | "brand" | "analytics" | "settings";
 
 const ROUTES: readonly Route[] = [
   "calendar",
@@ -103,6 +106,7 @@ const ROUTES: readonly Route[] = [
   "cost",
   "sources",
   "brand",
+  "analytics",
   "settings",
 ];
 
@@ -122,6 +126,7 @@ const NAV_ITEMS: readonly NavItem[] = [
     routes: ["composer", "sources", "video", "cost"],
   },
   { id: "brand", label: "브랜드", icon: BrandIcon, routes: ["brand"] },
+  { id: "analytics", label: "분석", icon: AnalyticsIcon, routes: ["analytics"] },
   { id: "settings", label: "설정", icon: SettingsIcon, routes: ["settings"] },
 ];
 
@@ -832,6 +837,13 @@ export function App({
                 />
               ) : route === "brand" ? (
                 <BrandKit client={client} key={workspaceId} workspaceId={workspaceId} />
+              ) : route === "analytics" ? (
+                <Analytics
+                  client={client}
+                  key={workspaceId}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
+                />
               ) : (
                 <Settings
                   authClient={authClient}

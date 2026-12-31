@@ -12,6 +12,8 @@ import {
   isLoopbackHostname,
   type ListSourcesResponse,
   type ListStoryboardDraftsResponse,
+  type QueueMutationResponse,
+  type QueueStudioData,
   type ResetWorkspaceConfigResponse,
   type SaveSourceResponse,
   type SaveVideoArtifactResponse,
@@ -430,7 +432,7 @@ async function handleApiRequest(
   }
 
   const match =
-    /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset|drafts|composer|video(?:\/jobs|\/artifacts)?|cost(?:\/estimates|\/approvals|\/consumptions|\/releases)?|targets(?:\/approvals|\/revocations)?)\/?$/.exec(
+    /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset|drafts|composer|video(?:\/jobs|\/artifacts)?|cost(?:\/estimates|\/approvals|\/consumptions|\/releases)?|targets(?:\/approvals|\/revocations)?|queue(?:\/claims|\/retries|\/reconciliations)?|analytics)\/?$/.exec(
       apiPath,
     );
   if (match === null) {
@@ -964,6 +966,81 @@ async function handleApiRequest(
       approvals: result.approvals,
     };
     sendJson(res, 200, payload);
+    return;
+  }
+
+  if (resource === "queue" || resource === "analytics") {
+    if (method !== "GET") {
+      res.setHeader("Allow", "GET");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const result =
+      resource === "queue"
+        ? service.getQueueStudio(workspaceId)
+        : service.getAnalyticsStudio(workspaceId);
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    const payload: QueueStudioData = {
+      attempts: result.attempts,
+      receipts: result.receipts,
+      events: result.events,
+      analytics: result.analytics,
+    };
+    sendJson(res, 200, payload);
+    return;
+  }
+
+  if (
+    resource === "queue/claims" ||
+    resource === "queue/retries" ||
+    resource === "queue/reconciliations"
+  ) {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return;
+    }
+    let result: ReturnType<StudioService["claimPublishTarget"]>;
+    try {
+      if (resource === "queue/claims") {
+        result = service.claimPublishTarget(workspaceId, bodyResult.body);
+      } else if (resource === "queue/retries") {
+        result = service.retryPublishAttempt(workspaceId, bodyResult.body);
+      } else {
+        result = service.reconcilePublishAttempt(workspaceId, bodyResult.body);
+      }
+    } catch {
+      sendError(
+        res,
+        409,
+        "conflict",
+        "Publish queue operation conflicted with concurrent or damaged workspace state. Reload and try again.",
+      );
+      return;
+    }
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    const payload: QueueMutationResponse = {
+      applied: result.applied,
+      attempt: result.attempt,
+      receipt: result.receipt,
+      attempts: result.attempts,
+      receipts: result.receipts,
+      events: result.events,
+      analytics: result.analytics,
+    };
+    const status = resource === "queue/reconciliations" ? 200 : result.applied ? 201 : 200;
+    sendJson(res, status, payload);
     return;
   }
 

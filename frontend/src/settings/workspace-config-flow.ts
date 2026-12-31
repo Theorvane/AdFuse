@@ -12,6 +12,7 @@ import type {
 } from "../../../src/studio.ts";
 import { BRAND_PRESETS } from "../../../src/studio.ts";
 import { authAccessProblem } from "../auth/auth-actions.ts";
+import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
 
 export interface BrandDraft {
@@ -134,10 +135,15 @@ function trackConfigWrite(
 export function configWriteSnapshot(
   client: StudioClient,
   workspaceId: string,
+  excludeQueueOwner?: symbol,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
   const state = configWritesByClient.get(client)?.get(workspaceId);
-  if (state === undefined) return { pending: new Set(), version: 0 };
-  return { pending: new Set(state.pending), version: state.version };
+  const queueWrites = queueWriteSnapshot(client, workspaceId, excludeQueueOwner);
+  const ownPending = state?.pending ?? new Set<Promise<void>>();
+  return {
+    pending: new Set<Promise<void>>([...ownPending, ...queueWrites.pending]),
+    version: (state?.version ?? 0) + queueWrites.version,
+  };
 }
 
 async function fetchReconciled<T>(

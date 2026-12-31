@@ -14,6 +14,7 @@ import type {
 } from "../../../src/studio.ts";
 import { authAccessProblem } from "../auth/auth-actions.ts";
 import { composerWriteSnapshot } from "../composer/composer-flow.ts";
+import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { configWriteSnapshot } from "../settings/workspace-config-flow.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
 import { sourceWriteSnapshot } from "../sources/sources-flow.ts";
@@ -142,10 +143,11 @@ export function videoWriteSnapshot(
   const own = videoWritesByClient.get(client)?.get(workspaceId);
   const ownPending = own?.pending ?? new Set<Promise<void>>();
   const ownVersion = own?.version ?? 0;
-  const sourceWrites = sourceWriteSnapshot(client, workspaceId);
-  const configWrites = configWriteSnapshot(client, workspaceId);
-  const composerWrites = composerWriteSnapshot(client, workspaceId);
+  const sourceWrites = sourceWriteSnapshot(client, workspaceId, excludeTargetOwner);
+  const configWrites = configWriteSnapshot(client, workspaceId, excludeTargetOwner);
+  const composerWrites = composerWriteSnapshot(client, workspaceId, excludeTargetOwner);
   const targetWrites = targetWriteSnapshot(client, workspaceId, excludeTargetOwner);
+  const queueWrites = queueWriteSnapshot(client, workspaceId, excludeTargetOwner);
   return {
     pending: new Set<Promise<void>>([
       ...ownPending,
@@ -153,13 +155,15 @@ export function videoWriteSnapshot(
       ...configWrites.pending,
       ...composerWrites.pending,
       ...targetWrites.pending,
+      ...queueWrites.pending,
     ]),
     version:
       ownVersion +
       sourceWrites.version +
       configWrites.version +
       composerWrites.version +
-      targetWrites.version,
+      targetWrites.version +
+      queueWrites.version,
   };
 }
 

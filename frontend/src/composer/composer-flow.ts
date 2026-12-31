@@ -12,6 +12,7 @@ import type {
   StudioErrorCode,
 } from "../../../src/studio.ts";
 import { authAccessProblem } from "../auth/auth-actions.ts";
+import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { configWriteSnapshot } from "../settings/workspace-config-flow.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
 import { sourceWriteSnapshot } from "../sources/sources-flow.ts";
@@ -141,19 +142,22 @@ function trackComposerWrite(
 export function composerWriteSnapshot(
   client: StudioClient,
   workspaceId: string,
+  excludeQueueOwner?: symbol,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
   const own = composerWritesByClient.get(client)?.get(workspaceId);
   const ownPending = own?.pending ?? new Set<Promise<void>>();
   const ownVersion = own?.version ?? 0;
-  const sourceWrites = sourceWriteSnapshot(client, workspaceId);
-  const configWrites = configWriteSnapshot(client, workspaceId);
+  const sourceWrites = sourceWriteSnapshot(client, workspaceId, excludeQueueOwner);
+  const configWrites = configWriteSnapshot(client, workspaceId, excludeQueueOwner);
+  const queueWrites = queueWriteSnapshot(client, workspaceId, excludeQueueOwner);
   return {
     pending: new Set<Promise<void>>([
       ...ownPending,
       ...sourceWrites.pending,
       ...configWrites.pending,
+      ...queueWrites.pending,
     ]),
-    version: ownVersion + sourceWrites.version + configWrites.version,
+    version: ownVersion + sourceWrites.version + configWrites.version + queueWrites.version,
   };
 }
 

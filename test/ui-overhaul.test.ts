@@ -32,8 +32,9 @@ const SETTINGS = "frontend/src/settings/Settings.tsx";
 const COMPOSER = "frontend/src/composer/Composer.tsx";
 const VIDEO = "frontend/src/video/VideoStudio.tsx";
 const COST = "frontend/src/cost/CostStudio.tsx";
+const ANALYTICS = "frontend/src/analytics/Analytics.tsx";
 const SHELL_CSS = "frontend/src/shell.css";
-const ALL_VIEWS = [APP, AUTH, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER, VIDEO, COST];
+const ALL_VIEWS = [APP, AUTH, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER, VIDEO, COST, ANALYTICS];
 
 describe("UI overhaul: DS cascade and calm shell geometry", () => {
   it("loads design-system styles before shell.css and never selects DS classes in shell.css", () => {
@@ -176,31 +177,35 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(calendar, /className="filter-chip ctl"/);
   });
 
-  it("removes analytics and lists four nav destinations with sources, video, and cost under 제작", () => {
+  it("wires DS v2.5 local analytics and keeps five nav destinations with sources, video, and cost under 제작", () => {
     const app = source(APP);
-    assert.equal(app.includes("OfflineRoute"), false);
-    assert.equal(/analytics/i.test(app), false, "no analytics route remains");
+    const analytics = source(ANALYTICS);
+    assert.equal(app.includes("OfflineRoute"), false, "offline placeholder removed");
+    assert.match(app, /<Analytics\b/);
 
     const navStart = app.indexOf("const NAV_ITEMS");
+    const navEnd = app.indexOf("const CREATE_STEPS");
+    assert.ok(navStart >= 0 && navEnd > navStart);
+    const nav = app.slice(navStart, navEnd);
+    const labels = Array.from(nav.matchAll(/label:\s*"([^"]+)"/g), (match) => match[1]);
+    assert.deepEqual(labels, ["캘린더", "제작", "브랜드", "분석", "설정"]);
+    assert.match(nav, /routes:\s*\["composer", "sources", "video", "cost"\]/);
+
     const stepsStart = app.indexOf("const CREATE_STEPS");
-    const themeStart = app.indexOf("const THEME_STORAGE_KEY");
-    assert.ok(navStart >= 0 && stepsStart > navStart && themeStart > stepsStart);
-    const nav = app.slice(navStart, stepsStart);
-    assert.equal((nav.match(/label: "/g) ?? []).length, 4, "exactly four nav labels");
-    for (const label of ["캘린더", "제작", "브랜드", "설정"]) {
-      assert.match(nav, new RegExp(`label: "${label}"`), `${label} nav label`);
-    }
-    assert.match(
-      nav,
-      /routes: \["composer", "sources", "video", "cost"\]/,
-      "sources, video, and cost live under 제작",
-    );
-    const steps = app.slice(stepsStart, themeStart);
+    const stepsEnd = app.indexOf("const THEME_STORAGE_KEY");
+    assert.ok(stepsStart >= 0 && stepsEnd > stepsStart);
+    const steps = app.slice(stepsStart, stepsEnd);
     assert.match(steps, /\{ id: "sources", label: "소스" \}/);
     assert.match(steps, /\{ id: "composer", label: "스토리보드" \}/);
     assert.match(steps, /\{ id: "video", label: "비디오" \}/);
     assert.match(steps, /\{ id: "cost", label: "비용" \}/);
 
+    assert.equal((analytics.match(/<button\b/g) ?? []).length, 0, "no raw button");
+    assert.equal((analytics.match(/<input\b/g) ?? []).length, 0, "no raw input");
+    assert.equal((analytics.match(/<select\b/g) ?? []).length, 0, "no raw select");
+    assert.equal(analytics.includes("Badge"), true);
+    assert.equal(analytics.includes("eyebrow"), false);
+    assert.equal(analytics.includes("panel-kicker"), false);
     assert.match(app, /applyTheme\(document\.documentElement, "theorvane", themeMode\)/);
     assert.match(app, /localStorage\.getItem\(THEME_STORAGE_KEY\)/);
     assert.match(app, /prefers-color-scheme: dark/);

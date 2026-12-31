@@ -6,6 +6,7 @@ import type {
   StudioErrorCode,
 } from "../../../src/studio.ts";
 import { authAccessProblem } from "../auth/auth-actions.ts";
+import { queueWriteSnapshot } from "../queue/queue-writes.ts";
 import { type StudioClient, StudioClientError } from "./client.ts";
 
 export interface SourceDraft {
@@ -105,10 +106,15 @@ function trackWorkspaceWrite(
 export function sourceWriteSnapshot(
   client: StudioClient,
   workspaceId: string,
+  excludeQueueOwner?: symbol,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
   const state = workspaceWritesByClient.get(client)?.get(workspaceId);
-  if (state === undefined) return { pending: new Set(), version: 0 };
-  return { pending: new Set(state.pending), version: state.version };
+  const queueWrites = queueWriteSnapshot(client, workspaceId, excludeQueueOwner);
+  const ownPending = state?.pending ?? new Set<Promise<void>>();
+  return {
+    pending: new Set<Promise<void>>([...ownPending, ...queueWrites.pending]),
+    version: (state?.version ?? 0) + queueWrites.version,
+  };
 }
 
 async function listSourcesReconciled(

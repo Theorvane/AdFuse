@@ -42,8 +42,19 @@ import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } fro
 import {
   isCanonicalTargetCopy,
   isKstSlotAligned,
+  isPublishResolutionOutcome,
   isTargetAccount,
   kstScheduleToUtc,
+  PUBLISH_MAX_ATTEMPTS,
+  PUBLISH_OUTCOMES,
+  PUBLISH_RESOLUTION_OUTCOMES,
+  type PublishAttempt,
+  type PublishEvent,
+  type PublishEventKind,
+  type PublishOutcome,
+  type PublishReceipt,
+  type PublishResolutionOutcome,
+  publishDefaultOutcomeForChannel,
   type ReviewTarget,
   type StoryChannel,
   TARGET_CAPTION_MAX_LENGTH,
@@ -56,6 +67,7 @@ import {
   type WorkspaceId,
 } from "../../../src/studio.ts";
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon } from "../components/Icons.tsx";
+import { createQueueStudioFlow, type QueueStudioSnapshot } from "../queue/queue-flow.ts";
 import type { StudioClient } from "../sources/client.ts";
 import {
   createTargetStudioFlow,
@@ -273,6 +285,117 @@ function copyDefaultsFor(
   };
 }
 
+const QUEUE_OUTCOME_LABELS: Record<PublishOutcome, string> = {
+  uploaded: "업로드됨",
+  published: "게시됨",
+  "inbox-draft": "받은편지함 초안",
+  failed: "실패",
+  unknown: "미확인(unknown)",
+};
+
+const QUEUE_OUTCOME_OPTIONS: readonly {
+  readonly id: PublishOutcome;
+  readonly label: string;
+}[] = PUBLISH_OUTCOMES.map((outcome) => ({
+  id: outcome,
+  label: QUEUE_OUTCOME_LABELS[outcome],
+}));
+
+const QUEUE_EVENT_KIND_LABELS: Record<PublishEventKind, string> = {
+  "attempt-claimed": "클레임",
+  "attempt-retried": "재시도",
+  "receipt-recorded": "영수증",
+  "receipt-reconciled": "조정",
+};
+
+const QUEUE_ATTEMPT_STATUS_LABELS: Record<PublishAttempt["status"], string> = {
+  completed: "완료",
+  failed: "실패",
+  unknown: "미확인",
+};
+
+function queueOutcomeVariant(
+  outcome: PublishOutcome | PublishAttempt["status"],
+): "success" | "warning" | "info" | "neutral" | "danger" {
+  if (outcome === "failed") return "danger";
+  if (outcome === "unknown") return "warning";
+  if (outcome === "uploaded") return "info";
+  if (outcome === "published" || outcome === "inbox-draft" || outcome === "completed")
+    return "success";
+  return "neutral";
+}
+
+interface QueueFocusTarget {
+  readonly disabled?: boolean;
+  readonly isConnected?: boolean;
+  focus(options?: { readonly preventScroll?: boolean }): void;
+  scrollIntoView(options?: {
+    readonly block?: "start" | "center" | "end" | "nearest";
+    readonly inline?: "start" | "center" | "end" | "nearest";
+  }): void;
+}
+
+function focusQueueOnClose(target: QueueFocusTarget | null): boolean {
+  if (target === null || target.disabled === true || target.isConnected === false) return false;
+  target.focus({ preventScroll: false });
+  target.scrollIntoView({ block: "nearest", inline: "nearest" });
+  return true;
+}
+
+function restoreQueueFocusIfUnclaimed(
+  activeElement: unknown,
+  body: unknown,
+  documentElement: unknown,
+  trigger: QueueFocusTarget | null,
+  fallback: QueueFocusTarget | null = null,
+): boolean {
+  if (!(activeElement === null || activeElement === body || activeElement === documentElement)) {
+    return false;
+  }
+  return focusQueueOnClose(trigger) || focusQueueOnClose(fallback);
+}
+
+function newQueueIdempotencyKey(): string {
+  return `idem_${crypto.randomUUID()}`;
+}
+
+function latestQueueAttemptFor(
+  attempts: readonly PublishAttempt[],
+  attempt: PublishAttempt,
+): PublishAttempt | undefined {
+  const forRevision = attempts.filter(
+    (candidate) =>
+      candidate.targetId === attempt.targetId &&
+      candidate.targetRevision === attempt.targetRevision &&
+      candidate.bindingSha256 === attempt.bindingSha256,
+  );
+  return forRevision.sort((left, right) => right.attemptNumber - left.attemptNumber)[0];
+}
+
+function queueRetryEligible(
+  snapshot: QueueStudioSnapshot,
+  attempt: PublishAttempt,
+  receipt: PublishReceipt,
+): boolean {
+  if (receipt.outcome !== "failed" || attempt.status !== "failed") return false;
+  if (attempt.attemptNumber >= PUBLISH_MAX_ATTEMPTS) return false;
+  const latest = latestQueueAttemptFor(snapshot.attempts, attempt);
+  return latest?.id === attempt.id;
+}
+
+function queueTargetOutcomeLabel(channel: StoryChannel): string {
+  return QUEUE_OUTCOME_LABELS[publishDefaultOutcomeForChannel(channel)];
+}
+
+function queueEventText(
+  event: PublishEvent,
+  attemptsById: ReadonlyMap<string, PublishAttempt>,
+): string {
+  const attempt = attemptsById.get(event.attemptId);
+  const title = attempt?.title ?? event.targetId;
+  return `${title} · ${QUEUE_EVENT_KIND_LABELS[event.kind]} · ${QUEUE_OUTCOME_LABELS[event.outcome]} · 시도 ${attempt?.attemptNumber ?? "?"} (시뮬레이션)`;
+}
+
 export function Calendar({
   client,
   workspaceId,
@@ -320,6 +443,20 @@ export function Calendar({
   const confirmTriggerRef = useRef<HTMLElement | null>(null);
   const confirmFocusPendingRef = useRef(false);
   const seededJobIdRef = useRef<string | null>(null);
+  const [queueFlow] = useState(() => createQueueStudioFlow(client, workspaceId));
+  const queueSnapshot = useSyncExternalStore(queueFlow.subscribe, queueFlow.getSnapshot);
+  const [queueOutcomeChoice, setQueueOutcomeChoice] = useState<"channel-default" | PublishOutcome>(
+    "channel-default",
+  );
+  const [queueClaimTargetId, setQueueClaimTargetId] = useState<string | null>(null);
+  const [queueRetryAttemptId, setQueueRetryAttemptId] = useState<string | null>(null);
+  const [queueReconcileAttemptId, setQueueReconcileAttemptId] = useState<string | null>(null);
+  const [queueReconcileOutcome, setQueueReconcileOutcome] =
+    useState<PublishResolutionOutcome>("published");
+  const [queueDetailReceiptId, setQueueDetailReceiptId] = useState<string | null>(null);
+  const queueHeadingRef = useRef<HTMLHeadingElement>(null);
+  const queueTriggerRef = useRef<HTMLElement | null>(null);
+  const queueFocusPendingRef = useRef(false);
 
   useEffect(() => {
     flow.activate();
@@ -330,6 +467,14 @@ export function Calendar({
   }, [flow]);
 
   useEffect(() => {
+    queueFlow.activate();
+    void queueFlow.load();
+    return () => {
+      queueFlow.dispose();
+    };
+  }, [queueFlow]);
+
+  useEffect(() => {
     if (!confirmFocusPendingRef.current || snapshot.submitting) return;
     confirmFocusPendingRef.current = false;
     restoreTargetFocusIfUnclaimed(
@@ -338,6 +483,18 @@ export function Calendar({
       document.documentElement,
       confirmTriggerRef.current,
       targetHeadingRef.current,
+    );
+  });
+
+  useEffect(() => {
+    if (!queueFocusPendingRef.current || queueSnapshot.submitting) return;
+    queueFocusPendingRef.current = false;
+    restoreQueueFocusIfUnclaimed(
+      document.activeElement,
+      document.body,
+      document.documentElement,
+      queueTriggerRef.current,
+      queueHeadingRef.current,
     );
   });
 
@@ -411,6 +568,53 @@ export function Calendar({
     confirmTarget?.approvalId === null || confirmTarget?.approvalId === undefined
       ? null
       : (snapshot.approvals.find((approval) => approval.id === confirmTarget.approvalId) ?? null);
+
+  const queueBusy =
+    queueSnapshot.loading ||
+    queueSnapshot.submitting ||
+    queueSnapshot.reloading ||
+    queueSnapshot.loadProblem !== null;
+  const queueAttemptsById = new Map(
+    queueSnapshot.attempts.map((attempt) => [attempt.id, attempt] as const),
+  );
+  const queueReceiptsByAttemptId = new Map(
+    queueSnapshot.receipts.map((receipt) => [receipt.attemptId, receipt] as const),
+  );
+  const queueReceiptsById = new Map(
+    queueSnapshot.receipts.map((receipt) => [receipt.id, receipt] as const),
+  );
+  const dueApprovedTargets = snapshot.targets.filter(
+    (target) =>
+      target.status === "approved" &&
+      filters[target.channel] &&
+      Date.parse(target.scheduledAt) <= now,
+  );
+  const queueClaimTarget =
+    queueClaimTargetId === null
+      ? null
+      : (snapshot.targets.find((target) => target.id === queueClaimTargetId) ?? null);
+  const queueRetryAttempt =
+    queueRetryAttemptId === null ? null : (queueAttemptsById.get(queueRetryAttemptId) ?? null);
+  const queueRetryReceipt =
+    queueRetryAttempt === null
+      ? null
+      : (queueReceiptsByAttemptId.get(queueRetryAttempt.id) ?? null);
+  const queueReconcileAttempt =
+    queueReconcileAttemptId === null
+      ? null
+      : (queueAttemptsById.get(queueReconcileAttemptId) ?? null);
+  const queueReconcileReceipt =
+    queueReconcileAttempt === null
+      ? null
+      : (queueReceiptsByAttemptId.get(queueReconcileAttempt.id) ?? null);
+  const queueDetailReceipt =
+    queueDetailReceiptId === null ? null : (queueReceiptsById.get(queueDetailReceiptId) ?? null);
+  const queueDetailAttempt =
+    queueDetailReceipt === null
+      ? null
+      : (queueAttemptsById.get(queueDetailReceipt.attemptId) ?? null);
+  const selectedQueueOutcome =
+    queueOutcomeChoice === "channel-default" ? undefined : queueOutcomeChoice;
 
   useEffect(() => {
     if (snapshot.loading || snapshot.loadProblem !== null) return;
@@ -571,6 +775,113 @@ export function Calendar({
       target?.scrollIntoView({ block: "start" });
       target?.focus({ preventScroll: true });
     });
+  }
+
+  function openQueueClaim(targetId: string, trigger: HTMLElement | null): void {
+    queueTriggerRef.current = trigger;
+    setQueueClaimTargetId(targetId);
+  }
+
+  function openQueueRetry(attemptId: string, trigger: HTMLElement | null): void {
+    queueTriggerRef.current = trigger;
+    setQueueRetryAttemptId(attemptId);
+  }
+
+  function openQueueReconcile(attemptId: string, trigger: HTMLElement | null): void {
+    queueTriggerRef.current = trigger;
+    setQueueReconcileOutcome("published");
+    setQueueReconcileAttemptId(attemptId);
+  }
+
+  function openQueueReceipt(receiptId: string, trigger: HTMLElement | null): void {
+    queueTriggerRef.current = trigger;
+    setQueueDetailReceiptId(receiptId);
+  }
+
+  async function handleQueueClaimConfirm(): Promise<void> {
+    if (queueClaimTarget === null || queueClaimTarget.status !== "approved") return;
+    queueFocusPendingRef.current = true;
+    const succeeded = await queueFlow.claimTarget({
+      targetId: queueClaimTarget.id,
+      expectedRevision: queueClaimTarget.revision,
+      confirmedBindingSha256: queueClaimTarget.bindingSha256,
+      idempotencyKey: newQueueIdempotencyKey(),
+      ...(selectedQueueOutcome === undefined ? {} : { simulatedOutcome: selectedQueueOutcome }),
+    });
+    if (succeeded) setQueueClaimTargetId(null);
+  }
+
+  async function handleQueueRetryConfirm(): Promise<void> {
+    if (queueRetryAttempt === null) return;
+    queueFocusPendingRef.current = true;
+    const succeeded = await queueFlow.retryAttempt({
+      attemptId: queueRetryAttempt.id,
+      expectedAttemptRevision: queueRetryAttempt.revision,
+      idempotencyKey: newQueueIdempotencyKey(),
+      ...(selectedQueueOutcome === undefined ? {} : { simulatedOutcome: selectedQueueOutcome }),
+    });
+    if (succeeded) setQueueRetryAttemptId(null);
+  }
+
+  async function handleQueueReconcileSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (queueReconcileAttempt === null) return;
+    queueFocusPendingRef.current = true;
+    const succeeded = await queueFlow.reconcileAttempt({
+      attemptId: queueReconcileAttempt.id,
+      expectedAttemptRevision: queueReconcileAttempt.revision,
+      idempotencyKey: newQueueIdempotencyKey(),
+      resolvedOutcome: queueReconcileOutcome,
+    });
+    if (succeeded) setQueueReconcileAttemptId(null);
+  }
+
+  function handleQueueReloadConflict(): void {
+    void queueFlow.reloadAfterConflict().then((succeeded) => {
+      if (!succeeded) return;
+      const heading = queueHeadingRef.current;
+      heading?.scrollIntoView({ block: "start" });
+      heading?.focus({ preventScroll: true });
+    });
+  }
+
+  function queueProblemAlert(
+    problem: NonNullable<typeof queueSnapshot.actionProblem>,
+    key: string,
+    reloadLabel: string,
+  ) {
+    return (
+      <Alert
+        className="alert-compact"
+        key={key}
+        role="alert"
+        title={problem.title}
+        variant={problem.code === "conflict" ? "warning" : "danger"}
+      >
+        <p>{problem.detail}</p>
+        {problem.issues.length > 0 ? (
+          <ul className="alert-issues">
+            {problem.issues.map((issue) => (
+              <li key={issue}>{issue}</li>
+            ))}
+          </ul>
+        ) : null}
+        {problem.code === "conflict" ? (
+          <div className="alert-actions">
+            <Button
+              className="ctl"
+              disabled={queueBusy}
+              onClick={handleQueueReloadConflict}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              {queueSnapshot.reloading ? "불러오는 중…" : reloadLabel}
+            </Button>
+          </div>
+        ) : null}
+      </Alert>
+    );
   }
 
   function problemAlert(
@@ -1475,6 +1786,786 @@ export function Calendar({
     );
   }
 
+  function renderQueueClaimDialog() {
+    if (queueClaimTarget === null) return null;
+    const target = queueClaimTarget;
+    const previewOutcome = selectedQueueOutcome ?? publishDefaultOutcomeForChannel(target.channel);
+    return (
+      <AlertDialog
+        onOpenChange={(open) => {
+          if (!open) setQueueClaimTargetId(null);
+        }}
+        open
+      >
+        <AlertDialogContent
+          className="dialog-panel queue-dialog"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (queueFocusPendingRef.current) return;
+            if (!focusQueueOnClose(queueTriggerRef.current)) {
+              focusQueueOnClose(queueHeadingRef.current);
+            }
+          }}
+        >
+          <AlertDialogTitle>승인된 타겟을 시뮬레이션 게시 큐에 클레임할까요?</AlertDialogTitle>
+          <AlertDialogDescription>
+            승인된 타겟 리비전과 스냅샷 바인딩을 다시 검증한 뒤 오프라인 시뮬레이션 게시 시도와
+            멱등성 영수증을 SQLite에 기록합니다. 실제 소셜 업로드, 외부 요청, 유료 호출은 실행되지
+            않습니다.
+          </AlertDialogDescription>
+          <dl className="detail-list queue-detail-list" id="queue-claim-summary">
+            <div className="detail-row">
+              <dt>타겟</dt>
+              <dd>{target.title}</dd>
+            </div>
+            <div className="detail-row">
+              <dt>타겟 ID · 리비전</dt>
+              <dd>
+                <code className="cost-code">{target.id}</code> · r{target.revision}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>채널 · 계정 · 형식</dt>
+              <dd>
+                {CHANNEL_LABELS[target.channel]} · {target.account} · {FORMAT_LABELS[target.format]}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>예약 KST · UTC</dt>
+              <dd>
+                {formatKstDateTime(Date.parse(target.scheduledAt))} ·{" "}
+                <code className="cost-code">{target.scheduledAt}</code>
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>스냅샷 바인딩</dt>
+              <dd>
+                <code className="cost-code">{target.bindingSha256}</code>
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>시뮬레이션 결과</dt>
+              <dd>
+                {QUEUE_OUTCOME_LABELS[previewOutcome]} ({previewOutcome}) ·{" "}
+                {selectedQueueOutcome === undefined
+                  ? `채널 기본값 (${queueTargetOutcomeLabel(target.channel)})`
+                  : "명시 선택"}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>실행 모드</dt>
+              <dd>simulated only · 외부 전송 없음 · 외부 호스팅 고정 OFF</dd>
+            </div>
+          </dl>
+          <div className="dialog-actions">
+            <AlertDialogCancel className="ctl" type="button">
+              취소
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="ctl"
+              disabled={queueSnapshot.submitting}
+              id="queue-claim-confirm-action"
+              onClick={() => {
+                void handleQueueClaimConfirm();
+              }}
+              type="button"
+            >
+              시뮬레이션 클레임 확정
+            </AlertDialogAction>
+          </div>
+        </AlertDialogContent>
+      </AlertDialog>
+    );
+  }
+
+  function renderQueueRetryDialog() {
+    if (queueRetryAttempt === null || queueRetryReceipt === null) return null;
+    const attempt = queueRetryAttempt;
+    const receipt = queueRetryReceipt;
+    const previewOutcome = selectedQueueOutcome ?? publishDefaultOutcomeForChannel(attempt.channel);
+    return (
+      <AlertDialog
+        onOpenChange={(open) => {
+          if (!open) setQueueRetryAttemptId(null);
+        }}
+        open
+      >
+        <AlertDialogContent
+          className="dialog-panel queue-dialog"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (queueFocusPendingRef.current) return;
+            if (!focusQueueOnClose(queueTriggerRef.current)) {
+              focusQueueOnClose(queueHeadingRef.current);
+            }
+          }}
+        >
+          <AlertDialogTitle>실패한 시뮬레이션 게시를 재시도할까요?</AlertDialogTitle>
+          <AlertDialogDescription>
+            실패한 영수증에 연결된 승인 타겟 스냅샷과 재시도 한도({PUBLISH_MAX_ATTEMPTS}회)를 다시
+            검사한 뒤 새 시도와 새 멱등성 영수증을 기록합니다. 미확인(unknown) 영수증은 먼저
+            조정해야 하며 실제 업로드는 실행되지 않습니다.
+          </AlertDialogDescription>
+          <dl className="detail-list queue-detail-list" id="queue-retry-summary">
+            <div className="detail-row">
+              <dt>이전 시도 · 영수증</dt>
+              <dd>
+                <code className="cost-code">{attempt.id}</code> · 시도 {attempt.attemptNumber}/
+                {PUBLISH_MAX_ATTEMPTS} · {QUEUE_OUTCOME_LABELS[receipt.outcome]}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>영수증 참조 · 키</dt>
+              <dd>
+                <code className="cost-code">{receipt.reference}</code> ·{" "}
+                <code className="cost-code">{attempt.idempotencyKey}</code>
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>타겟 · 채널 · 형식</dt>
+              <dd>
+                {attempt.title} · {CHANNEL_LABELS[attempt.channel]} · {attempt.account} ·{" "}
+                {FORMAT_LABELS[attempt.format]}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>스냅샷 바인딩</dt>
+              <dd>
+                <code className="cost-code">{attempt.bindingSha256}</code>
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>다음 시뮬레이션 결과</dt>
+              <dd>
+                {QUEUE_OUTCOME_LABELS[previewOutcome]} ({previewOutcome}) ·{" "}
+                {selectedQueueOutcome === undefined ? "채널 기본값" : "명시 선택"}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>실행 모드</dt>
+              <dd>simulated only · 외부 전송 없음</dd>
+            </div>
+          </dl>
+          <div className="dialog-actions">
+            <AlertDialogCancel className="ctl" type="button">
+              취소
+            </AlertDialogCancel>
+            <AlertDialogAction
+              className="ctl"
+              disabled={queueSnapshot.submitting}
+              id="queue-retry-confirm-action"
+              onClick={() => {
+                void handleQueueRetryConfirm();
+              }}
+              type="button"
+            >
+              제한된 재시도 확정
+            </AlertDialogAction>
+          </div>
+        </AlertDialogContent>
+      </AlertDialog>
+    );
+  }
+
+  function renderQueueReconcileDialog() {
+    if (queueReconcileAttempt === null || queueReconcileReceipt === null) return null;
+    const attempt = queueReconcileAttempt;
+    const receipt = queueReconcileReceipt;
+    return (
+      <Dialog
+        onOpenChange={(open) => {
+          if (!open) setQueueReconcileAttemptId(null);
+        }}
+        open
+      >
+        <DialogContent
+          className="dialog-panel queue-dialog"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (queueFocusPendingRef.current) return;
+            if (!focusQueueOnClose(queueTriggerRef.current)) {
+              focusQueueOnClose(queueHeadingRef.current);
+            }
+          }}
+        >
+          <div className="dialog-head">
+            <span className="dialog-mode">미확인 영수증 조정</span>
+            <DialogClose asChild>
+              <IconButton
+                aria-label="미확인 영수증 조정 닫기"
+                className="ctl-icon"
+                size="sm"
+                variant="ghost"
+              >
+                <CloseIcon />
+              </IconButton>
+            </DialogClose>
+          </div>
+          <DialogTitle>미확인(unknown) 영수증을 조정합니다</DialogTitle>
+          <DialogDescription>
+            응답이 불확실했던 시뮬레이션 게시 시도의 최종 결과를 확정합니다. 조정 전에는 재시도할 수
+            없으며, 조정 결과도 로컬 SQLite 영수증과 이벤트에만 기록됩니다.
+          </DialogDescription>
+          <dl className="detail-list queue-detail-list" id="queue-reconcile-summary">
+            <div className="detail-row">
+              <dt>미확인 시도</dt>
+              <dd>
+                <code className="cost-code">{attempt.id}</code> · 시도 {attempt.attemptNumber}/
+                {PUBLISH_MAX_ATTEMPTS} · r{attempt.revision}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>미확인 영수증</dt>
+              <dd>
+                <code className="cost-code">{receipt.reference}</code> ·{" "}
+                {QUEUE_OUTCOME_LABELS[receipt.outcome]} ·{" "}
+                {formatKstDateTime(Date.parse(attempt.createdAt))}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>타겟 · 스냅샷 바인딩</dt>
+              <dd>
+                {attempt.title} · <code className="cost-code">{attempt.bindingSha256}</code>
+              </dd>
+            </div>
+          </dl>
+          <form
+            className="queue-reconcile-form"
+            noValidate
+            onSubmit={(event) => void handleQueueReconcileSubmit(event)}
+          >
+            <Field
+              className="form-field"
+              description="조정 결과는 최종 영수증 outcome으로 저장되며 failed로 조정된 경우에만 제한된 재시도가 가능합니다."
+              id="queue-reconcile-outcome"
+              label="조정 결과"
+              required
+            >
+              <Select
+                disabled={queueSnapshot.submitting}
+                onValueChange={(value) => {
+                  if (isPublishResolutionOutcome(value)) setQueueReconcileOutcome(value);
+                }}
+                value={queueReconcileOutcome}
+              >
+                <SelectTrigger className="ctl-input" id="queue-reconcile-outcome">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {PUBLISH_RESOLUTION_OUTCOMES.map((outcome) => (
+                    <SelectItem key={outcome} value={outcome}>
+                      {QUEUE_OUTCOME_LABELS[outcome]} · {outcome}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+            <div className="dialog-actions">
+              <Button
+                className="ctl"
+                onClick={() => setQueueReconcileAttemptId(null)}
+                size="sm"
+                type="button"
+                variant="secondary"
+              >
+                취소
+              </Button>
+              <Button
+                className="ctl"
+                disabled={queueSnapshot.submitting}
+                id="queue-reconcile-submit"
+                size="sm"
+                type="submit"
+                variant="primary"
+              >
+                {queueSnapshot.submitting ? "조정 기록 중…" : "조정 결과 확정"}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
+  function renderQueueReceiptDialog() {
+    if (queueDetailReceipt === null || queueDetailAttempt === null) return null;
+    const receipt = queueDetailReceipt;
+    const attempt = queueDetailAttempt;
+    return (
+      <Dialog
+        onOpenChange={(open) => {
+          if (!open) setQueueDetailReceiptId(null);
+        }}
+        open
+      >
+        <DialogContent
+          className="dialog-panel queue-dialog"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (!focusQueueOnClose(queueTriggerRef.current)) {
+              focusQueueOnClose(queueHeadingRef.current);
+            }
+          }}
+        >
+          <div className="dialog-head">
+            <span className="dialog-mode">시뮬레이션 영수증 상세</span>
+            <DialogClose asChild>
+              <IconButton
+                aria-label="영수증 상세 닫기"
+                className="ctl-icon"
+                size="sm"
+                variant="ghost"
+              >
+                <CloseIcon />
+              </IconButton>
+            </DialogClose>
+          </div>
+          <DialogTitle>{receipt.title}</DialogTitle>
+          <DialogDescription>
+            완전 오프라인 시뮬레이션 게시 시도와 영수증의 감사 상세입니다. 외부 채널 응답이나 실제
+            업로드는 존재하지 않습니다.
+          </DialogDescription>
+          <dl className="detail-list queue-detail-list" id="queue-receipt-detail">
+            <div className="detail-row">
+              <dt>영수증 ID · 결과</dt>
+              <dd>
+                <code className="cost-code">{receipt.id}</code> ·{" "}
+                <Badge variant={queueOutcomeVariant(receipt.outcome)}>
+                  {QUEUE_OUTCOME_LABELS[receipt.outcome]}
+                </Badge>{" "}
+                · {receipt.outcome}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>참조 · 메시지</dt>
+              <dd>
+                <code className="cost-code">{receipt.reference}</code> · {receipt.message}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>시도 ID · 번호 · 상태</dt>
+              <dd>
+                <code className="cost-code">{attempt.id}</code> · 시도 {attempt.attemptNumber}/
+                {PUBLISH_MAX_ATTEMPTS} · {QUEUE_ATTEMPT_STATUS_LABELS[attempt.status]} · r
+                {attempt.revision}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>이전 시도 ID</dt>
+              <dd>
+                {attempt.parentAttemptId === null ? (
+                  "없음 (초기 클레임)"
+                ) : (
+                  <code className="cost-code">{attempt.parentAttemptId}</code>
+                )}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>대상 · 타겟 리비전</dt>
+              <dd>
+                {receipt.title} · <code className="cost-code">{receipt.targetId}</code> · r
+                {receipt.targetRevision}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>채널 · 계정 · 형식</dt>
+              <dd>
+                {CHANNEL_LABELS[receipt.channel]} · {receipt.account} ·{" "}
+                {FORMAT_LABELS[receipt.format]}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>스냅샷 바인딩</dt>
+              <dd>
+                <code className="cost-code">{receipt.bindingSha256}</code>
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>시도 멱등성 키</dt>
+              <dd>
+                <code className="cost-code">{attempt.idempotencyKey}</code> · 영수증 키{" "}
+                <code className="cost-code">{receipt.idempotencyKey}</code>
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>기록 시각 (KST · UTC)</dt>
+              <dd>
+                {formatKstDateTime(Date.parse(receipt.createdAt))} ·{" "}
+                <code className="cost-code">{receipt.createdAt}</code>
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>재시도 · 조정</dt>
+              <dd>
+                {receipt.retryable ? "재시도 가능" : "재시도 불필요"} ·{" "}
+                {receipt.reconciledFromUnknown
+                  ? `미확인에서 조정됨 · ${receipt.reconciledAt === null ? "시각 없음" : formatKstDateTime(Date.parse(receipt.reconciledAt))} · 키 ${receipt.reconciliationIdempotencyKey ?? "없음"}`
+                  : "조정 이력 없음"}
+              </dd>
+            </div>
+            <div className="detail-row">
+              <dt>실행 모드</dt>
+              <dd>simulated only · 외부 전송 없음 · 외부 호스팅 고정 OFF</dd>
+            </div>
+          </dl>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
+  function renderQueueSection() {
+    return (
+      <section className="flat-block queue-panel" aria-labelledby="queue-title">
+        <div className="flat-block-head">
+          <div>
+            <h2 className="section-heading" id="queue-title" ref={queueHeadingRef} tabIndex={-1}>
+              시뮬레이션 게시 큐 · 영수증
+            </h2>
+            <p className="page-lead">
+              KST 예약 시각이 지난 승인 타겟을 트랜잭션으로 클레임하고, 멱등성 영수증·제한된 재시도·
+              미확인(unknown) 조정·로컬 이벤트를 SQLite에서 확인합니다. 모든 결과는 오프라인
+              시뮬레이션이며 실제 소셜 업로드나 외부 요청은 실행되지 않습니다.
+            </p>
+          </div>
+        </div>
+        {queueSnapshot.loading ? (
+          <div aria-busy="true" aria-live="polite" className="state-box" role="status">
+            <Spinner label="시뮬레이션 게시 큐와 영수증을 불러오는 중" />
+            <p>시뮬레이션 게시 큐와 영수증을 불러오는 중…</p>
+          </div>
+        ) : queueSnapshot.loadProblem !== null ? (
+          <Alert
+            className="alert-compact"
+            role="alert"
+            title={queueSnapshot.loadProblem.title}
+            variant="danger"
+          >
+            <p>{queueSnapshot.loadProblem.detail}</p>
+            <div className="alert-actions">
+              <Button
+                className="ctl"
+                onClick={() => {
+                  void queueFlow.load();
+                }}
+                size="sm"
+                type="button"
+                variant="secondary"
+              >
+                다시 시도
+              </Button>
+            </div>
+          </Alert>
+        ) : (
+          <>
+            <div className="queue-controls">
+              <Field
+                className="form-field"
+                description="채널 기본값은 YouTube 게시, Instagram 업로드, TikTok 받은편지함 초안입니다. 모든 결과는 로컬 시뮬레이션입니다."
+                id="queue-sim-outcome"
+                label="시뮬레이션 결과 (오프라인 전용)"
+              >
+                <Select
+                  disabled={queueBusy}
+                  onValueChange={(value) => {
+                    if (value === "channel-default") {
+                      setQueueOutcomeChoice("channel-default");
+                      return;
+                    }
+                    if (QUEUE_OUTCOME_OPTIONS.some((option) => option.id === value)) {
+                      setQueueOutcomeChoice(value as PublishOutcome);
+                    }
+                  }}
+                  value={queueOutcomeChoice}
+                >
+                  <SelectTrigger className="ctl-input" id="queue-sim-outcome">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="channel-default">
+                      채널 기본값 · YouTube 게시 / IG 업로드 / TikTok 받은편지함
+                    </SelectItem>
+                    {QUEUE_OUTCOME_OPTIONS.map((option) => (
+                      <SelectItem key={option.id} value={option.id}>
+                        {option.label} · {option.id}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <div className="queue-control-actions">
+                <Button
+                  className="ctl"
+                  disabled={queueBusy}
+                  onClick={() => {
+                    void queueFlow.load();
+                  }}
+                  size="sm"
+                  type="button"
+                  variant="secondary"
+                >
+                  큐 새로고침
+                </Button>
+                <span className="count-note">
+                  시도 {queueSnapshot.attempts.length}건 · 영수증 {queueSnapshot.receipts.length}건
+                </span>
+              </div>
+            </div>
+
+            {queueSnapshot.actionProblem !== null
+              ? queueProblemAlert(
+                  queueSnapshot.actionProblem,
+                  "queue-action",
+                  "최신 게시 큐 불러오기",
+                )
+              : null}
+            {queueSnapshot.actionNotice !== null ? (
+              <Alert className="alert-compact" role="status" variant="success">
+                {queueSnapshot.actionNotice}
+              </Alert>
+            ) : null}
+            {queueSnapshot.reloadProblem !== null ? (
+              <Alert
+                className="alert-compact"
+                role="alert"
+                title={queueSnapshot.reloadProblem.title}
+                variant="danger"
+              >
+                <p>{queueSnapshot.reloadProblem.detail}</p>
+              </Alert>
+            ) : null}
+
+            <section aria-labelledby="queue-due-title" className="queue-subsection">
+              <h3 className="section-heading" id="queue-due-title">
+                예약 시각이 지난 승인 타겟
+              </h3>
+              {dueApprovedTargets.length === 0 ? (
+                <p className="field-hint">
+                  현재 KST 시각 기준으로 예약 시각이 지난 승인 타겟이 없습니다. 타겟을 승인하고 예약
+                  슬롯이 지나면 이 큐에서 시뮬레이션 클레임을 실행할 수 있습니다.
+                </p>
+              ) : (
+                <div className="queue-due-list">
+                  {dueApprovedTargets.map((target) => {
+                    const attemptsForTarget = queueSnapshot.attempts.filter(
+                      (attempt) =>
+                        attempt.targetId === target.id &&
+                        attempt.targetRevision === target.revision,
+                    );
+                    const latestAttempt = attemptsForTarget.sort(
+                      (left, right) => right.attemptNumber - left.attemptNumber,
+                    )[0];
+                    const latestReceipt =
+                      latestAttempt === undefined
+                        ? undefined
+                        : queueReceiptsByAttemptId.get(latestAttempt.id);
+                    return (
+                      <article className="queue-due-card" key={target.id}>
+                        <div className="queue-due-copy">
+                          <h4 className="job-title">{target.title}</h4>
+                          <p className="job-meta">
+                            {CHANNEL_LABELS[target.channel]} · {FORMAT_LABELS[target.format]} · 예약{" "}
+                            {formatKstDateTime(Date.parse(target.scheduledAt))} · r{target.revision}
+                          </p>
+                          <p className="field-hint">
+                            스냅샷 바인딩{" "}
+                            <code className="cost-code">{target.bindingSha256.slice(0, 16)}…</code>{" "}
+                            · {target.account}
+                          </p>
+                        </div>
+                        {latestAttempt === undefined ? (
+                          <Button
+                            className="ctl"
+                            disabled={queueBusy || busy}
+                            id={`queue-claim-${target.id}`}
+                            onClick={(event) => openQueueClaim(target.id, event.currentTarget)}
+                            size="sm"
+                            type="button"
+                            variant="primary"
+                          >
+                            시뮬레이션 게시 클레임
+                          </Button>
+                        ) : (
+                          <div className="queue-due-state">
+                            <Badge
+                              variant={queueOutcomeVariant(
+                                latestReceipt?.outcome ?? latestAttempt.status,
+                              )}
+                            >
+                              {latestReceipt === undefined
+                                ? QUEUE_ATTEMPT_STATUS_LABELS[latestAttempt.status]
+                                : QUEUE_OUTCOME_LABELS[latestReceipt.outcome]}
+                            </Badge>
+                            <span className="job-status-note">
+                              시도 {latestAttempt.attemptNumber}/{PUBLISH_MAX_ATTEMPTS} · 이미
+                              클레임됨
+                            </span>
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            <section aria-labelledby="queue-attempts-title" className="queue-subsection">
+              <h3 className="section-heading" id="queue-attempts-title">
+                시뮬레이션 게시 시도와 영수증
+              </h3>
+              {queueSnapshot.attempts.length === 0 ? (
+                <EmptyState
+                  description="KST 예약 시각이 지난 승인 타겟을 클레임하면 시도·영수증·이벤트가 로컬 SQLite에 기록됩니다. 실제 업로드나 외부 전송은 없습니다."
+                  title="아직 시뮬레이션 게시 시도가 없습니다"
+                />
+              ) : (
+                <div className="queue-attempt-list">
+                  {queueSnapshot.attempts.map((attempt) => {
+                    const receipt = queueReceiptsByAttemptId.get(attempt.id);
+                    if (receipt === undefined) return null;
+                    const canRetry = queueRetryEligible(queueSnapshot, attempt, receipt);
+                    const canReconcile = receipt.outcome === "unknown";
+                    const isLatest =
+                      latestQueueAttemptFor(queueSnapshot.attempts, attempt)?.id === attempt.id;
+                    return (
+                      <article
+                        aria-label={`${attempt.title} ${QUEUE_OUTCOME_LABELS[receipt.outcome]} 시도 ${attempt.attemptNumber}`}
+                        className="queue-attempt-card"
+                        key={attempt.id}
+                      >
+                        <div className="queue-attempt-head">
+                          <div className="queue-attempt-copy">
+                            <div className="job-id-line">
+                              <span className="job-id">{attempt.id.slice(0, 14)}…</span>
+                              <span className="job-format">{CHANNEL_LABELS[attempt.channel]}</span>
+                              <span className="job-format">
+                                시도 {attempt.attemptNumber}/{PUBLISH_MAX_ATTEMPTS}
+                              </span>
+                            </div>
+                            <h4 className="job-title">{attempt.title}</h4>
+                            <p className="job-meta">
+                              {formatKstDateTime(Date.parse(attempt.createdAt))} · UTC{" "}
+                              {attempt.createdAt} · 시도 r{attempt.revision}
+                            </p>
+                            <p className="field-hint">
+                              타겟 {attempt.targetId.slice(0, 14)}… r{attempt.targetRevision} ·{" "}
+                              {attempt.account} · {FORMAT_LABELS[attempt.format]}
+                            </p>
+                            <div className="job-tags">
+                              <span className="job-tag">키 {attempt.idempotencyKey}</span>
+                              <span className="job-tag">영수증 {receipt.reference}</span>
+                              <span className="job-tag">
+                                바인딩 {attempt.bindingSha256.slice(0, 10)}…
+                              </span>
+                            </div>
+                          </div>
+                          <div className="queue-attempt-status">
+                            <Badge variant={queueOutcomeVariant(receipt.outcome)}>
+                              {QUEUE_OUTCOME_LABELS[receipt.outcome]}
+                            </Badge>
+                            <span className="job-status-note">
+                              시도 상태 {QUEUE_ATTEMPT_STATUS_LABELS[attempt.status]} ·{" "}
+                              {receipt.retryable
+                                ? "재시도 가능"
+                                : receipt.outcome === "unknown"
+                                  ? "조정 필요"
+                                  : "재시도 불필요"}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="queue-attempt-actions">
+                          <Button
+                            className="ctl"
+                            disabled={queueBusy}
+                            onClick={(event) => openQueueReceipt(receipt.id, event.currentTarget)}
+                            size="sm"
+                            type="button"
+                            variant="secondary"
+                          >
+                            영수증 상세
+                          </Button>
+                          {canReconcile ? (
+                            <Button
+                              className="ctl"
+                              disabled={queueBusy}
+                              onClick={(event) =>
+                                openQueueReconcile(attempt.id, event.currentTarget)
+                              }
+                              size="sm"
+                              type="button"
+                              variant="primary"
+                            >
+                              미확인 조정
+                            </Button>
+                          ) : null}
+                          {canRetry && isLatest ? (
+                            <Button
+                              className="ctl"
+                              disabled={queueBusy}
+                              onClick={(event) => openQueueRetry(attempt.id, event.currentTarget)}
+                              size="sm"
+                              type="button"
+                              variant="primary"
+                            >
+                              실패 재시도
+                            </Button>
+                          ) : null}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            <section aria-labelledby="queue-events-title" className="queue-subsection">
+              <h3 className="section-heading" id="queue-events-title">
+                시뮬레이션 게시 이벤트 로그 (KST)
+              </h3>
+              <ol aria-label="시뮬레이션 게시 이벤트 로그" className="event-list queue-event-list">
+                {queueSnapshot.events.length > 0 ? (
+                  queueSnapshot.events.map((event) => (
+                    <li
+                      className={`event-item queue-event-item kind-${event.outcome}`}
+                      key={event.id}
+                    >
+                      <time className="event-time" dateTime={event.occurredAt}>
+                        {formatKstShort(Date.parse(event.occurredAt))}
+                      </time>
+                      <div className="event-body">
+                        <span
+                          className={`event-kind${event.outcome === "failed" ? " kind-failed" : event.outcome === "published" || event.outcome === "uploaded" || event.outcome === "inbox-draft" ? " kind-published" : ""}`}
+                        >
+                          {QUEUE_EVENT_KIND_LABELS[event.kind]}
+                        </span>
+                        <p className="event-text">
+                          {queueEventText(event, queueAttemptsById)} ·{" "}
+                          <span className="tv-sr-only">
+                            {formatKstDateTime(Date.parse(event.occurredAt))} ·{" "}
+                          </span>
+                          <code className="cost-code">{event.id.slice(0, 14)}…</code>
+                        </p>
+                      </div>
+                    </li>
+                  ))
+                ) : (
+                  <li className="event-item">
+                    <time className="event-time" dateTime={new Date(now).toISOString()}>
+                      {formatKstShort(now)}
+                    </time>
+                    <div className="event-body">
+                      <span className="event-kind">대기</span>
+                      <p className="event-text">아직 시뮬레이션 게시 시도 이벤트가 없습니다.</p>
+                    </div>
+                  </li>
+                )}
+              </ol>
+            </section>
+          </>
+        )}
+      </section>
+    );
+  }
+
   return (
     <section className="view" id="view-calendar" aria-labelledby="calendar-title">
       <header className="page-head">
@@ -1818,6 +2909,10 @@ export function Calendar({
 
           <Separator className="section-sep" />
 
+          {renderQueueSection()}
+
+          <Separator className="section-sep" />
+
           <div className="publish-bottom">
             <section className="flat-block" aria-labelledby="events-title">
               <div className="flat-block-head">
@@ -1896,6 +2991,10 @@ export function Calendar({
           {renderReviewDialog()}
           {renderEditDialog()}
           {renderConfirmDialog()}
+          {renderQueueClaimDialog()}
+          {renderQueueRetryDialog()}
+          {renderQueueReconcileDialog()}
+          {renderQueueReceiptDialog()}
         </>
       )}
     </section>

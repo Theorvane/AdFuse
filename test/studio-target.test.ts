@@ -212,7 +212,8 @@ describe("target review and scheduling persistence", () => {
         "005_local_video_studio_schema",
         "006_cost_approval_ledger_schema",
         "007_target_review_scheduling_schema",
-        "008_auth_accounts_schema",
+        "008_publish_queue_receipts_analytics_schema",
+        "009_auth_accounts_schema",
       ],
     );
     db.close();

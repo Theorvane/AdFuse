@@ -126,6 +126,21 @@ function createControlledClient(): ControlledClient {
     revokeTarget() {
       throw new Error("Target methods are not used in this flow test");
     },
+    getQueueStudio() {
+      throw new Error("Queue methods are not used in this flow test");
+    },
+    claimPublishTarget() {
+      throw new Error("Queue methods are not used in this flow test");
+    },
+    retryPublishAttempt() {
+      throw new Error("Queue methods are not used in this flow test");
+    },
+    reconcilePublishAttempt() {
+      throw new Error("Queue methods are not used in this flow test");
+    },
+    getAnalyticsStudio() {
+      throw new Error("Queue methods are not used in this flow test");
+    },
   };
   return { client, listRequests, saveRequests };
 }
