@@ -1374,4 +1374,239 @@ describe("Phase 6 cost approval and budget ledger persistence", () => {
     assert.equal(januaryApproval.budget.reservedKrw, 29000);
     assert.equal(januaryApproval.budget.availableKrw, 29000);
   });
+
+  it("enforces the current KST month cap when consuming prior-month and current-month reservations", (t) => {
+    const dir = createTempDir(t);
+    const db = openStudioDatabase(join(dir, "kst-consume-cap.sqlite"));
+    t.after(() => db.close());
+    const clock: { current: Date } = { current: new Date("2026-12-31T14:50:00.000Z") };
+    const service = createStudioService(db, { now: () => new Date(clock.current.getTime()) });
+
+    const setBudget = (workspaceId: "growth" | "launch", amount: number) => {
+      const settings = service.getSettings(workspaceId);
+      assert.equal(settings.ok, true);
+      if (!settings.ok) throw new Error("settings read failed");
+      const updated = service.saveSettings(workspaceId, {
+        expectedRevision: settings.settings.revision,
+        input: {
+          defaultFormats: settings.settings.defaultFormats,
+          scheduleTimezone: "Asia/Seoul",
+          scheduleSlotMinutes: settings.settings.scheduleSlotMinutes,
+          connections: settings.settings.connections,
+          monthlyBudgetKrw: amount,
+          externalHosting: false,
+        },
+      });
+      assert.equal(updated.ok, true);
+    };
+    setBudget("growth", 29000);
+    setBudget("launch", 29000);
+    const growthJob = setupJob(service, "growth");
+    const launchJob = setupJob(service, "launch");
+
+    const reserveInDecember = (workspaceId: "growth" | "launch", job: CostJobFixture) => {
+      const created = service.createCostEstimate(workspaceId, estimatePayload(job));
+      assert.equal(created.ok, true);
+      if (!created.ok) throw new Error("estimate create failed");
+      assert.equal(created.budget.month, "2026-12");
+      const approved = service.approveCostEstimate(workspaceId, {
+        estimateId: created.estimate.id,
+        expectedRevision: 1,
+        executionMode: "simulated",
+        confirmedTotalKrw: 29000,
+      });
+      assert.equal(approved.ok, true);
+      if (!approved.ok) throw new Error("approval failed");
+      assert.equal(approved.budget.month, "2026-12");
+      assert.equal(approved.budget.reservedKrw, 29000);
+      assert.equal(approved.budget.availableKrw, 0);
+      return approved.approval;
+    };
+    const decemberGrowthApproval = reserveInDecember("growth", growthJob);
+    const decemberLaunchApproval = reserveInDecember("launch", launchJob);
+
+    // 2026-12-31T15:01:00Z is 2027-01-01T00:01 KST; both December approvals are
+    // still unexpired (expiry 00:05 KST), and the January budget is 29,000 KRW.
+    clock.current = new Date("2026-12-31T15:01:00.000Z");
+
+    // Reserve a January approval while the December approval still exists.
+    const januaryCreated = service.createCostEstimate("growth", estimatePayload(growthJob));
+    assert.equal(januaryCreated.ok, true);
+    if (!januaryCreated.ok) return;
+    assert.equal(januaryCreated.budget.month, "2027-01");
+    const januaryApproved = service.approveCostEstimate("growth", {
+      estimateId: januaryCreated.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(januaryApproved.ok, true);
+    if (!januaryApproved.ok) return;
+    assert.equal(januaryApproved.budget.month, "2027-01");
+    assert.equal(januaryApproved.budget.reservedKrw, 29000);
+    assert.equal(januaryApproved.budget.availableKrw, 0);
+
+    // Consuming the prior-month reservation in January would push January
+    // consumption + active January reserves to 58,000 KRW over the 29,000 cap.
+    const consumeDecemberFirst = service.consumeCostApproval("growth", {
+      approvalId: decemberGrowthApproval.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+    });
+    assert.equal(consumeDecemberFirst.ok, false);
+    if (!consumeDecemberFirst.ok) assert.equal(consumeDecemberFirst.code, "conflict");
+
+    // Consuming the current-month reservation stays within the cap.
+    const consumeJanuary = service.consumeCostApproval("growth", {
+      approvalId: januaryApproved.approval.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+    });
+    assert.equal(consumeJanuary.ok, true);
+    if (!consumeJanuary.ok) return;
+    assert.equal(consumeJanuary.budget.month, "2027-01");
+    assert.equal(consumeJanuary.budget.spentKrw, 29000);
+    assert.equal(consumeJanuary.budget.reservedKrw, 0);
+    assert.equal(consumeJanuary.budget.availableKrw, 0);
+
+    // A second January consumption (the December reservation) is still rejected.
+    const consumeDecemberAfter = service.consumeCostApproval("growth", {
+      approvalId: decemberGrowthApproval.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+    });
+    assert.equal(consumeDecemberAfter.ok, false);
+    if (!consumeDecemberAfter.ok) assert.equal(consumeDecemberAfter.code, "conflict");
+
+    const growthAfter = service.getCostStudio("growth");
+    assert.equal(growthAfter.ok, true);
+    if (!growthAfter.ok) return;
+    assert.equal(growthAfter.budget.spentKrw, 29000);
+    assert.equal(growthAfter.budget.reservedKrw, 0);
+    assert.equal(growthAfter.budget.availableKrw, 0);
+    assert.equal(growthAfter.ledger.filter((entry) => entry.entryType === "consume").length, 1);
+    assert.equal(
+      growthAfter.approvals.find((approval) => approval.id === decemberGrowthApproval.id)?.status,
+      "reserved",
+    );
+
+    // A prior-month reservation consumed in January with no active January
+    // reserve is allowed and consumes the January cap exactly once.
+    const consumeLaunchDecember = service.consumeCostApproval("launch", {
+      approvalId: decemberLaunchApproval.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+    });
+    assert.equal(consumeLaunchDecember.ok, true);
+    if (!consumeLaunchDecember.ok) return;
+    assert.equal(consumeLaunchDecember.budget.month, "2027-01");
+    assert.equal(consumeLaunchDecember.budget.spentKrw, 29000);
+    assert.equal(consumeLaunchDecember.budget.reservedKrw, 0);
+    assert.equal(consumeLaunchDecember.budget.availableKrw, 0);
+
+    const launchAfter = service.createCostEstimate("launch", estimatePayload(launchJob));
+    assert.equal(launchAfter.ok, true);
+    if (!launchAfter.ok) return;
+    const blockedLaunchApproval = service.approveCostEstimate("launch", {
+      estimateId: launchAfter.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(blockedLaunchApproval.ok, false);
+    if (!blockedLaunchApproval.ok) assert.equal(blockedLaunchApproval.code, "conflict");
+  });
+
+  it("rejects damaged reserve ledger rows without consuming or mutating state", (t) => {
+    const dir = createTempDir(t);
+    const db = openStudioDatabase(join(dir, "damaged-reserve.sqlite"));
+    t.after(() => db.close());
+    const service = createStudioService(db, {
+      now: () => new Date("2026-12-31T01:00:00.000Z"),
+    });
+    const job = setupJob(service, "growth");
+    const created = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(created.ok, true);
+    if (!created.ok) return;
+    const approved = service.approveCostEstimate("growth", {
+      estimateId: created.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(approved.ok, true);
+    if (!approved.ok) return;
+    const reserveId = approved.ledgerEntry.id;
+    const reservedAt = approved.ledgerEntry.createdAt;
+
+    const attemptConsume = () =>
+      service.consumeCostApproval("growth", {
+        approvalId: approved.approval.id,
+        expectedRevision: 1,
+        executionMode: "simulated",
+      });
+    const assertStillUnconsumed = () => {
+      const approvalAfter = getStudioCostApproval(db, "growth", approved.approval.id);
+      assert.equal(approvalAfter?.status, "reserved");
+      assert.equal(approvalAfter?.revision, 1);
+      const consumeRows = db
+        .prepare(
+          "SELECT 1 AS present FROM budget_ledger_entries WHERE workspace_id = ? AND approval_id = ? AND entry_type = 'consume'",
+        )
+        .get("growth", approved.approval.id);
+      assert.equal(consumeRows, undefined);
+    };
+
+    const damage = (assignments: string, ...params: readonly unknown[]) => {
+      db.prepare(`UPDATE budget_ledger_entries SET ${assignments} WHERE id = ?`).run(
+        ...(params as never[]),
+        reserveId,
+      );
+    };
+
+    // Damaged amount, timestamp, note, spend kind, and job binding are all rejected.
+    damage("amount_krw = ?", 1);
+    const badAmount = attemptConsume();
+    assert.equal(badAmount.ok, false);
+    if (!badAmount.ok) assert.equal(badAmount.code, "conflict");
+    assertStillUnconsumed();
+
+    damage("amount_krw = ?, created_at = ?", 29000, "not-a-timestamp");
+    const badTimestamp = attemptConsume();
+    assert.equal(badTimestamp.ok, false);
+    if (!badTimestamp.ok) assert.equal(badTimestamp.code, "conflict");
+    assertStillUnconsumed();
+
+    damage("created_at = ?, note = ?", reservedAt, "damaged-note");
+    const badNote = attemptConsume();
+    assert.equal(badNote.ok, false);
+    if (!badNote.ok) assert.equal(badNote.code, "conflict");
+    assertStillUnconsumed();
+
+    damage("note = NULL, spend_kind = ?", "real");
+    const badSpendKind = attemptConsume();
+    assert.equal(badSpendKind.ok, false);
+    if (!badSpendKind.ok) assert.equal(badSpendKind.code, "conflict");
+    assertStillUnconsumed();
+
+    damage("spend_kind = ?, job_id = ?", "simulated", "job_99999999-9999-4999-8999-999999999999");
+    const badJob = attemptConsume();
+    assert.equal(badJob.ok, false);
+    if (!badJob.ok) assert.equal(badJob.code, "conflict");
+    assertStillUnconsumed();
+
+    // Restoring the intact reserve row allows the same approval to be consumed.
+    damage(
+      "job_id = ?, amount_krw = ?, created_at = ?, spend_kind = ?",
+      approved.approval.jobId,
+      29000,
+      reservedAt,
+      "simulated",
+    );
+    const repaired = attemptConsume();
+    assert.equal(repaired.ok, true);
+    if (!repaired.ok) return;
+    assert.equal(repaired.approval.status, "consumed");
+    assert.equal(repaired.ledgerEntry.entryType, "consume");
+  });
 });

@@ -906,6 +906,7 @@ function parseCostEstimate(value: unknown): CostEstimate | null {
   ) {
     return null;
   }
+  if (status === "pending" && (revision !== 1 || updatedAt !== createdAt)) return null;
   return {
     id,
     workspaceId,
@@ -978,13 +979,18 @@ function parseCostApproval(value: unknown): CostApproval | null {
   const approvedAtMs = Date.parse(approvedAt);
   if (
     Date.parse(expiresAt) <= approvedAtMs ||
-    Date.parse(createdAt) < approvedAtMs ||
+    createdAt !== approvedAt ||
     Date.parse(updatedAt) < Date.parse(createdAt)
   ) {
     return null;
   }
   const settledAtValue: string | null = settledAt === null ? null : settledAt;
   if (status === "reserved" ? settledAtValue !== null : settledAtValue === null) return null;
+  if (status === "reserved") {
+    if (updatedAt !== createdAt) return null;
+  } else if (updatedAt !== settledAtValue) {
+    return null;
+  }
   return {
     id,
     workspaceId,
@@ -1157,13 +1163,19 @@ function parseCostStudioData(value: unknown, workspaceId: string): CostStudioDat
     const approvedAtMs = Date.parse(approval.approvedAt);
     const expiresAtMs = Date.parse(approval.expiresAt);
     if (approvedAtMs < Date.parse(estimate.createdAt)) return null;
+    if (estimate.status === "approved") {
+      if (estimate.updatedAt !== approval.createdAt) return null;
+    } else if (estimate.approvalId !== null) {
+      if (approval.settledAt === null || estimate.updatedAt !== approval.settledAt) return null;
+    }
     if (approval.settledAt !== null) {
       const settledAtMs = Date.parse(approval.settledAt);
       if (settledAtMs < approvedAtMs) return null;
       if (
         (approval.status === "consumed" ||
           approval.status === "declined" ||
-          approval.status === "released") &&
+          approval.status === "released" ||
+          approval.status === "invalidated") &&
         settledAtMs >= expiresAtMs
       ) {
         return null;
@@ -1187,7 +1199,15 @@ function parseCostStudioData(value: unknown, workspaceId: string): CostStudioDat
     if (expectedApprovalStatus !== approval.status) return null;
   }
   for (const estimate of estimates) {
-    if (estimate.approvalId !== null && !approvalById.has(estimate.approvalId)) return null;
+    if (estimate.approvalId === null) continue;
+    const approval = approvalById.get(estimate.approvalId);
+    if (
+      approval === undefined ||
+      approval.id !== estimate.approvalId ||
+      approval.estimateId !== estimate.id
+    ) {
+      return null;
+    }
   }
 
   const ledger: BudgetLedgerEntry[] = [];
@@ -1207,6 +1227,22 @@ function parseCostStudioData(value: unknown, workspaceId: string): CostStudioDat
       entry.amountKrw !== approval.amountKrw
     ) {
       return null;
+    }
+    if (entry.entryType === "reserve") {
+      if (
+        entry.note !== null ||
+        entry.createdAt !== approval.createdAt ||
+        entry.createdAt !== approval.approvedAt
+      ) {
+        return null;
+      }
+    } else {
+      if (approval.settledAt === null || entry.createdAt !== approval.settledAt) return null;
+      if (entry.entryType === "consume") {
+        if (entry.note !== null) return null;
+      } else if (entry.note !== approval.status) {
+        return null;
+      }
     }
     const types = entryTypesByApproval.get(entry.approvalId) ?? new Set<string>();
     if (types.has(entry.entryType)) return null;

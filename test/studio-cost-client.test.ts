@@ -701,4 +701,195 @@ describe("StudioClient cost approval and ledger contract", () => {
       );
     }
   });
+
+  it("rejects aliased approval ids and inconsistent settlement times during full-read and mutation validation", async () => {
+    const approvedEstimate = estimate({
+      status: "approved",
+      approvalId: APPROVAL_ID,
+      revision: 2,
+      updatedAt: SETTLED,
+    });
+    const reservedApproval = approval();
+    const reserveEntry = ledgerEntry("reserve");
+    const approvedBudget = budget({ reservedKrw: 29000, availableKrw: 271000 });
+    const validApproved: CostStudioData = {
+      estimates: [approvedEstimate],
+      approvals: [reservedApproval],
+      ledger: [reserveEntry],
+      budget: approvedBudget,
+    };
+    const consumedEstimate = estimate({
+      status: "consumed",
+      approvalId: APPROVAL_ID,
+      revision: 3,
+      updatedAt: SETTLED,
+    });
+    const consumedApproval = approval({
+      status: "consumed",
+      revision: 2,
+      settledAt: SETTLED,
+      updatedAt: SETTLED,
+    });
+    const consumeEntry = ledgerEntry("consume");
+    const validConsumed: CostStudioData = {
+      estimates: [consumedEstimate],
+      approvals: [consumedApproval],
+      ledger: [reserveEntry, consumeEntry],
+      budget: budget({
+        spentKrw: 29000,
+        availableKrw: 271000,
+        simulatedSpentKrw: 29000,
+      }),
+    };
+    const invalidatedEstimate = estimate({
+      status: "invalidated",
+      approvalId: APPROVAL_ID,
+      revision: 3,
+      updatedAt: EXPIRES,
+    });
+    const invalidatedApproval = approval({
+      status: "invalidated",
+      revision: 2,
+      settledAt: EXPIRES,
+      updatedAt: EXPIRES,
+    });
+    const declinedEstimate = estimate({
+      status: "declined",
+      approvalId: APPROVAL_ID,
+      revision: 3,
+      updatedAt: SETTLED,
+    });
+    const declinedApproval = approval({
+      status: "declined",
+      revision: 2,
+      settledAt: SETTLED,
+      updatedAt: SETTLED,
+    });
+
+    const malformed: readonly CostStudioData[] = [
+      // Two estimates alias the same approval id; only the approval's owner may reference it.
+      {
+        ...validApproved,
+        estimates: [approvedEstimate, { ...approvedEstimate, id: SECOND_ESTIMATE_ID }],
+      },
+      // Reserved approval updated time does not match its creation/approval time.
+      {
+        ...validApproved,
+        approvals: [{ ...reservedApproval, updatedAt: "2026-12-31T00:06:00.000Z" }],
+      },
+      // Approval creation and approval time are inconsistent.
+      {
+        ...validApproved,
+        approvals: [{ ...reservedApproval, approvedAt: "2026-12-31T00:04:00.000Z" }],
+      },
+      // Consumed approval updated time does not match settledAt.
+      {
+        ...validConsumed,
+        approvals: [{ ...consumedApproval, updatedAt: "2026-12-31T00:06:00.000Z" }],
+      },
+      // Consumed estimate updated time does not match approval settledAt.
+      {
+        ...validConsumed,
+        estimates: [{ ...consumedEstimate, updatedAt: "2026-12-31T00:06:00.000Z" }],
+      },
+      // Consume ledger row time does not match approval settledAt.
+      {
+        ...validConsumed,
+        ledger: [reserveEntry, { ...consumeEntry, createdAt: "2026-12-31T00:06:00.000Z" }],
+      },
+      // Invalidated approval cannot settle at or after its expiry timestamp.
+      {
+        estimates: [invalidatedEstimate],
+        approvals: [invalidatedApproval],
+        ledger: [reserveEntry, ledgerEntry("release", { note: "invalidated", createdAt: EXPIRES })],
+        budget: budget(),
+      },
+      // Release ledger note must match the settled approval status.
+      {
+        estimates: [declinedEstimate],
+        approvals: [declinedApproval],
+        ledger: [reserveEntry, ledgerEntry("release", { note: "released" })],
+        budget: budget(),
+      },
+      // Reserve ledger row must not carry a note.
+      {
+        ...validApproved,
+        ledger: [{ ...reserveEntry, note: "unexpected" }],
+      },
+    ];
+    for (const body of malformed) {
+      const stub = createFetchStub([jsonResponse(200, body)]);
+      const client = createStudioClient({
+        fetch: stub.fetchFn,
+        apiBase: "./api/",
+        documentBase: "http://127.0.0.1:4173/",
+      });
+      await assert.rejects(
+        () => client.getCostStudio("growth"),
+        (error: unknown) =>
+          error instanceof StudioClientError &&
+          error.code === "unavailable" &&
+          error.message.includes("Unexpected response"),
+      );
+    }
+
+    // Mutation responses use the same strict full-read validation.
+    const badSettlementEstimate = {
+      ...consumedEstimate,
+      updatedAt: "2026-12-31T00:06:00.000Z",
+    };
+    const badConsumeResponse = {
+      ...validConsumed,
+      estimates: [badSettlementEstimate],
+      estimate: badSettlementEstimate,
+      approval: consumedApproval,
+      ledgerEntry: consumeEntry,
+    };
+    const consumeStub = createFetchStub([jsonResponse(200, badConsumeResponse)]);
+    const consumeClient = createStudioClient({
+      fetch: consumeStub.fetchFn,
+      apiBase: "./api/",
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    await assert.rejects(
+      () =>
+        consumeClient.consumeCostApproval("growth", {
+          approvalId: APPROVAL_ID,
+          expectedRevision: 1,
+          executionMode: "simulated",
+        }),
+      (error: unknown) =>
+        error instanceof StudioClientError &&
+        error.code === "unavailable" &&
+        error.message.includes("Unexpected response"),
+    );
+
+    const aliasedEstimate = { ...approvedEstimate, id: SECOND_ESTIMATE_ID };
+    const aliasedApproveResponse = {
+      ...validApproved,
+      estimates: [approvedEstimate, aliasedEstimate],
+      estimate: approvedEstimate,
+      approval: reservedApproval,
+      ledgerEntry: reserveEntry,
+    };
+    const approveStub = createFetchStub([jsonResponse(200, aliasedApproveResponse)]);
+    const approveClient = createStudioClient({
+      fetch: approveStub.fetchFn,
+      apiBase: "./api/",
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    await assert.rejects(
+      () =>
+        approveClient.approveCostEstimate("growth", {
+          estimateId: ESTIMATE_ID,
+          expectedRevision: 1,
+          executionMode: "simulated",
+          confirmedTotalKrw: COST_MOCK_TOTAL_KRW,
+        }),
+      (error: unknown) =>
+        error instanceof StudioClientError &&
+        error.code === "unavailable" &&
+        error.message.includes("Unexpected response"),
+    );
+  });
 });

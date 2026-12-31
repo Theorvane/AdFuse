@@ -36,6 +36,7 @@ import {
 const JOB_ID = "job_11111111-1111-4111-8111-111111111111";
 const SECOND_JOB_ID = "job_33333333-3333-4333-8333-333333333333";
 const ESTIMATE_ID = "est_22222222-2222-4222-8222-222222222222";
+const SECOND_ESTIMATE_ID = "est_88888888-8888-4888-8999-888888888888";
 const APPROVAL_ID = "apr_44444444-4444-4444-8444-444444444444";
 const RESERVE_ID = "led_55555555-5555-4555-8555-555555555555";
 const CONSUME_ID = "led_66666666-6666-4666-8666-666666666666";
@@ -820,6 +821,84 @@ describe("cost studio flow", () => {
     own.resolve(undefined);
     await own.promise;
     await flush();
+    assert.equal(costWriteSnapshot(controlled.client, "growth").pending.size, 0);
+  });
+
+  it("keeps two already-loaded flows from mutually waiting during concurrent writes and refreshes", async () => {
+    const controlled = createControlledClient();
+    const flowA = createCostStudioFlow(controlled.client, "growth");
+    const flowB = createCostStudioFlow(controlled.client, "growth");
+    const loadA = flowA.load();
+    const loadB = flowB.load();
+    assert.equal(controlled.draftLists.length, 2);
+    assert.equal(controlled.videoGets.length, 2);
+    assert.equal(controlled.costGets.length, 2);
+    await resolveGet(controlled, 0, {
+      drafts: [draft()],
+      video: videoData([job()], JOB_ID),
+      cost: costData(),
+    });
+    await resolveGet(controlled, 1, {
+      drafts: [draft()],
+      video: videoData([job()], JOB_ID),
+      cost: costData(),
+    });
+    assert.equal(await loadA, true);
+    assert.equal(await loadB, true);
+
+    // Simulate a prior external pending write while both loaded flows start a
+    // cost action concurrently: A waits on the external write, B waits on A,
+    // and neither may wait on the other in a cycle.
+    const externalOwner = Symbol("external-write");
+    const external = defer<void>();
+    trackCostWrite(controlled.client, "growth", externalOwner, external.promise);
+    const actionA = flowA.createEstimate();
+    const actionB = flowB.createEstimate();
+    assert.equal(controlled.estimateCreates.length, 0);
+    external.resolve(undefined);
+    await flush();
+    assert.equal(controlled.estimateCreates.length, 1);
+    const estimateA = estimate({ id: ESTIMATE_ID });
+    controlled.estimateCreates[0]?.deferred.resolve({
+      ...costData({ estimates: [estimateA] }),
+      estimate: estimateA,
+    });
+    assert.equal(await actionA, true);
+    await flush();
+    assert.equal(controlled.estimateCreates.length, 2);
+    const estimateB = estimate({
+      id: SECOND_ESTIMATE_ID,
+      createdAt: "2026-12-30T00:01:00.000Z",
+      updatedAt: "2026-12-30T00:01:00.000Z",
+    });
+    controlled.estimateCreates[1]?.deferred.resolve({
+      ...costData({ estimates: [estimateB, estimateA] }),
+      estimate: estimateB,
+    });
+    assert.equal(await actionB, true);
+    assert.equal(flowA.getSnapshot().estimates.length, 1);
+    assert.equal(flowB.getSnapshot().estimates.length, 2);
+
+    // Concurrent loads on both already-loaded flows settle independently.
+    const refreshA = flowA.load();
+    const refreshB = flowB.load();
+    assert.equal(controlled.draftLists.length, 4);
+    assert.equal(controlled.videoGets.length, 4);
+    assert.equal(controlled.costGets.length, 4);
+    await resolveGet(controlled, 2, {
+      drafts: [draft()],
+      video: videoData([job()], JOB_ID),
+      cost: costData({ estimates: [estimateA] }),
+    });
+    await resolveGet(controlled, 3, {
+      drafts: [draft()],
+      video: videoData([job()], JOB_ID),
+      cost: costData({ estimates: [estimateB, estimateA] }),
+    });
+    assert.equal(await refreshA, true);
+    assert.equal(await refreshB, true);
+    assert.equal(flowA.getSnapshot().loading, false);
+    assert.equal(flowB.getSnapshot().loading, false);
     assert.equal(costWriteSnapshot(controlled.client, "growth").pending.size, 0);
   });
 });

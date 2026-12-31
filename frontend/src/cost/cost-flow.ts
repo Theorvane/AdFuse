@@ -170,17 +170,12 @@ export function pendingCostWriteDrain(
   workspaceId: string,
   excludeOwner?: symbol,
 ): Promise<void> | null {
+  // Await only the pending writes that existed before the caller registers its
+  // new operation. Re-snapshotting here could add later operations (including
+  // another loaded flow's operation waiting on this one) and form a wait cycle.
   const initial = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
   if (initial.pending.size === 0) return null;
-  return (async () => {
-    let pending = [...initial.pending];
-    for (;;) {
-      await Promise.allSettled(pending);
-      const next = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
-      if (next.pending.size === 0) return;
-      pending = [...next.pending];
-    }
-  })();
+  return Promise.allSettled([...initial.pending]).then(() => undefined);
 }
 
 async function fetchCostReconciled<T>(

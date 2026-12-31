@@ -2012,7 +2012,9 @@ export function createStudioService(
       });
       if (!consumed.ok) {
         return conflict(
-          "Cost approval is no longer reserved or has already been settled. Reload and try again.",
+          consumed.reason === "budget"
+            ? "Consuming this cost approval would exceed the current KST monthly budget for the target workspace."
+            : "Cost approval is no longer reserved or has already been settled. Reload and try again.",
         );
       }
       return {

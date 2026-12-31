@@ -2062,6 +2062,13 @@ function isNonNegativeSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+function isCanonicalIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return false;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value;
+}
+
 function parseStoredCostLineItems(raw: string, estimateId: string): CostLineItem[] {
   const parsed = JSON.parse(raw) as unknown;
   if (!Array.isArray(parsed) || parsed.length === 0) {
@@ -2799,17 +2806,59 @@ export type SettleStudioCostApprovalResult =
       readonly estimate: CostEstimate;
       readonly ledgerEntry: BudgetLedgerEntry;
     }
-  | { readonly ok: false; readonly reason: "conflict" };
+  | { readonly ok: false; readonly reason: "conflict" | "budget" };
 
-function isReservedApprovalConsumableInsideTransaction(
+function readValidatedReserveEntryInsideTransaction(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  approval: CostApproval,
+  estimate: CostEstimate,
+): BudgetLedgerEntry | null {
+  const row = db
+    .prepare(
+      `SELECT ${BUDGET_LEDGER_ENTRY_COLUMNS}
+       FROM budget_ledger_entries
+       WHERE workspace_id = ? AND approval_id = ? AND entry_type = 'reserve'`,
+    )
+    .get(workspaceId, approval.id) as unknown as BudgetLedgerEntryRow | undefined;
+  if (row === undefined) return null;
+  let entry: BudgetLedgerEntry;
+  try {
+    entry = rowToBudgetLedgerEntry(row);
+  } catch {
+    return null;
+  }
+  if (
+    entry.entryType !== "reserve" ||
+    entry.workspaceId !== workspaceId ||
+    entry.approvalId !== approval.id ||
+    entry.estimateId !== estimate.id ||
+    entry.estimateId !== approval.estimateId ||
+    entry.jobId !== approval.jobId ||
+    entry.jobId !== estimate.jobId ||
+    entry.spendKind !== approval.spendKind ||
+    entry.spendKind !== "simulated" ||
+    entry.amountKrw !== approval.amountKrw ||
+    entry.amountKrw !== estimate.totalKrw ||
+    entry.note !== null ||
+    !isCanonicalIsoTimestamp(entry.createdAt) ||
+    entry.createdAt !== approval.createdAt ||
+    entry.createdAt !== approval.approvedAt
+  ) {
+    return null;
+  }
+  return entry;
+}
+
+function validateReservedApprovalInsideTransaction(
   db: DatabaseSync,
   workspaceId: WorkspaceId,
   approval: CostApproval,
   estimate: CostEstimate,
   nowIso: string,
-): boolean {
-  if (approval.status !== "reserved" || approval.estimateId !== estimate.id) return false;
-  if (estimate.status !== "approved") return false;
+): BudgetLedgerEntry | null {
+  if (approval.status !== "reserved" || approval.estimateId !== estimate.id) return null;
+  if (estimate.status !== "approved") return null;
   if (
     approval.jobId !== estimate.jobId ||
     approval.jobRevision !== estimate.jobRevision ||
@@ -2823,21 +2872,22 @@ function isReservedApprovalConsumableInsideTransaction(
     approval.expiresAt !== estimate.expiresAt ||
     approval.expiresAt <= nowIso
   ) {
-    return false;
+    return null;
   }
-  if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) return false;
-  const reserveEntry = db
-    .prepare(
-      "SELECT 1 AS present FROM budget_ledger_entries WHERE workspace_id = ? AND approval_id = ? AND entry_type = 'reserve'",
-    )
-    .get(workspaceId, approval.id) as unknown as { readonly present: number } | undefined;
-  if (reserveEntry === undefined) return false;
+  if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) return null;
+  const reserveEntry = readValidatedReserveEntryInsideTransaction(
+    db,
+    workspaceId,
+    approval,
+    estimate,
+  );
+  if (reserveEntry === null) return null;
   const settlementEntry = db
     .prepare(
       "SELECT 1 AS present FROM budget_ledger_entries WHERE workspace_id = ? AND approval_id = ? AND entry_type IN ('consume', 'release') LIMIT 1",
     )
     .get(workspaceId, approval.id) as unknown as { readonly present: number } | undefined;
-  return settlementEntry === undefined;
+  return settlementEntry === undefined ? reserveEntry : null;
 }
 
 export function consumeStudioCostApproval(
@@ -2863,18 +2913,34 @@ export function consumeStudioCostApproval(
       return { ok: false, reason: "conflict" };
     }
     const estimate = getStudioCostEstimate(db, input.workspaceId, approval.estimateId);
-    if (
-      estimate === null ||
-      !isReservedApprovalConsumableInsideTransaction(
-        db,
-        input.workspaceId,
-        approval,
-        estimate,
-        input.nowIso,
-      )
-    ) {
+    const reserveEntry =
+      estimate === null
+        ? null
+        : validateReservedApprovalInsideTransaction(
+            db,
+            input.workspaceId,
+            approval,
+            estimate,
+            input.nowIso,
+          );
+    if (estimate === null || reserveEntry === null) {
       db.exec("ROLLBACK");
       return { ok: false, reason: "conflict" };
+    }
+    const month = kstMonthKeyForIso(input.nowIso);
+    const monthBounds = month === null ? null : kstMonthBoundsFor(month);
+    if (month === null || monthBounds === null) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "conflict" };
+    }
+    const budget = getStudioBudgetSummary(db, input.workspaceId, input.nowIso);
+    const reserveInCurrentMonth =
+      reserveEntry.createdAt >= monthBounds.startIso && reserveEntry.createdAt < monthBounds.endIso;
+    const committedAfter =
+      budget.spentKrw + budget.reservedKrw + (reserveInCurrentMonth ? 0 : approval.amountKrw);
+    if (committedAfter > budget.monthlyBudgetKrw) {
+      db.exec("ROLLBACK");
+      return { ok: false, reason: "budget" };
     }
     const approvalResult = db
       .prepare(
@@ -2965,16 +3031,17 @@ export function releaseStudioCostApproval(
       return { ok: false, reason: "conflict" };
     }
     const estimate = getStudioCostEstimate(db, input.workspaceId, approval.estimateId);
-    if (
-      estimate === null ||
-      !isReservedApprovalConsumableInsideTransaction(
-        db,
-        input.workspaceId,
-        approval,
-        estimate,
-        input.nowIso,
-      )
-    ) {
+    const reserveEntry =
+      estimate === null
+        ? null
+        : validateReservedApprovalInsideTransaction(
+            db,
+            input.workspaceId,
+            approval,
+            estimate,
+            input.nowIso,
+          );
+    if (estimate === null || reserveEntry === null) {
       db.exec("ROLLBACK");
       return { ok: false, reason: "conflict" };
     }
