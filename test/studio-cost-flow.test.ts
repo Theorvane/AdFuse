@@ -901,4 +901,51 @@ describe("cost studio flow", () => {
     assert.equal(flowB.getSnapshot().loading, false);
     assert.equal(costWriteSnapshot(controlled.client, "growth").pending.size, 0);
   });
+
+  it("re-reads cost data when a write completes after the cost read while draft and video reads are pending", async () => {
+    const controlled = createControlledClient();
+    const flow = createCostStudioFlow(controlled.client, "growth");
+    const loadPromise = flow.load();
+    assert.equal(controlled.draftLists.length, 1);
+    assert.equal(controlled.videoGets.length, 1);
+    assert.equal(controlled.costGets.length, 1);
+
+    // Cost read completes first with stale data while draft/video reads remain pending.
+    controlled.costGets[0]?.deferred.resolve(costData());
+    await flush();
+    assert.equal(flow.getSnapshot().loading, true);
+    assert.equal(controlled.costGets.length, 1);
+
+    // Another write completes after the cost read while draft/video reads are pending.
+    const external = defer<void>();
+    const tracked = trackCostWrite(
+      controlled.client,
+      "growth",
+      Symbol("external-write"),
+      external.promise,
+    );
+    external.resolve(undefined);
+    await tracked;
+    await flush();
+
+    controlled.draftLists[0]?.deferred.resolve([draft()]);
+    controlled.videoGets[0]?.deferred.resolve(videoData([job()], JOB_ID));
+    await flush();
+    assert.equal(controlled.draftLists.length, 2);
+    assert.equal(controlled.videoGets.length, 2);
+    controlled.draftLists[1]?.deferred.resolve([draft()]);
+    controlled.videoGets[1]?.deferred.resolve(videoData([job()], JOB_ID));
+    await flush();
+
+    // The view helper must re-read cost because the cost result predates the write.
+    assert.equal(controlled.costGets.length, 2);
+    const freshEstimate = estimate({ id: SECOND_ESTIMATE_ID });
+    controlled.costGets[1]?.deferred.resolve(costData({ estimates: [freshEstimate] }));
+    assert.equal(await loadPromise, true);
+    const snapshot = flow.getSnapshot();
+    assert.equal(snapshot.loading, false);
+    assert.equal(snapshot.estimates.length, 1);
+    assert.equal(snapshot.estimates[0]?.id, SECOND_ESTIMATE_ID);
+    assert.equal(snapshot.selectedEstimateId, SECOND_ESTIMATE_ID);
+  });
 });

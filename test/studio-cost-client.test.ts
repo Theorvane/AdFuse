@@ -892,4 +892,63 @@ describe("StudioClient cost approval and ledger contract", () => {
         error.message.includes("Unexpected response"),
     );
   });
+
+  it("rejects matching estimate and approval timestamps with an improper extended lifetime", async () => {
+    const extendedExpiry = "2026-12-31T00:30:00.000Z";
+    const extendedEstimate = estimate({
+      status: "approved",
+      approvalId: APPROVAL_ID,
+      revision: 2,
+      expiresAt: extendedExpiry,
+      updatedAt: SETTLED,
+    });
+    const extendedApproval = approval({ expiresAt: extendedExpiry });
+    const reserveEntry = ledgerEntry("reserve");
+    const extendedData = {
+      estimates: [extendedEstimate],
+      approvals: [extendedApproval],
+      ledger: [reserveEntry],
+      budget: budget({ reservedKrw: 29000, availableKrw: 271000 }),
+    };
+    const readStub = createFetchStub([jsonResponse(200, extendedData)]);
+    const readClient = createStudioClient({
+      fetch: readStub.fetchFn,
+      apiBase: "./api/",
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    await assert.rejects(
+      () => readClient.getCostStudio("growth"),
+      (error: unknown) =>
+        error instanceof StudioClientError &&
+        error.code === "unavailable" &&
+        error.message.includes("Unexpected response"),
+    );
+
+    const mutateStub = createFetchStub([
+      jsonResponse(200, {
+        ...extendedData,
+        estimate: extendedEstimate,
+        approval: extendedApproval,
+        ledgerEntry: reserveEntry,
+      }),
+    ]);
+    const mutateClient = createStudioClient({
+      fetch: mutateStub.fetchFn,
+      apiBase: "./api/",
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    await assert.rejects(
+      () =>
+        mutateClient.approveCostEstimate("growth", {
+          estimateId: ESTIMATE_ID,
+          expectedRevision: 1,
+          executionMode: "simulated",
+          confirmedTotalKrw: COST_MOCK_TOTAL_KRW,
+        }),
+      (error: unknown) =>
+        error instanceof StudioClientError &&
+        error.code === "unavailable" &&
+        error.message.includes("Unexpected response"),
+    );
+  });
 });

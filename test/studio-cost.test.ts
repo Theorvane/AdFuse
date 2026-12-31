@@ -1609,4 +1609,115 @@ describe("Phase 6 cost approval and budget ledger persistence", () => {
     assert.equal(repaired.approval.status, "consumed");
     assert.equal(repaired.ledgerEntry.entryType, "consume");
   });
+
+  it("rejects damaged reserve rows during automatic expiry sweep without writing release rows or throwing", (t) => {
+    const dir = createTempDir(t);
+    const db = openStudioDatabase(join(dir, "damaged-expiry-sweep.sqlite"));
+    t.after(() => db.close());
+    const clock: { current: Date } = { current: new Date("2026-12-31T01:00:00.000Z") };
+    const service = createStudioService(db, { now: () => new Date(clock.current.getTime()) });
+    const job = setupJob(service, "growth");
+    const created = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(created.ok, true);
+    if (!created.ok) return;
+    const approved = service.approveCostEstimate("growth", {
+      estimateId: created.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(approved.ok, true);
+    if (!approved.ok) return;
+    db.prepare("UPDATE budget_ledger_entries SET amount_krw = 1 WHERE id = ?").run(
+      approved.ledgerEntry.id,
+    );
+
+    clock.current = new Date("2026-12-31T01:16:00.000Z");
+    const expired = service.getCostStudio("growth");
+    assert.equal(expired.ok, false);
+    if (!expired.ok) assert.equal(expired.code, "conflict");
+
+    const ledgerRows = db
+      .prepare(
+        "SELECT entry_type, amount_krw FROM budget_ledger_entries WHERE workspace_id = ? ORDER BY entry_type",
+      )
+      .all("growth") as unknown as {
+      readonly entry_type: string;
+      readonly amount_krw: number;
+    }[];
+    assert.deepEqual(
+      ledgerRows.map((row) => [row.entry_type, Number(row.amount_krw)]),
+      [["reserve", 1]],
+    );
+    const approvalAfter = getStudioCostApproval(db, "growth", approved.approval.id);
+    assert.equal(approvalAfter?.status, "reserved");
+    assert.equal(approvalAfter?.revision, 1);
+    assert.equal(approvalAfter?.settledAt, null);
+    const estimateAfter = getStudioCostEstimate(db, "growth", created.estimate.id);
+    assert.equal(estimateAfter?.status, "approved");
+    assert.equal(estimateAfter?.revision, 2);
+  });
+
+  it("rejects damaged reserve rows during automatic invalidation sweep without mutating ledger state", (t) => {
+    const dir = createTempDir(t);
+    const db = openStudioDatabase(join(dir, "damaged-invalidation-sweep.sqlite"));
+    t.after(() => db.close());
+    const service = createStudioService(db, {
+      now: () => new Date("2026-12-31T01:00:00.000Z"),
+    });
+    const job = setupJob(service, "growth");
+    const created = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(created.ok, true);
+    if (!created.ok) return;
+    const approved = service.approveCostEstimate("growth", {
+      estimateId: created.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(approved.ok, true);
+    if (!approved.ok) return;
+    db.prepare("UPDATE budget_ledger_entries SET amount_krw = 1 WHERE id = ?").run(
+      approved.ledgerEntry.id,
+    );
+    const drafts = service.listDrafts("growth");
+    assert.equal(drafts.ok, true);
+    if (!drafts.ok) return;
+    const draft = drafts.drafts.find((item) => item.id === job.draftId);
+    assert.ok(draft);
+    const edited = service.saveDraft("growth", {
+      draftId: job.draftId,
+      expectedRevision: draft.revision,
+      input: {
+        name: "Invalidate damaged reserve",
+        tone: draft.tone,
+        scenes: draft.scenes,
+        channelCopies: draft.channelCopies,
+        captionsEnabled: draft.captionsEnabled,
+      },
+    });
+    assert.equal(edited.ok, true);
+
+    const swept = service.getCostStudio("growth");
+    assert.equal(swept.ok, false);
+    if (!swept.ok) assert.equal(swept.code, "conflict");
+    const ledgerRows = db
+      .prepare(
+        "SELECT entry_type, amount_krw FROM budget_ledger_entries WHERE workspace_id = ? ORDER BY entry_type",
+      )
+      .all("growth") as unknown as {
+      readonly entry_type: string;
+      readonly amount_krw: number;
+    }[];
+    assert.deepEqual(
+      ledgerRows.map((row) => [row.entry_type, Number(row.amount_krw)]),
+      [["reserve", 1]],
+    );
+    const approvalAfter = getStudioCostApproval(db, "growth", approved.approval.id);
+    assert.equal(approvalAfter?.status, "reserved");
+    assert.equal(approvalAfter?.revision, 1);
+    const estimateAfter = getStudioCostEstimate(db, "growth", created.estimate.id);
+    assert.equal(estimateAfter?.status, "approved");
+    assert.equal(estimateAfter?.revision, 2);
+  });
 });

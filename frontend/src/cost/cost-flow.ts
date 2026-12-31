@@ -10,6 +10,7 @@ import type {
   StoryboardDraft,
   StudioErrorCode,
   VideoRenderJob,
+  VideoStudioData,
   VideoStudioState,
 } from "../../../src/studio.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
@@ -178,20 +179,27 @@ export function pendingCostWriteDrain(
   return Promise.allSettled([...initial.pending]).then(() => undefined);
 }
 
+interface ReconciledFetch<T> {
+  readonly value: T;
+  readonly version: number;
+}
+
 async function fetchCostReconciled<T>(
   client: StudioClient,
   workspaceId: string,
   fetcher: () => Promise<T>,
   isCancelled: () => boolean,
   excludeOwner?: symbol,
-): Promise<T | null> {
+): Promise<ReconciledFetch<T> | null> {
   for (;;) {
     const before = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
     const result = await fetcher();
     if (isCancelled()) return null;
     const after = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
     const pending = new Set<Promise<void>>([...before.pending, ...after.pending]);
-    if (before.version === after.version && pending.size === 0) return result;
+    if (before.version === after.version && pending.size === 0) {
+      return { value: result, version: after.version };
+    }
     if (pending.size > 0) {
       await Promise.allSettled([...pending]);
       if (isCancelled()) return null;
@@ -386,13 +394,12 @@ export function createCostStudioFlow(client: StudioClient, workspaceId: string):
     );
   }
 
-  function load(): Promise<boolean> {
-    if (disposed || state.submitting || state.reloading) return Promise.resolve(false);
-    requestGeneration += 1;
-    const generation = requestGeneration;
-    const isCancelled = () => disposed || generation !== requestGeneration;
-    setState({ ...state, loading: true, loadProblem: null });
-    return Promise.all([
+  async function fetchCostViewReconciled(isCancelled: () => boolean): Promise<{
+    readonly drafts: StoryboardDraft[];
+    readonly videoData: VideoStudioData;
+    readonly costData: CostStudioData;
+  } | null> {
+    const [draftsResult, videoResult, initialCostResult] = await Promise.all([
       fetchCostReconciled(
         client,
         workspaceId,
@@ -414,11 +421,47 @@ export function createCostStudioFlow(client: StudioClient, workspaceId: string):
         isCancelled,
         owner,
       ),
-    ]).then(
-      ([drafts, videoData, costData]) => {
-        if (drafts === null || videoData === null || costData === null || isCancelled()) {
-          return false;
-        }
+    ]);
+    if (
+      draftsResult === null ||
+      videoResult === null ||
+      initialCostResult === null ||
+      isCancelled()
+    ) {
+      return null;
+    }
+    let costResult = initialCostResult;
+    for (;;) {
+      const currentVersion = costWriteSnapshotForOwner(client, workspaceId, owner).version;
+      if (currentVersion === costResult.version) {
+        return {
+          drafts: draftsResult.value,
+          videoData: videoResult.value,
+          costData: costResult.value,
+        };
+      }
+      const refreshed = await fetchCostReconciled(
+        client,
+        workspaceId,
+        () => client.getCostStudio(workspaceId),
+        isCancelled,
+        owner,
+      );
+      if (refreshed === null || isCancelled()) return null;
+      costResult = refreshed;
+    }
+  }
+
+  function load(): Promise<boolean> {
+    if (disposed || state.submitting || state.reloading) return Promise.resolve(false);
+    requestGeneration += 1;
+    const generation = requestGeneration;
+    const isCancelled = () => disposed || generation !== requestGeneration;
+    setState({ ...state, loading: true, loadProblem: null });
+    return fetchCostViewReconciled(isCancelled).then(
+      (loaded) => {
+        if (loaded === null || isCancelled()) return false;
+        const { drafts, videoData, costData } = loaded;
         const jobs = sortJobs(videoData.jobs);
         const estimates = sortEstimates(costData.estimates);
         setState({
@@ -588,33 +631,10 @@ export function createCostStudioFlow(client: StudioClient, workspaceId: string):
     const generation = requestGeneration;
     const isCancelled = () => disposed || generation !== requestGeneration;
     setState({ ...state, reloading: true, reloadProblem: null });
-    return Promise.all([
-      fetchCostReconciled(
-        client,
-        workspaceId,
-        () => client.listDrafts(workspaceId),
-        isCancelled,
-        owner,
-      ),
-      fetchCostReconciled(
-        client,
-        workspaceId,
-        () => client.getVideoStudio(workspaceId),
-        isCancelled,
-        owner,
-      ),
-      fetchCostReconciled(
-        client,
-        workspaceId,
-        () => client.getCostStudio(workspaceId),
-        isCancelled,
-        owner,
-      ),
-    ]).then(
-      ([drafts, videoData, costData]) => {
-        if (drafts === null || videoData === null || costData === null || isCancelled()) {
-          return false;
-        }
+    return fetchCostViewReconciled(isCancelled).then(
+      (loaded) => {
+        if (loaded === null || isCancelled()) return false;
+        const { drafts, videoData, costData } = loaded;
         const jobs = sortJobs(videoData.jobs);
         const estimates = sortEstimates(costData.estimates);
         setState({

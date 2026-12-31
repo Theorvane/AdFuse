@@ -1087,21 +1087,23 @@ function readStudioCostData(db: DatabaseSync, workspaceId: WorkspaceId, nowIso: 
   };
 }
 
-function sweepStudioCostState(db: DatabaseSync, workspaceId: WorkspaceId, nowIso: string): void {
-  sweepStudioCostExpiry(db, workspaceId, nowIso);
+function sweepStudioCostState(db: DatabaseSync, workspaceId: WorkspaceId, nowIso: string): boolean {
+  if (!sweepStudioCostExpiry(db, workspaceId, nowIso)) return false;
   const active = listStudioCostEstimates(db, workspaceId).filter(
     (estimate) => estimate.status === "pending" || estimate.status === "approved",
   );
   for (const estimate of active) {
     if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) {
-      invalidateStudioCostEstimate(db, {
+      const result = invalidateStudioCostEstimate(db, {
         workspaceId,
         estimateId: estimate.id,
         expectedRevision: estimate.revision,
         nowIso,
       });
+      if (result === "conflict") return false;
     }
   }
+  return true;
 }
 
 export function createStudioService(
@@ -1768,7 +1770,11 @@ export function createStudioService(
     getCostStudio(workspaceId) {
       if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
       const nowIso = clock().toISOString();
-      sweepStudioCostState(db, workspaceId, nowIso);
+      if (!sweepStudioCostState(db, workspaceId, nowIso)) {
+        return conflict(
+          "Cost reserve ledger integrity validation failed for the target workspace. Reload and try again.",
+        );
+      }
       return { ok: true, ...readStudioCostData(db, workspaceId, nowIso) };
     },
 
@@ -1810,7 +1816,11 @@ export function createStudioService(
       }
       const observed = clock();
       const nowIso = observed.toISOString();
-      sweepStudioCostState(db, workspaceId, nowIso);
+      if (!sweepStudioCostState(db, workspaceId, nowIso)) {
+        return conflict(
+          "Cost reserve ledger integrity validation failed for the target workspace. Reload and try again.",
+        );
+      }
       const job = getStudioVideoRenderJob(db, workspaceId, jobId);
       if (job === null || job.revision !== expectedJobRevision) {
         return conflict(
@@ -1901,7 +1911,11 @@ export function createStudioService(
         return invalid("Cost approval request is invalid.", issues);
       }
       const nowIso = clock().toISOString();
-      sweepStudioCostState(db, workspaceId, nowIso);
+      if (!sweepStudioCostState(db, workspaceId, nowIso)) {
+        return conflict(
+          "Cost reserve ledger integrity validation failed for the target workspace. Reload and try again.",
+        );
+      }
       const estimate = getStudioCostEstimate(db, workspaceId, estimateId);
       if (
         estimate === null ||
@@ -1972,7 +1986,11 @@ export function createStudioService(
         return invalid("Cost consumption request is invalid.", issues);
       }
       const nowIso = clock().toISOString();
-      sweepStudioCostState(db, workspaceId, nowIso);
+      if (!sweepStudioCostState(db, workspaceId, nowIso)) {
+        return conflict(
+          "Cost reserve ledger integrity validation failed for the target workspace. Reload and try again.",
+        );
+      }
       const approval = getStudioCostApproval(db, workspaceId, approvalId);
       if (
         approval === null ||
@@ -2059,7 +2077,11 @@ export function createStudioService(
         return invalid("Cost release request is invalid.", issues);
       }
       const nowIso = clock().toISOString();
-      sweepStudioCostState(db, workspaceId, nowIso);
+      if (!sweepStudioCostState(db, workspaceId, nowIso)) {
+        return conflict(
+          "Cost reserve ledger integrity validation failed for the target workspace. Reload and try again.",
+        );
+      }
       const approval = getStudioCostApproval(db, workspaceId, approvalId);
       if (
         approval === null ||

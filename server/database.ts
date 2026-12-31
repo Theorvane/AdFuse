@@ -2523,6 +2523,8 @@ export function insertStudioCostEstimate(db: DatabaseSync, estimate: CostEstimat
   );
 }
 
+type CloseReservedApprovalResult = "closed" | "skipped" | "conflict";
+
 function closeReservedStudioApprovalInsideTransaction(
   db: DatabaseSync,
   workspaceId: WorkspaceId,
@@ -2530,7 +2532,7 @@ function closeReservedStudioApprovalInsideTransaction(
   status: "declined" | "released" | "expired" | "invalidated",
   note: string,
   nowIso: string,
-): boolean {
+): CloseReservedApprovalResult {
   const row = db
     .prepare(
       `SELECT ${COST_APPROVAL_COLUMNS}
@@ -2538,32 +2540,40 @@ function closeReservedStudioApprovalInsideTransaction(
        WHERE workspace_id = ? AND id = ?`,
     )
     .get(workspaceId, approvalId) as unknown as CostApprovalRow | undefined;
-  if (row === undefined) return false;
+  if (row === undefined) return "skipped";
   const approval = rowToCostApproval(row);
-  if (approval.status !== "reserved") return false;
+  if (approval.status !== "reserved") return "skipped";
+  const estimate = getStudioCostEstimate(db, workspaceId, approval.estimateId);
+  if (estimate === null || estimate.status !== "approved") return "conflict";
+  const reserveEntry = readValidatedReserveEntryInsideTransaction(
+    db,
+    workspaceId,
+    approval,
+    estimate,
+  );
+  if (reserveEntry === null) return "conflict";
   const existingRelease = db
     .prepare(
       "SELECT 1 AS present FROM budget_ledger_entries WHERE approval_id = ? AND entry_type = 'release'",
     )
     .get(approvalId) as unknown as { readonly present: number } | undefined;
-  if (existingRelease === undefined) {
-    db.prepare(
-      `INSERT INTO budget_ledger_entries (
-         id, workspace_id, estimate_id, approval_id, job_id, entry_type,
-         spend_kind, amount_krw, note, created_at
-       ) VALUES (?, ?, ?, ?, ?, 'release', ?, ?, ?, ?)`,
-    ).run(
-      `led_${randomUUID()}`,
-      workspaceId,
-      approval.estimateId,
-      approval.id,
-      approval.jobId,
-      approval.spendKind,
-      approval.amountKrw,
-      note,
-      nowIso,
-    );
-  }
+  if (existingRelease !== undefined) return "conflict";
+  db.prepare(
+    `INSERT INTO budget_ledger_entries (
+       id, workspace_id, estimate_id, approval_id, job_id, entry_type,
+       spend_kind, amount_krw, note, created_at
+     ) VALUES (?, ?, ?, ?, ?, 'release', ?, ?, ?, ?)`,
+  ).run(
+    `led_${randomUUID()}`,
+    workspaceId,
+    reserveEntry.estimateId,
+    reserveEntry.approvalId,
+    reserveEntry.jobId,
+    reserveEntry.spendKind,
+    reserveEntry.amountKrw,
+    note,
+    nowIso,
+  );
   const result = db
     .prepare(
       `UPDATE cost_approvals
@@ -2571,14 +2581,14 @@ function closeReservedStudioApprovalInsideTransaction(
        WHERE workspace_id = ? AND id = ? AND status = 'reserved' AND revision = ?`,
     )
     .run(status, nowIso, nowIso, workspaceId, approvalId, approval.revision);
-  return Number(result.changes) === 1;
+  return Number(result.changes) === 1 ? "closed" : "conflict";
 }
 
 export function sweepStudioCostExpiry(
   db: DatabaseSync,
   workspaceId: WorkspaceId,
   nowIso: string,
-): void {
+): boolean {
   db.exec("BEGIN IMMEDIATE");
   try {
     const rows = db
@@ -2596,7 +2606,7 @@ export function sweepStudioCostExpiry(
     for (const row of rows) {
       const estimate = rowToCostEstimate(row, row.approval_id);
       if (estimate.status === "approved" && estimate.approvalId !== null) {
-        closeReservedStudioApprovalInsideTransaction(
+        const closed = closeReservedStudioApprovalInsideTransaction(
           db,
           workspaceId,
           estimate.approvalId,
@@ -2604,15 +2614,26 @@ export function sweepStudioCostExpiry(
           "expired",
           nowIso,
         );
+        if (closed === "conflict") {
+          db.exec("ROLLBACK");
+          return false;
+        }
       }
-      db.prepare(
-        `UPDATE cost_estimates
-         SET status = 'expired', revision = revision + 1, updated_at = ?
-         WHERE workspace_id = ? AND id = ? AND revision = ?
-           AND status IN ('pending', 'approved')`,
-      ).run(nowIso, workspaceId, estimate.id, estimate.revision);
+      const estimateResult = db
+        .prepare(
+          `UPDATE cost_estimates
+           SET status = 'expired', revision = revision + 1, updated_at = ?
+           WHERE workspace_id = ? AND id = ? AND revision = ?
+             AND status IN ('pending', 'approved')`,
+        )
+        .run(nowIso, workspaceId, estimate.id, estimate.revision);
+      if (Number(estimateResult.changes) !== 1) {
+        db.exec("ROLLBACK");
+        return false;
+      }
     }
     db.exec("COMMIT");
+    return true;
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
@@ -2626,16 +2647,18 @@ export interface StudioCostEstimateInvalidate {
   readonly nowIso: string;
 }
 
+export type StudioCostEstimateInvalidateResult = "invalidated" | "skipped" | "conflict";
+
 export function invalidateStudioCostEstimate(
   db: DatabaseSync,
   invalidate: StudioCostEstimateInvalidate,
-): boolean {
+): StudioCostEstimateInvalidateResult {
   db.exec("BEGIN IMMEDIATE");
   try {
     const row = estimateRowWithApproval(db, invalidate.workspaceId, invalidate.estimateId);
     if (row === undefined) {
       db.exec("ROLLBACK");
-      return false;
+      return "skipped";
     }
     const estimate = rowToCostEstimate(row, row.approval_id);
     if (
@@ -2643,10 +2666,10 @@ export function invalidateStudioCostEstimate(
       (estimate.status !== "pending" && estimate.status !== "approved")
     ) {
       db.exec("ROLLBACK");
-      return false;
+      return "skipped";
     }
     if (estimate.status === "approved" && estimate.approvalId !== null) {
-      closeReservedStudioApprovalInsideTransaction(
+      const closed = closeReservedStudioApprovalInsideTransaction(
         db,
         invalidate.workspaceId,
         estimate.approvalId,
@@ -2654,6 +2677,10 @@ export function invalidateStudioCostEstimate(
         "invalidated",
         invalidate.nowIso,
       );
+      if (closed === "conflict") {
+        db.exec("ROLLBACK");
+        return "conflict";
+      }
     }
     const result = db
       .prepare(
@@ -2665,10 +2692,10 @@ export function invalidateStudioCostEstimate(
       .run(invalidate.nowIso, invalidate.workspaceId, estimate.id, invalidate.expectedRevision);
     if (Number(result.changes) !== 1) {
       db.exec("ROLLBACK");
-      return false;
+      return "skipped";
     }
     db.exec("COMMIT");
-    return true;
+    return "invalidated";
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;

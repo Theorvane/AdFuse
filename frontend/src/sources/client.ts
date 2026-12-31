@@ -6,6 +6,7 @@ import {
   type BudgetLedgerEntry,
   brandPresetFor,
   type ChannelConnections,
+  COST_ESTIMATE_TTL_MS,
   COST_EXECUTION_MODE,
   COST_MOCK_LINE_ITEMS,
   COST_MOCK_TOTAL_KRW,
@@ -892,7 +893,12 @@ function parseCostEstimate(value: unknown): CostEstimate | null {
     return null;
   }
   const createdAtMs = Date.parse(createdAt);
-  if (Date.parse(expiresAt) <= createdAtMs || Date.parse(updatedAt) < createdAtMs) return null;
+  if (
+    Date.parse(expiresAt) !== createdAtMs + COST_ESTIMATE_TTL_MS ||
+    Date.parse(updatedAt) < createdAtMs
+  ) {
+    return null;
+  }
   const parsedItems = parseCostLineItems(items);
   if (parsedItems === null) return null;
   if (approvalId !== null && !isCostApprovalId(approvalId)) return null;
