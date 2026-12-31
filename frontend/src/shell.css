@@ -1,4 +1,4 @@
-/* AdFuse Studio shell — calm flat layout on Theorvane DS v2.4.0 tokens.
+/* AdFuse Studio shell — calm flat layout on Theorvane DS v2.5.0 tokens.
    Component visuals come from @theorvane/design-system/styles.css (loaded first in
    main.tsx). This file owns shell geometry, responsive layout and app-local classes only;
    it never selects DS framework classes directly. */
@@ -717,24 +717,8 @@ textarea {
 }
 
 /* ---------- Calendar ---------- */
-.channel-filters {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
 .filter-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-}
-
-.filter-chip[aria-pressed="true"] {
-  background: var(--app-active);
-  border-color: var(--tv-border-strong);
-  box-shadow: inset 0 -2px 0 var(--tv-accent-mark);
+  border-radius: 0;
 }
 
 .filter-count {

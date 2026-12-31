@@ -20,6 +20,7 @@ import {
   SelectValue,
   Separator,
   Spinner,
+  Toggle,
 } from "@theorvane/design-system";
 import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -222,18 +223,16 @@ export function Settings({ client, workspaceId, workspaceName }: SettingsProps) 
                             <p className="conn-desc">{service.desc}</p>
                           </div>
                         </div>
-                        <Button
+                        <Toggle
                           aria-label={`${service.name} ${connected ? "연결 해제" : "연결"} (시뮬레이션)`}
-                          aria-pressed={connected}
                           className="ctl conn-toggle"
                           disabled={busy}
-                          onClick={() => toggleConnection(service.id)}
-                          size="sm"
+                          onPressedChange={() => toggleConnection(service.id)}
+                          pressed={connected}
                           type="button"
-                          variant="secondary"
                         >
                           {connected ? "연결 해제" : "연결하기"}
-                        </Button>
+                        </Toggle>
                       </div>
                     );
                   })}
