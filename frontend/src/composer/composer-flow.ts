@@ -137,7 +137,7 @@ function trackComposerWrite(
   state.pending.add(settled);
 }
 
-function composerWriteSnapshot(
+export function composerWriteSnapshot(
   client: StudioClient,
   workspaceId: string,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {

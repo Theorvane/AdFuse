@@ -42,12 +42,14 @@ import { BrandKit } from "./settings/BrandKit.tsx";
 import { Settings } from "./settings/Settings.tsx";
 import type { StudioClient } from "./sources/client.ts";
 import { Sources } from "./sources/Sources.tsx";
+import { VideoStudio } from "./video/VideoStudio.tsx";
 
-type Route = "calendar" | "composer" | "sources" | "brand" | "analytics" | "settings";
+type Route = "calendar" | "composer" | "video" | "sources" | "brand" | "analytics" | "settings";
 
 const ROUTES: readonly Route[] = [
   "calendar",
   "composer",
+  "video",
   "sources",
   "brand",
   "analytics",
@@ -57,6 +59,7 @@ const ROUTES: readonly Route[] = [
 const NAV_ITEMS: readonly { readonly id: Route; readonly label: string }[] = [
   { id: "calendar", label: "런치 캘린더" },
   { id: "composer", label: "컴포저" },
+  { id: "video", label: "로컬 비디오" },
   { id: "sources", label: "소스" },
   { id: "brand", label: "미디어 · 브랜드 키트" },
   { id: "analytics", label: "애널리틱스" },
@@ -126,6 +129,23 @@ function NavIcon({ route }: { readonly route: Route }) {
       >
         <path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z" />
         <path d="M13.5 6.5l4 4" />
+      </svg>
+    );
+  }
+  if (route === "video") {
+    return (
+      <svg
+        aria-hidden="true"
+        fill="none"
+        focusable="false"
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth="1.7"
+        viewBox="0 0 24 24"
+      >
+        <rect height="14" rx="2" width="18" x="3" y="5" />
+        <path d="m10 9 5 3-5 3V9Z" />
       </svg>
     );
   }
@@ -579,6 +599,13 @@ export function App({ client }: { readonly client: StudioClient }) {
                 />
               ) : route === "composer" ? (
                 <Composer
+                  client={client}
+                  key={workspaceId}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
+                />
+              ) : route === "video" ? (
+                <VideoStudio
                   client={client}
                   key={workspaceId}
                   workspaceId={workspaceId}

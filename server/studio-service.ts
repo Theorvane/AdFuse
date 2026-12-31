@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { validateSourceInput } from "../src/index.ts";
 import {
@@ -20,7 +20,12 @@ import {
   isScheduleSlotMinutes,
   isStoryboardSceneRole,
   isStoryChannel,
+  isVideoArtifactId,
+  isVideoArtifactKind,
+  isVideoArtifactMimeType,
+  isVideoJobId,
   isWorkspaceId,
+  MAX_VIDEO_ARTIFACT_BYTES,
   MEDIA_ASSET_KINDS,
   type MediaAsset,
   type MediaAssetKind,
@@ -36,6 +41,16 @@ import {
   type StoryboardSceneRole,
   type StoryboardValueProposition,
   truncateTextUnits,
+  VIDEO_ARTIFACT_KINDS,
+  VIDEO_ARTIFACT_MIME_TYPES,
+  type VideoArtifact,
+  type VideoArtifactKind,
+  type VideoArtifactMimeType,
+  type VideoJobSnapshot,
+  type VideoJobStatus,
+  type VideoRenderJob,
+  type VideoStudioState,
+  type VideoStudioStateInput,
   type WorkspaceSettings,
   type WorkspaceSettingsInput,
 } from "../src/studio.ts";
@@ -44,17 +59,25 @@ import {
   getStudioComposerState,
   getStudioSource,
   getStudioStoryboardDraft,
+  getStudioVideoArtifactContent,
+  getStudioVideoRenderJob,
+  getStudioVideoStudioState,
   getStudioWorkspaceSettings,
   insertStudioSource,
   insertStudioStoryboardDraft,
+  insertStudioVideoArtifact,
+  insertStudioVideoRenderJob,
   listStudioSources,
   listStudioStoryboardDrafts,
+  listStudioVideoArtifacts,
+  listStudioVideoRenderJobs,
   reapplyStudioStoryboardBrand,
   resetStudioWorkspaceConfig,
   updateStudioBrandKit,
   updateStudioComposerState,
   updateStudioSource,
   updateStudioStoryboardDraft,
+  updateStudioVideoStudioState,
   updateStudioWorkspaceSettings,
 } from "./database.ts";
 
@@ -103,6 +126,42 @@ export type SaveStoryboardDraftResult =
 export type ComposerStateServiceResult =
   { readonly ok: true; readonly composerState: ComposerState } | ServiceFailure;
 
+export type VideoStudioServiceResult =
+  | {
+      readonly ok: true;
+      readonly videoState: VideoStudioState;
+      readonly jobs: VideoRenderJob[];
+      readonly artifacts: VideoArtifact[];
+    }
+  | ServiceFailure;
+
+export type VideoStudioStateServiceResult =
+  { readonly ok: true; readonly videoState: VideoStudioState } | ServiceFailure;
+
+export type SaveVideoRenderJobResult =
+  | {
+      readonly ok: true;
+      readonly job: VideoRenderJob;
+      readonly videoState: VideoStudioState;
+    }
+  | ServiceFailure;
+
+export type SaveVideoArtifactResult =
+  | {
+      readonly ok: true;
+      readonly artifact: VideoArtifact;
+      readonly job: VideoRenderJob;
+    }
+  | ServiceFailure;
+
+export type VideoArtifactContentResult =
+  | {
+      readonly ok: true;
+      readonly artifact: VideoArtifact;
+      readonly bytes: Uint8Array;
+    }
+  | ServiceFailure;
+
 export interface StudioService {
   listSources(workspaceId: string): ListSourcesResult;
   saveSource(workspaceId: string, payload: unknown): SaveSourceResult;
@@ -115,6 +174,11 @@ export interface StudioService {
   saveDraft(workspaceId: string, payload: unknown): SaveStoryboardDraftResult;
   getComposerState(workspaceId: string): ComposerStateServiceResult;
   saveComposerState(workspaceId: string, payload: unknown): ComposerStateServiceResult;
+  getVideoStudio(workspaceId: string): VideoStudioServiceResult;
+  saveVideoStudioState(workspaceId: string, payload: unknown): VideoStudioStateServiceResult;
+  createVideoJob(workspaceId: string, payload: unknown): SaveVideoRenderJobResult;
+  saveVideoArtifact(workspaceId: string, payload: unknown): SaveVideoArtifactResult;
+  getVideoArtifactContent(workspaceId: string, artifactId: string): VideoArtifactContentResult;
 }
 
 function invalid(message: string, issues?: readonly string[]): ServiceFailure {
@@ -595,6 +659,193 @@ function validateComposerStateInput(
       selectedSceneRole,
     },
   };
+}
+
+function validateVideoStudioStateInput(
+  input: unknown,
+):
+  | { readonly ok: true; readonly value: VideoStudioStateInput }
+  | { readonly ok: false; readonly issues: readonly string[] } {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return { ok: false, issues: ["video studio state input must be an object"] };
+  }
+  const record = input as Record<string, unknown>;
+  const issues: string[] = [];
+  let activeDraftId: string | null = null;
+  if (record.activeDraftId !== null) {
+    if (!isResourceId(record.activeDraftId)) {
+      issues.push("activeDraftId must be null or a non-empty valid draft id");
+    } else {
+      activeDraftId = record.activeDraftId;
+    }
+  }
+  let activeJobId: string | null = null;
+  if (record.activeJobId !== null) {
+    if (!isVideoJobId(record.activeJobId)) {
+      issues.push("activeJobId must be null or a valid video job id");
+    } else {
+      activeJobId = record.activeJobId;
+    }
+  }
+  const previewFormat = isDeliveryFormat(record.previewFormat) ? record.previewFormat : null;
+  if (previewFormat === null) {
+    issues.push(`previewFormat must be one of: ${DELIVERY_FORMATS.join(", ")}`);
+  }
+  const previewChannel = isStoryChannel(record.previewChannel) ? record.previewChannel : null;
+  if (previewChannel === null) {
+    issues.push(`previewChannel must be one of: ${STORY_CHANNELS.join(", ")}`);
+  }
+  const selectedSceneRole = isStoryboardSceneRole(record.selectedSceneRole)
+    ? record.selectedSceneRole
+    : null;
+  if (selectedSceneRole === null) {
+    issues.push(`selectedSceneRole must be one of: ${STORYBOARD_SCENE_ROLES.join(", ")}`);
+  }
+  if (
+    issues.length > 0 ||
+    previewFormat === null ||
+    previewChannel === null ||
+    selectedSceneRole === null
+  ) {
+    return { ok: false, issues };
+  }
+  return {
+    ok: true,
+    value: {
+      activeDraftId,
+      activeJobId,
+      previewFormat,
+      previewChannel,
+      selectedSceneRole,
+    },
+  };
+}
+
+function hasVideoArtifactSignature(
+  kind: VideoArtifactKind,
+  mimeType: VideoArtifactMimeType,
+  bytes: Uint8Array,
+): boolean {
+  if (kind === "preview-frame" || kind === "fallback-image") {
+    return (
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    );
+  }
+  if (kind === "video-export") {
+    if (mimeType === "video/webm") {
+      return (
+        bytes.length >= 4 &&
+        bytes[0] === 0x1a &&
+        bytes[1] === 0x45 &&
+        bytes[2] === 0xdf &&
+        bytes[3] === 0xa3
+      );
+    }
+    if (mimeType === "video/mp4") {
+      return (
+        bytes.length >= 12 &&
+        bytes[4] === 0x66 &&
+        bytes[5] === 0x74 &&
+        bytes[6] === 0x79 &&
+        bytes[7] === 0x70
+      );
+    }
+  }
+  return false;
+}
+
+function validateVideoArtifactPayload(record: Record<string, unknown>):
+  | {
+      readonly ok: true;
+      readonly value: {
+        readonly kind: VideoArtifactKind;
+        readonly filename: string;
+        readonly mimeType: VideoArtifactMimeType;
+        readonly bytes: Buffer;
+      };
+    }
+  | { readonly ok: false; readonly issues: readonly string[] } {
+  const issues: string[] = [];
+  const kind = isVideoArtifactKind(record.kind) ? record.kind : null;
+  if (kind === null) {
+    issues.push(`kind must be one of: ${VIDEO_ARTIFACT_KINDS.join(", ")}`);
+  }
+  const mimeType = isVideoArtifactMimeType(record.mimeType) ? record.mimeType : null;
+  if (mimeType === null) {
+    issues.push(`mimeType must be one of: ${VIDEO_ARTIFACT_MIME_TYPES.join(", ")}`);
+  }
+  let filename = "";
+  if (typeof record.filename !== "string") {
+    issues.push("filename must be a string");
+  } else if (record.filename.length === 0) {
+    issues.push("filename must not be empty");
+  } else if (record.filename.length > 120) {
+    issues.push("filename must be at most 120 characters");
+  } else if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(record.filename)) {
+    issues.push("filename must be a safe local filename without paths or URLs");
+  } else {
+    filename = record.filename;
+  }
+  if (kind !== null && mimeType !== null && filename !== "") {
+    const lowerFilename = filename.toLowerCase();
+    if (kind === "preview-frame" || kind === "fallback-image") {
+      if (mimeType !== "image/png" || !lowerFilename.endsWith(".png")) {
+        issues.push(
+          "preview-frame and fallback-image artifacts must be .png images with image/png",
+        );
+      }
+    } else if (kind === "video-export") {
+      const validWebm = mimeType === "video/webm" && lowerFilename.endsWith(".webm");
+      const validMp4 = mimeType === "video/mp4" && lowerFilename.endsWith(".mp4");
+      if (!validWebm && !validMp4) {
+        issues.push("video-export artifacts must be .webm with video/webm or .mp4 with video/mp4");
+      }
+    }
+  }
+  let bytes: Buffer | null = null;
+  if (typeof record.bytesBase64 !== "string") {
+    issues.push("bytesBase64 must be a base64 string");
+  } else if (record.bytesBase64.length === 0) {
+    issues.push("bytesBase64 must not be empty");
+  } else if (record.bytesBase64.length > Math.ceil((MAX_VIDEO_ARTIFACT_BYTES * 4) / 3) + 4) {
+    issues.push(`artifact bytes must be at most ${MAX_VIDEO_ARTIFACT_BYTES} bytes`);
+  } else if (
+    record.bytesBase64.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(record.bytesBase64)
+  ) {
+    issues.push("bytesBase64 must be valid base64");
+  } else {
+    const decoded = Buffer.from(record.bytesBase64, "base64");
+    if (decoded.toString("base64") !== record.bytesBase64) {
+      issues.push("bytesBase64 must be valid base64");
+    } else if (decoded.byteLength === 0 || decoded.byteLength > MAX_VIDEO_ARTIFACT_BYTES) {
+      issues.push(`artifact bytes must be between 1 and ${MAX_VIDEO_ARTIFACT_BYTES} bytes`);
+    } else {
+      bytes = decoded;
+    }
+  }
+  if (issues.length > 0 || kind === null || mimeType === null || bytes === null) {
+    return { ok: false, issues };
+  }
+  if (!hasVideoArtifactSignature(kind, mimeType, bytes)) {
+    issues.push("artifact bytes do not match the declared kind and mime type");
+    return { ok: false, issues };
+  }
+  return { ok: true, value: { kind, filename, mimeType, bytes } };
+}
+
+function videoJobStatusForArtifact(kind: VideoArtifactKind): VideoJobStatus {
+  if (kind === "preview-frame") return "preview";
+  if (kind === "video-export") return "exported";
+  return "fallback";
 }
 
 function cleanTemplateText(value: string, maxLength: number): string {
@@ -1184,6 +1435,233 @@ export function createStudioService(db: DatabaseSync): StudioService {
         );
       }
       return { ok: true, composerState: updated };
+    },
+
+    getVideoStudio(workspaceId) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      return {
+        ok: true,
+        videoState: getStudioVideoStudioState(db, workspaceId),
+        jobs: listStudioVideoRenderJobs(db, workspaceId),
+        artifacts: listStudioVideoArtifacts(db, workspaceId),
+      };
+    },
+
+    saveVideoStudioState(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const expectedRevision = isIncrementableRevision(record.expectedRevision)
+        ? record.expectedRevision
+        : null;
+      if (expectedRevision === null) {
+        issues.push("expectedRevision must be a positive safe integer.");
+      }
+      const inputResult = validateVideoStudioStateInput(record.input);
+      if (!inputResult.ok) issues.push(...inputResult.issues);
+      if (issues.length > 0 || expectedRevision === null || !inputResult.ok) {
+        return invalid("Video studio state input is invalid.", issues);
+      }
+      const input = inputResult.value;
+      if (
+        input.activeDraftId !== null &&
+        getStudioStoryboardDraft(db, workspaceId, input.activeDraftId) === null
+      ) {
+        return invalid("Video studio state input is invalid.", [
+          "activeDraftId must reference a storyboard draft in the target workspace.",
+        ]);
+      }
+      if (input.activeJobId !== null) {
+        const job = getStudioVideoRenderJob(db, workspaceId, input.activeJobId);
+        if (job === null || input.activeDraftId === null || job.draftId !== input.activeDraftId) {
+          return invalid("Video studio state input is invalid.", [
+            "activeJobId must reference a video job for the active draft in the target workspace.",
+          ]);
+        }
+      }
+      const updated = updateStudioVideoStudioState(db, {
+        workspaceId,
+        expectedRevision,
+        activeDraftId: input.activeDraftId,
+        activeJobId: input.activeJobId,
+        previewFormat: input.previewFormat,
+        previewChannel: input.previewChannel,
+        selectedSceneRole: input.selectedSceneRole,
+        updatedAt: new Date().toISOString(),
+      });
+      if (updated === null) {
+        return conflict(
+          "Video studio state revision is stale for the target workspace. Reload and try again.",
+        );
+      }
+      return { ok: true, videoState: updated };
+    },
+
+    createVideoJob(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const draftId = isResourceId(record.draftId) ? record.draftId : null;
+      if (draftId === null) issues.push("draftId must be a non-empty valid draft id");
+      const expectedDraftRevision = isIncrementableRevision(record.expectedDraftRevision)
+        ? record.expectedDraftRevision
+        : null;
+      if (expectedDraftRevision === null) {
+        issues.push("expectedDraftRevision must be a positive safe integer.");
+      }
+      const expectedBrandRevision = isIncrementableRevision(record.expectedBrandRevision)
+        ? record.expectedBrandRevision
+        : null;
+      if (expectedBrandRevision === null) {
+        issues.push("expectedBrandRevision must be a positive safe integer.");
+      }
+      const format = isDeliveryFormat(record.format) ? record.format : null;
+      if (format === null) {
+        issues.push(`format must be one of: ${DELIVERY_FORMATS.join(", ")}`);
+      }
+      const channel = isStoryChannel(record.channel) ? record.channel : null;
+      if (channel === null) {
+        issues.push(`channel must be one of: ${STORY_CHANNELS.join(", ")}`);
+      }
+      if (
+        issues.length > 0 ||
+        draftId === null ||
+        expectedDraftRevision === null ||
+        expectedBrandRevision === null ||
+        format === null ||
+        channel === null
+      ) {
+        return invalid("Video render job request is invalid.", issues);
+      }
+      const draft = getStudioStoryboardDraft(db, workspaceId, draftId);
+      if (draft === null || draft.revision !== expectedDraftRevision) {
+        return conflict(
+          "Storyboard draft was not found in the target workspace or has a stale revision. Reload and try again.",
+        );
+      }
+      if (draft.brandSnapshot.brandRevision !== expectedBrandRevision) {
+        return conflict(
+          "Brand snapshot revision is stale for the storyboard draft. Reload and try again.",
+        );
+      }
+      const timestamp = new Date().toISOString();
+      const snapshot: VideoJobSnapshot = {
+        name: draft.name,
+        sourceTitle: draft.sourceTitle,
+        tone: draft.tone,
+        scenes: draft.scenes.map((scene) => ({ ...scene })),
+        channelCopies: {
+          youtube: { ...draft.channelCopies.youtube },
+          instagram: { ...draft.channelCopies.instagram },
+          tiktok: { ...draft.channelCopies.tiktok },
+        },
+        captionsEnabled: draft.captionsEnabled,
+        brandSnapshot: {
+          ...draft.brandSnapshot,
+          mediaAssets: draft.brandSnapshot.mediaAssets.map((asset) => ({ ...asset })),
+        },
+      };
+      const job: VideoRenderJob = {
+        id: `job_${randomUUID()}`,
+        workspaceId,
+        draftId: draft.id,
+        draftRevision: expectedDraftRevision,
+        brandRevision: draft.brandSnapshot.brandRevision,
+        format,
+        channel,
+        status: "ready",
+        snapshot,
+        brandSnapshotStale: draft.brandSnapshotStale,
+        revision: 1,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      };
+      const inserted = insertStudioVideoRenderJob(db, { job, updatedAt: timestamp });
+      return { ok: true, job: inserted.job, videoState: inserted.videoState };
+    },
+
+    saveVideoArtifact(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const jobId = isVideoJobId(record.jobId) ? record.jobId : null;
+      if (jobId === null) issues.push("jobId must be a valid video job id");
+      const expectedJobRevision = isIncrementableRevision(record.expectedJobRevision)
+        ? record.expectedJobRevision
+        : null;
+      if (expectedJobRevision === null) {
+        issues.push("expectedJobRevision must be a positive safe integer.");
+      }
+      const payloadResult = validateVideoArtifactPayload(record);
+      if (!payloadResult.ok) issues.push(...payloadResult.issues);
+      if (
+        issues.length > 0 ||
+        jobId === null ||
+        expectedJobRevision === null ||
+        !payloadResult.ok
+      ) {
+        return invalid("Video artifact request is invalid.", issues);
+      }
+      const artifactPayload = payloadResult.value;
+      const job = getStudioVideoRenderJob(db, workspaceId, jobId);
+      if (job === null || job.revision !== expectedJobRevision) {
+        return conflict(
+          "Video render job was not found in the target workspace or has a stale revision. Reload and try again.",
+        );
+      }
+      const timestamp = new Date().toISOString();
+      const artifact: VideoArtifact = {
+        id: `art_${randomUUID()}`,
+        workspaceId,
+        jobId: job.id,
+        draftId: job.draftId,
+        draftRevision: job.draftRevision,
+        brandRevision: job.brandRevision,
+        brandSnapshot: {
+          ...job.snapshot.brandSnapshot,
+          mediaAssets: job.snapshot.brandSnapshot.mediaAssets.map((asset) => ({ ...asset })),
+        },
+        kind: artifactPayload.kind,
+        mimeType: artifactPayload.mimeType,
+        filename: artifactPayload.filename,
+        byteSize: artifactPayload.bytes.byteLength,
+        sha256: createHash("sha256").update(artifactPayload.bytes).digest("hex"),
+        createdAt: timestamp,
+      };
+      const inserted = insertStudioVideoArtifact(db, {
+        artifact,
+        bytes: artifactPayload.bytes,
+        expectedJobRevision,
+        status: videoJobStatusForArtifact(artifactPayload.kind),
+        updatedAt: timestamp,
+      });
+      if (inserted === null) {
+        return conflict(
+          "Video render job was not found in the target workspace or has a stale revision. Reload and try again.",
+        );
+      }
+      return { ok: true, artifact: inserted.artifact, job: inserted.job };
+    },
+
+    getVideoArtifactContent(workspaceId, artifactId) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (!isVideoArtifactId(artifactId)) {
+        return invalid("Video artifact id is invalid.");
+      }
+      const content = getStudioVideoArtifactContent(db, workspaceId, artifactId);
+      if (content === null) {
+        return invalid("Video artifact was not found in the target workspace.");
+      }
+      return { ok: true, artifact: content.artifact, bytes: content.bytes };
     },
   };
 }

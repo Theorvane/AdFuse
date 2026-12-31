@@ -15,9 +15,16 @@ import {
   isDeliveryFormat,
   isHexColor,
   isMediaAssetKind,
+  isPositiveSafeRevision,
   isStoryboardSceneRole,
   isStoryChannel,
+  isVideoArtifactId,
+  isVideoArtifactKind,
+  isVideoArtifactMimeType,
+  isVideoJobId,
+  isVideoJobStatus,
   isWorkspaceId,
+  MAX_VIDEO_ARTIFACT_BYTES,
   type MediaAsset,
   type ScheduleSlotMinutes,
   SOURCE_KINDS,
@@ -30,6 +37,11 @@ import {
   type StoryboardValueProposition,
   type StoryChannelCopy,
   truncateTextUnits,
+  type VideoArtifact,
+  type VideoJobSnapshot,
+  type VideoJobStatus,
+  type VideoRenderJob,
+  type VideoStudioState,
   type WorkspaceId,
   type WorkspaceSettings,
   type WorkspaceSettingsInput,
@@ -152,6 +164,28 @@ function composerStateSeedSql(): string {
   });
   return `INSERT INTO composer_states (
     workspace_id, active_draft_id, preview_format, preview_channel,
+    selected_scene_role, revision, created_at, updated_at
+  ) VALUES
+    ${rows.join(",\n    ")};`;
+}
+
+function videoStudioStateSeedSql(): string {
+  const rows = (["growth", "launch"] as const).map((workspaceId) => {
+    const values = [
+      sqlText(workspaceId),
+      "NULL",
+      "NULL",
+      "'9:16'",
+      "'youtube'",
+      "'hook'",
+      "1",
+      sqlText(SEED_TIMESTAMP),
+      sqlText(SEED_TIMESTAMP),
+    ];
+    return `(${values.join(", ")})`;
+  });
+  return `INSERT INTO video_studio_states (
+    workspace_id, active_draft_id, active_job_id, preview_format, preview_channel,
     selected_scene_role, revision, created_at, updated_at
   ) VALUES
     ${rows.join(",\n    ")};`;
@@ -307,6 +341,75 @@ Step 3: Approve the exact creative and schedule before publishing.',
       );
 
       ${composerStateSeedSql()}
+    `,
+  },
+  {
+    id: "005_local_video_studio_schema",
+    sql: `
+      CREATE TABLE video_render_jobs (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        draft_id TEXT NOT NULL REFERENCES storyboard_drafts(id) ON DELETE RESTRICT,
+        draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+        brand_revision INTEGER NOT NULL CHECK (brand_revision >= 1),
+        format TEXT NOT NULL CHECK (format IN ('9:16', '16:9', '1:1', '4:5')),
+        channel TEXT NOT NULL CHECK (channel IN ('youtube', 'instagram', 'tiktok')),
+        status TEXT NOT NULL CHECK (status IN ('ready', 'preview', 'exported', 'fallback')),
+        snapshot_json TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX video_render_jobs_workspace_updated_idx
+        ON video_render_jobs (workspace_id, updated_at DESC, id ASC);
+
+      CREATE TABLE video_artifact_blobs (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        sha256 TEXT NOT NULL,
+        byte_size INTEGER NOT NULL CHECK (byte_size > 0),
+        bytes BLOB NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, sha256)
+      );
+
+      CREATE TABLE video_artifacts (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        job_id TEXT NOT NULL REFERENCES video_render_jobs(id) ON DELETE RESTRICT,
+        draft_id TEXT NOT NULL REFERENCES storyboard_drafts(id) ON DELETE RESTRICT,
+        draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+        brand_revision INTEGER NOT NULL CHECK (brand_revision >= 1),
+        brand_snapshot_json TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('preview-frame', 'video-export', 'fallback-image')),
+        mime_type TEXT NOT NULL CHECK (mime_type IN ('image/png', 'video/webm', 'video/mp4')),
+        filename TEXT NOT NULL,
+        byte_size INTEGER NOT NULL CHECK (byte_size > 0),
+        sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (workspace_id, sha256)
+          REFERENCES video_artifact_blobs (workspace_id, sha256) ON DELETE RESTRICT
+      );
+
+      CREATE INDEX video_artifacts_workspace_created_idx
+        ON video_artifacts (workspace_id, created_at DESC, id ASC);
+
+      CREATE INDEX video_artifacts_job_created_idx
+        ON video_artifacts (job_id, created_at DESC, id ASC);
+
+      CREATE TABLE video_studio_states (
+        workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+        active_draft_id TEXT REFERENCES storyboard_drafts(id) ON DELETE SET NULL,
+        active_job_id TEXT REFERENCES video_render_jobs(id) ON DELETE SET NULL,
+        preview_format TEXT NOT NULL CHECK (preview_format IN ('9:16', '16:9', '1:1', '4:5')),
+        preview_channel TEXT NOT NULL CHECK (preview_channel IN ('youtube', 'instagram', 'tiktok')),
+        selected_scene_role TEXT NOT NULL CHECK (selected_scene_role IN ('hook', 'problem', 'demo', 'cta')),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      ${videoStudioStateSeedSql()}
     `,
   },
 ];
@@ -1255,4 +1358,533 @@ export function updateStudioComposerState(
     );
   if (Number(result.changes) !== 1) return null;
   return getStudioComposerState(db, update.workspaceId);
+}
+
+interface VideoRenderJobRow {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly draft_id: string;
+  readonly draft_revision: number;
+  readonly brand_revision: number;
+  readonly format: string;
+  readonly channel: string;
+  readonly status: string;
+  readonly snapshot_json: string;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface VideoArtifactRow {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly job_id: string;
+  readonly draft_id: string;
+  readonly draft_revision: number;
+  readonly brand_revision: number;
+  readonly brand_snapshot_json: string;
+  readonly kind: string;
+  readonly mime_type: string;
+  readonly filename: string;
+  readonly byte_size: number;
+  readonly sha256: string;
+  readonly created_at: string;
+}
+
+interface VideoStudioStateRow {
+  readonly workspace_id: string;
+  readonly active_draft_id: string | null;
+  readonly active_job_id: string | null;
+  readonly preview_format: string;
+  readonly preview_channel: string;
+  readonly selected_scene_role: string;
+  readonly revision: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+const VIDEO_RENDER_JOB_COLUMNS = `
+  id, workspace_id, draft_id, draft_revision, brand_revision, format, channel,
+  status, snapshot_json, revision, created_at, updated_at
+`;
+
+const VIDEO_ARTIFACT_COLUMNS = `
+  id, workspace_id, job_id, draft_id, draft_revision, brand_revision,
+  brand_snapshot_json, kind, mime_type, filename, byte_size, sha256, created_at
+`;
+
+const VIDEO_STUDIO_STATE_COLUMNS = `
+  workspace_id, active_draft_id, active_job_id, preview_format, preview_channel,
+  selected_scene_role, revision, created_at, updated_at
+`;
+
+function parseStoredVideoJobSnapshot(raw: string, jobId: string): VideoJobSnapshot {
+  const parsed = JSON.parse(raw) as unknown;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Stored video render job ${jobId} has invalid snapshot`);
+  }
+  const record = parsed as Record<string, unknown>;
+  if (
+    typeof record.name !== "string" ||
+    typeof record.sourceTitle !== "string" ||
+    !isBrandTone(record.tone) ||
+    !Array.isArray(record.scenes) ||
+    record.scenes.length !== 4 ||
+    typeof record.captionsEnabled !== "boolean"
+  ) {
+    throw new Error(`Stored video render job ${jobId} has invalid snapshot metadata`);
+  }
+  const scenes: StoryboardScene[] = [];
+  const seenRoles = new Set<string>();
+  for (const item of record.scenes) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new Error(`Stored video render job ${jobId} has invalid snapshot scenes`);
+    }
+    const scene = item as Record<string, unknown>;
+    if (
+      !isStoryboardSceneRole(scene.role) ||
+      seenRoles.has(scene.role) ||
+      typeof scene.title !== "string" ||
+      typeof scene.script !== "string" ||
+      typeof scene.caption !== "string" ||
+      typeof scene.durationSeconds !== "number" ||
+      !Number.isInteger(scene.durationSeconds) ||
+      scene.durationSeconds < 1 ||
+      scene.durationSeconds > 30
+    ) {
+      throw new Error(`Stored video render job ${jobId} has invalid snapshot scenes`);
+    }
+    seenRoles.add(scene.role);
+    scenes.push({
+      role: scene.role,
+      title: boundedStoredText(scene.title, 60),
+      script: boundedStoredText(scene.script, 240),
+      caption: boundedStoredText(scene.caption, 120),
+      durationSeconds: scene.durationSeconds,
+    });
+  }
+  if (seenRoles.size !== 4) {
+    throw new Error(`Stored video render job ${jobId} has invalid snapshot scene roles`);
+  }
+  return {
+    name: boundedStoredText(record.name, 60),
+    sourceTitle: boundedStoredText(record.sourceTitle, 200),
+    tone: record.tone,
+    scenes,
+    channelCopies: parseStoredChannelCopies(JSON.stringify(record.channelCopies), jobId),
+    captionsEnabled: record.captionsEnabled,
+    brandSnapshot: parseStoredBrandSnapshot(JSON.stringify(record.brandSnapshot), jobId),
+  };
+}
+
+function isValidArtifactFilenameFor(filename: string, kind: string, mimeType: string): boolean {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(filename)) return false;
+  if (kind === "preview-frame" || kind === "fallback-image") {
+    return mimeType === "image/png" && filename.toLowerCase().endsWith(".png");
+  }
+  if (kind === "video-export") {
+    return (
+      (mimeType === "video/webm" && filename.toLowerCase().endsWith(".webm")) ||
+      (mimeType === "video/mp4" && filename.toLowerCase().endsWith(".mp4"))
+    );
+  }
+  return false;
+}
+
+function rowToVideoRenderJob(row: VideoRenderJobRow, currentBrandRevision: number): VideoRenderJob {
+  if (!isWorkspaceId(row.workspace_id) || !isVideoJobId(row.id)) {
+    throw new Error(`Stored video render job ${String(row.id)} has invalid identity`);
+  }
+  if (
+    typeof row.draft_id !== "string" ||
+    row.draft_id.trim().length === 0 ||
+    !isPositiveSafeRevision(Number(row.draft_revision)) ||
+    !isPositiveSafeRevision(Number(row.brand_revision)) ||
+    !isDeliveryFormat(row.format) ||
+    !isStoryChannel(row.channel) ||
+    !isVideoJobStatus(row.status) ||
+    !isPositiveSafeRevision(Number(row.revision))
+  ) {
+    throw new Error(`Stored video render job ${row.id} has invalid metadata`);
+  }
+  const snapshot = parseStoredVideoJobSnapshot(row.snapshot_json, row.id);
+  if (snapshot.brandSnapshot.brandRevision !== Number(row.brand_revision)) {
+    throw new Error(`Stored video render job ${row.id} has mismatched brand snapshot`);
+  }
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    draftId: row.draft_id,
+    draftRevision: Number(row.draft_revision),
+    brandRevision: Number(row.brand_revision),
+    format: row.format,
+    channel: row.channel,
+    status: row.status,
+    snapshot,
+    brandSnapshotStale: Number(row.brand_revision) !== currentBrandRevision,
+    revision: Number(row.revision),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToVideoStudioState(row: VideoStudioStateRow): VideoStudioState {
+  if (!isWorkspaceId(row.workspace_id)) {
+    throw new Error("Stored video studio state has an unknown workspace");
+  }
+  if (
+    row.active_draft_id !== null &&
+    (typeof row.active_draft_id !== "string" || row.active_draft_id.trim().length === 0)
+  ) {
+    throw new Error(`Stored video studio state for ${row.workspace_id} has an invalid draft id`);
+  }
+  if (row.active_job_id !== null && !isVideoJobId(row.active_job_id)) {
+    throw new Error(`Stored video studio state for ${row.workspace_id} has an invalid job id`);
+  }
+  if (!isDeliveryFormat(row.preview_format)) {
+    throw new Error(`Stored video studio state for ${row.workspace_id} has an invalid format`);
+  }
+  if (!isStoryChannel(row.preview_channel)) {
+    throw new Error(`Stored video studio state for ${row.workspace_id} has an invalid channel`);
+  }
+  if (!isStoryboardSceneRole(row.selected_scene_role)) {
+    throw new Error(`Stored video studio state for ${row.workspace_id} has an invalid scene role`);
+  }
+  if (!isPositiveSafeRevision(Number(row.revision))) {
+    throw new Error(`Stored video studio state for ${row.workspace_id} has an invalid revision`);
+  }
+  return {
+    workspaceId: row.workspace_id,
+    activeDraftId: row.active_draft_id,
+    activeJobId: row.active_job_id,
+    previewFormat: row.preview_format,
+    previewChannel: row.preview_channel,
+    selectedSceneRole: row.selected_scene_role,
+    revision: Number(row.revision),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToVideoArtifact(row: VideoArtifactRow): VideoArtifact {
+  if (!isWorkspaceId(row.workspace_id) || !isVideoArtifactId(row.id)) {
+    throw new Error(`Stored video artifact ${String(row.id)} has invalid identity`);
+  }
+  if (!isVideoJobId(row.job_id) || typeof row.draft_id !== "string" || row.draft_id.length === 0) {
+    throw new Error(`Stored video artifact ${row.id} has invalid binding ids`);
+  }
+  if (
+    !isPositiveSafeRevision(Number(row.draft_revision)) ||
+    !isPositiveSafeRevision(Number(row.brand_revision)) ||
+    !isVideoArtifactKind(row.kind) ||
+    !isVideoArtifactMimeType(row.mime_type) ||
+    !isValidArtifactFilenameFor(row.filename, row.kind, row.mime_type) ||
+    !isPositiveSafeRevision(Number(row.byte_size)) ||
+    Number(row.byte_size) > MAX_VIDEO_ARTIFACT_BYTES ||
+    !/^[0-9a-f]{64}$/.test(row.sha256) ||
+    typeof row.created_at !== "string"
+  ) {
+    throw new Error(`Stored video artifact ${row.id} has invalid metadata`);
+  }
+  const brandSnapshot = parseStoredBrandSnapshot(row.brand_snapshot_json, row.id);
+  if (brandSnapshot.brandRevision !== Number(row.brand_revision)) {
+    throw new Error(`Stored video artifact ${row.id} has mismatched brand snapshot`);
+  }
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    jobId: row.job_id,
+    draftId: row.draft_id,
+    draftRevision: Number(row.draft_revision),
+    brandRevision: Number(row.brand_revision),
+    brandSnapshot,
+    kind: row.kind,
+    mimeType: row.mime_type,
+    filename: row.filename,
+    byteSize: Number(row.byte_size),
+    sha256: row.sha256,
+    createdAt: row.created_at,
+  };
+}
+
+export function getStudioVideoStudioState(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+): VideoStudioState {
+  const row = db
+    .prepare(`SELECT ${VIDEO_STUDIO_STATE_COLUMNS} FROM video_studio_states WHERE workspace_id = ?`)
+    .get(workspaceId) as unknown as VideoStudioStateRow | undefined;
+  if (row === undefined) throw new Error(`Video studio state for ${workspaceId} was not found`);
+  return rowToVideoStudioState(row);
+}
+
+function getStudioVideoRenderJobRow(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  jobId: string,
+): VideoRenderJobRow | undefined {
+  return db
+    .prepare(
+      `SELECT ${VIDEO_RENDER_JOB_COLUMNS}
+       FROM video_render_jobs
+       WHERE workspace_id = ? AND id = ?`,
+    )
+    .get(workspaceId, jobId) as unknown as VideoRenderJobRow | undefined;
+}
+
+export function getStudioVideoRenderJob(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  jobId: string,
+): VideoRenderJob | null {
+  const row = getStudioVideoRenderJobRow(db, workspaceId, jobId);
+  return row === undefined
+    ? null
+    : rowToVideoRenderJob(row, currentBrandRevisionForWorkspace(db, workspaceId));
+}
+
+export function listStudioVideoRenderJobs(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+): VideoRenderJob[] {
+  const currentBrandRevision = currentBrandRevisionForWorkspace(db, workspaceId);
+  const rows = db
+    .prepare(
+      `SELECT ${VIDEO_RENDER_JOB_COLUMNS}
+       FROM video_render_jobs
+       WHERE workspace_id = ?
+       ORDER BY created_at DESC, id ASC`,
+    )
+    .all(workspaceId) as unknown as VideoRenderJobRow[];
+  return rows.map((row) => rowToVideoRenderJob(row, currentBrandRevision));
+}
+
+export function listStudioVideoArtifacts(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+): VideoArtifact[] {
+  const rows = db
+    .prepare(
+      `SELECT ${VIDEO_ARTIFACT_COLUMNS}
+       FROM video_artifacts
+       WHERE workspace_id = ?
+       ORDER BY created_at DESC, id ASC`,
+    )
+    .all(workspaceId) as unknown as VideoArtifactRow[];
+  return rows.map(rowToVideoArtifact);
+}
+
+export interface StudioVideoRenderJobInsert {
+  readonly job: VideoRenderJob;
+  readonly updatedAt: string;
+}
+
+export function insertStudioVideoRenderJob(
+  db: DatabaseSync,
+  insert: StudioVideoRenderJobInsert,
+): { readonly job: VideoRenderJob; readonly videoState: VideoStudioState } {
+  const { job } = insert;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare(
+      `INSERT INTO video_render_jobs (
+         id, workspace_id, draft_id, draft_revision, brand_revision, format, channel,
+         status, snapshot_json, revision, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      job.id,
+      job.workspaceId,
+      job.draftId,
+      job.draftRevision,
+      job.brandRevision,
+      job.format,
+      job.channel,
+      job.status,
+      JSON.stringify(job.snapshot),
+      job.revision,
+      job.createdAt,
+      job.updatedAt,
+    );
+    const stateResult = db
+      .prepare(
+        `UPDATE video_studio_states
+         SET active_draft_id = ?, active_job_id = ?, preview_format = ?, preview_channel = ?,
+             revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ?`,
+      )
+      .run(job.draftId, job.id, job.format, job.channel, insert.updatedAt, job.workspaceId);
+    if (Number(stateResult.changes) !== 1) {
+      throw new Error(`Video studio state for ${job.workspaceId} was not found`);
+    }
+    const storedRow = getStudioVideoRenderJobRow(db, job.workspaceId, job.id);
+    if (storedRow === undefined) {
+      throw new Error(`Inserted video render job ${job.id} was not found`);
+    }
+    const storedJob = rowToVideoRenderJob(
+      storedRow,
+      currentBrandRevisionForWorkspace(db, job.workspaceId),
+    );
+    const videoState = getStudioVideoStudioState(db, job.workspaceId);
+    db.exec("COMMIT");
+    return { job: storedJob, videoState };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export interface StudioVideoStudioStateUpdate {
+  readonly workspaceId: WorkspaceId;
+  readonly expectedRevision: number;
+  readonly activeDraftId: string | null;
+  readonly activeJobId: string | null;
+  readonly previewFormat: VideoStudioState["previewFormat"];
+  readonly previewChannel: VideoStudioState["previewChannel"];
+  readonly selectedSceneRole: VideoStudioState["selectedSceneRole"];
+  readonly updatedAt: string;
+}
+
+export function updateStudioVideoStudioState(
+  db: DatabaseSync,
+  update: StudioVideoStudioStateUpdate,
+): VideoStudioState | null {
+  const result = db
+    .prepare(
+      `UPDATE video_studio_states
+       SET active_draft_id = ?, active_job_id = ?, preview_format = ?,
+           preview_channel = ?, selected_scene_role = ?, revision = revision + 1, updated_at = ?
+       WHERE workspace_id = ? AND revision = ?`,
+    )
+    .run(
+      update.activeDraftId,
+      update.activeJobId,
+      update.previewFormat,
+      update.previewChannel,
+      update.selectedSceneRole,
+      update.updatedAt,
+      update.workspaceId,
+      update.expectedRevision,
+    );
+  if (Number(result.changes) !== 1) return null;
+  return getStudioVideoStudioState(db, update.workspaceId);
+}
+
+export interface StudioVideoArtifactInsert {
+  readonly artifact: VideoArtifact;
+  readonly bytes: Uint8Array;
+  readonly expectedJobRevision: number;
+  readonly status: VideoJobStatus;
+  readonly updatedAt: string;
+}
+
+export function insertStudioVideoArtifact(
+  db: DatabaseSync,
+  insert: StudioVideoArtifactInsert,
+): { readonly artifact: VideoArtifact; readonly job: VideoRenderJob } | null {
+  const { artifact } = insert;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const jobResult = db
+      .prepare(
+        `UPDATE video_render_jobs
+         SET status = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND revision = ?`,
+      )
+      .run(
+        insert.status,
+        insert.updatedAt,
+        artifact.workspaceId,
+        artifact.jobId,
+        insert.expectedJobRevision,
+      );
+    if (Number(jobResult.changes) !== 1) {
+      db.exec("ROLLBACK");
+      return null;
+    }
+    const existingBlob = db
+      .prepare(`SELECT byte_size FROM video_artifact_blobs WHERE workspace_id = ? AND sha256 = ?`)
+      .get(artifact.workspaceId, artifact.sha256) as unknown as
+      | { readonly byte_size: number }
+      | undefined;
+    if (existingBlob === undefined) {
+      db.prepare(
+        `INSERT INTO video_artifact_blobs (workspace_id, sha256, byte_size, bytes, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).run(
+        artifact.workspaceId,
+        artifact.sha256,
+        insert.bytes.byteLength,
+        insert.bytes,
+        artifact.createdAt,
+      );
+    } else if (Number(existingBlob.byte_size) !== insert.bytes.byteLength) {
+      throw new Error(`Video artifact blob ${artifact.sha256} has mismatched byte size`);
+    }
+    db.prepare(
+      `INSERT INTO video_artifacts (
+         id, workspace_id, job_id, draft_id, draft_revision, brand_revision,
+         brand_snapshot_json, kind, mime_type, filename, byte_size, sha256, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      artifact.id,
+      artifact.workspaceId,
+      artifact.jobId,
+      artifact.draftId,
+      artifact.draftRevision,
+      artifact.brandRevision,
+      JSON.stringify(artifact.brandSnapshot),
+      artifact.kind,
+      artifact.mimeType,
+      artifact.filename,
+      artifact.byteSize,
+      artifact.sha256,
+      artifact.createdAt,
+    );
+    const storedArtifactRow = db
+      .prepare(`SELECT ${VIDEO_ARTIFACT_COLUMNS} FROM video_artifacts WHERE id = ?`)
+      .get(artifact.id) as unknown as VideoArtifactRow | undefined;
+    if (storedArtifactRow === undefined) {
+      throw new Error(`Inserted video artifact ${artifact.id} was not found`);
+    }
+    const storedJobRow = getStudioVideoRenderJobRow(db, artifact.workspaceId, artifact.jobId);
+    if (storedJobRow === undefined) {
+      throw new Error(`Updated video render job ${artifact.jobId} was not found`);
+    }
+    const storedArtifact = rowToVideoArtifact(storedArtifactRow);
+    const storedJob = rowToVideoRenderJob(
+      storedJobRow,
+      currentBrandRevisionForWorkspace(db, artifact.workspaceId),
+    );
+    db.exec("COMMIT");
+    return { artifact: storedArtifact, job: storedJob };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function getStudioVideoArtifactContent(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  artifactId: string,
+): { readonly artifact: VideoArtifact; readonly bytes: Uint8Array } | null {
+  const row = db
+    .prepare(
+      `SELECT ${VIDEO_ARTIFACT_COLUMNS.split(",")
+        .map((column) => `a.${column.trim()}`)
+        .join(", ")}, b.bytes AS bytes
+       FROM video_artifacts a
+       JOIN video_artifact_blobs b
+         ON b.workspace_id = a.workspace_id AND b.sha256 = a.sha256
+       WHERE a.workspace_id = ? AND a.id = ?`,
+    )
+    .get(workspaceId, artifactId) as unknown as
+    | (VideoArtifactRow & { readonly bytes: Uint8Array })
+    | undefined;
+  if (row === undefined) return null;
+  const artifact = rowToVideoArtifact(row);
+  if (row.bytes.byteLength !== artifact.byteSize) {
+    throw new Error(`Stored video artifact ${artifact.id} has mismatched byte size`);
+  }
+  return { artifact, bytes: Uint8Array.from(row.bytes) };
 }

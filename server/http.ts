@@ -5,20 +5,25 @@ import {
   type BrandKitResponse,
   type ComposerStateResponse,
   type CreateStoryboardDraftResponse,
+  type CreateVideoRenderJobResponse,
   isLoopbackHostname,
   type ListSourcesResponse,
   type ListStoryboardDraftsResponse,
   type ResetWorkspaceConfigResponse,
   type SaveSourceResponse,
+  type SaveVideoArtifactResponse,
   type StoryboardDraftResponse,
   type StudioApiError,
   type StudioErrorCode,
   type StudioErrorResponse,
+  type VideoStudioResponse,
+  type VideoStudioStateResponse,
   type WorkspaceSettingsResponse,
 } from "../src/studio.ts";
 import type { ServiceFailure, StudioService } from "./studio-service.ts";
 
 export const MAX_STUDIO_BODY_BYTES = 1024 * 1024;
+export const MAX_STUDIO_VIDEO_BODY_BYTES = 8 * 1024 * 1024;
 
 export interface StudioHttpServerOptions {
   readonly service: StudioService;
@@ -131,7 +136,10 @@ type BodyReadResult =
   | { readonly ok: true; readonly body: unknown }
   | { readonly ok: false; readonly status: number; readonly message: string };
 
-async function readJsonBody(req: IncomingMessage): Promise<BodyReadResult> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number = MAX_STUDIO_BODY_BYTES,
+): Promise<BodyReadResult> {
   const contentType = req.headers["content-type"];
   const mediaType =
     typeof contentType === "string" ? (contentType.split(";")[0]?.trim().toLowerCase() ?? "") : "";
@@ -147,7 +155,7 @@ async function readJsonBody(req: IncomingMessage): Promise<BodyReadResult> {
       req.resume();
       return { ok: false, status: 400, message: "Content-Length header is invalid." };
     }
-    if (declared > MAX_STUDIO_BODY_BYTES) {
+    if (declared > maxBytes) {
       req.resume();
       return { ok: false, status: 413, message: "Request body is too large." };
     }
@@ -160,7 +168,7 @@ async function readJsonBody(req: IncomingMessage): Promise<BodyReadResult> {
     req.on("data", (chunk: Buffer) => {
       if (tooLarge) return;
       total += chunk.length;
-      if (total > MAX_STUDIO_BODY_BYTES) {
+      if (total > maxBytes) {
         tooLarge = true;
         return;
       }
@@ -209,6 +217,23 @@ function sendServiceFailure(res: ServerResponse, failure: ServiceFailure): void 
   );
 }
 
+function sendArtifactBytes(
+  res: ServerResponse,
+  contentType: string,
+  filename: string,
+  bytes: Uint8Array,
+): void {
+  res.writeHead(200, {
+    "Cache-Control": "no-store",
+    "Content-Disposition": `inline; filename="${filename}"`,
+    "Content-Length": bytes.byteLength,
+    "Content-Type": contentType,
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+}
+
 async function handleApiRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -216,8 +241,36 @@ async function handleApiRequest(
   apiPath: string,
   service: StudioService,
 ): Promise<void> {
+  const artifactContentMatch =
+    /^\/api\/workspaces\/([^/]+)\/video\/artifacts\/([^/]+)\/content\/?$/.exec(apiPath);
+  if (artifactContentMatch !== null) {
+    let workspaceId: string;
+    let artifactId: string;
+    try {
+      workspaceId = decodeURIComponent(artifactContentMatch[1] ?? "");
+      artifactId = decodeURIComponent(artifactContentMatch[2] ?? "");
+    } catch {
+      sendError(res, 400, "invalid", "Workspace or artifact identifier is not valid URL encoding.");
+      return;
+    }
+    if (method !== "GET") {
+      res.setHeader("Allow", "GET");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const result = service.getVideoArtifactContent(workspaceId, artifactId);
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    sendArtifactBytes(res, result.artifact.mimeType, result.artifact.filename, result.bytes);
+    return;
+  }
+
   const match =
-    /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset|drafts|composer)\/?$/.exec(apiPath);
+    /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset|drafts|composer|video(?:\/jobs|\/artifacts)?)\/?$/.exec(
+      apiPath,
+    );
   if (match === null) {
     sendError(res, 404, "invalid", "API route not found.");
     return;
@@ -392,6 +445,89 @@ async function handleApiRequest(
     }
     res.setHeader("Allow", "GET, POST");
     sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+    return;
+  }
+
+  if (resource === "video") {
+    if (method === "GET") {
+      const result = service.getVideoStudio(workspaceId);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: VideoStudioResponse = {
+        videoState: result.videoState,
+        jobs: result.jobs,
+        artifacts: result.artifacts,
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+    if (method === "POST") {
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) {
+        sendError(res, bodyResult.status, "invalid", bodyResult.message);
+        return;
+      }
+      const result = service.saveVideoStudioState(workspaceId, bodyResult.body);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: VideoStudioStateResponse = { videoState: result.videoState };
+      sendJson(res, 200, payload);
+      return;
+    }
+    res.setHeader("Allow", "GET, POST");
+    sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+    return;
+  }
+
+  if (resource === "video/jobs") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return;
+    }
+    const result = service.createVideoJob(workspaceId, bodyResult.body);
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    const payload: CreateVideoRenderJobResponse = {
+      job: result.job,
+      videoState: result.videoState,
+    };
+    sendJson(res, 201, payload);
+    return;
+  }
+
+  if (resource === "video/artifacts") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const bodyResult = await readJsonBody(req, MAX_STUDIO_VIDEO_BODY_BYTES);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return;
+    }
+    const result = service.saveVideoArtifact(workspaceId, bodyResult.body);
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    const payload: SaveVideoArtifactResponse = {
+      artifact: result.artifact,
+      job: result.job,
+    };
+    sendJson(res, 200, payload);
     return;
   }
 

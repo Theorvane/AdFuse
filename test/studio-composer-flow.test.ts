@@ -148,6 +148,21 @@ function createControlledClient(): ControlledClient {
       });
       return deferred.promise;
     },
+    getVideoStudio() {
+      throw new Error("Video methods are not used in composer flow tests");
+    },
+    saveVideoStudioState() {
+      throw new Error("Video methods are not used in composer flow tests");
+    },
+    createVideoJob() {
+      throw new Error("Video methods are not used in composer flow tests");
+    },
+    saveVideoArtifact() {
+      throw new Error("Video methods are not used in composer flow tests");
+    },
+    getVideoArtifactContent() {
+      throw new Error("Video methods are not used in composer flow tests");
+    },
   };
   return {
     client,

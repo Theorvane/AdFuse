@@ -81,6 +81,21 @@ function createControlledClient(): ControlledClient {
     saveComposerState() {
       throw new Error("Composer state methods are not used in source flow tests");
     },
+    getVideoStudio() {
+      throw new Error("Video methods are not used in source flow tests");
+    },
+    saveVideoStudioState() {
+      throw new Error("Video methods are not used in source flow tests");
+    },
+    createVideoJob() {
+      throw new Error("Video methods are not used in source flow tests");
+    },
+    saveVideoArtifact() {
+      throw new Error("Video methods are not used in source flow tests");
+    },
+    getVideoArtifactContent() {
+      throw new Error("Video methods are not used in source flow tests");
+    },
   };
   return { client, listRequests, saveRequests };
 }
