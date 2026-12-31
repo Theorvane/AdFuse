@@ -142,6 +142,7 @@ function costWriteSnapshotForOwner(
   client: StudioClient,
   workspaceId: string,
   excludeOwner?: symbol,
+  excludeTargetOwner?: symbol,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
   const own = costWritesByClient.get(client)?.get(workspaceId);
   const ownPending = new Set<Promise<void>>();
@@ -151,7 +152,7 @@ function costWriteSnapshotForOwner(
     }
   }
   const ownVersion = own?.version ?? 0;
-  const videoWrites = videoWriteSnapshot(client, workspaceId);
+  const videoWrites = videoWriteSnapshot(client, workspaceId, excludeTargetOwner);
   return {
     pending: new Set<Promise<void>>([...ownPending, ...videoWrites.pending]),
     version: ownVersion + videoWrites.version,
@@ -161,8 +162,9 @@ function costWriteSnapshotForOwner(
 export function costWriteSnapshot(
   client: StudioClient,
   workspaceId: string,
+  excludeTargetOwner?: symbol,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
-  return costWriteSnapshotForOwner(client, workspaceId);
+  return costWriteSnapshotForOwner(client, workspaceId, undefined, excludeTargetOwner);
 }
 
 export function pendingCostWriteDrain(

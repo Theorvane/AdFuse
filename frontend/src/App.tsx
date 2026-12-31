@@ -36,7 +36,7 @@ import {
   todayAnchor,
   type WorkspaceId,
 } from "./calendar/calendar.ts";
-import { createWorkspaceFixtures, WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
+import { WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
 import { Composer } from "./composer/Composer.tsx";
 import { CostStudio } from "./cost/CostStudio.tsx";
 import { BrandKit } from "./settings/BrandKit.tsx";
@@ -280,7 +280,6 @@ function OfflineRoute() {
 export function App({ client }: { readonly client: StudioClient }) {
   const [seedNow] = useState(() => Date.now());
   const [now, setNow] = useState(seedNow);
-  const [fixtures] = useState(() => createWorkspaceFixtures(seedNow));
   const [route, setRoute] = useState<Route>(() => routeFromHash(window.location.hash));
   const [workspaceId, setWorkspaceId] = useState<WorkspaceId>("growth");
   const [filters, setFilters] = useState<PlatformFilters>(() => ({ ...ALL_PLATFORMS_ON }));
@@ -347,7 +346,6 @@ export function App({ client }: { readonly client: StudioClient }) {
   }, [route]);
 
   const workspace = WORKSPACE_MAP[workspaceId];
-  const fixture = fixtures[workspaceId];
   const routeLabel = NAV_ITEMS.find((item) => item.id === route)?.label ?? "런치 캘린더";
   const themeLabel = themeMode === "dark" ? "라이트 모드" : "다크 모드";
   const themeAction = `${themeLabel}로 전환`;
@@ -608,7 +606,7 @@ export function App({ client }: { readonly client: StudioClient }) {
               {route === "calendar" ? (
                 <Calendar
                   anchor={calendarAnchor}
-                  fixture={fixture}
+                  client={client}
                   filters={filters}
                   key={workspaceId}
                   now={now}
@@ -617,6 +615,8 @@ export function App({ client }: { readonly client: StudioClient }) {
                   onTogglePlatform={togglePlatform}
                   onViewChange={setCalendarView}
                   view={calendarView}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
                 />
               ) : route === "composer" ? (
                 <Composer
