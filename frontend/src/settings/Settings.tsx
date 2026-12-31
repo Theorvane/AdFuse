@@ -25,6 +25,7 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
+  Toggle,
 } from "@theorvane/design-system";
 import { type FormEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -315,12 +316,16 @@ export function Settings({
                           <span className="switch-title">{service.name}</span>
                           <p className="field-hint">{service.desc}</p>
                         </div>
-                        <Switch
-                          aria-label={`${service.name} 연결`}
-                          checked={connected}
+                        <Toggle
+                          aria-label={`${service.name} ${connected ? "연결 해제" : "연결"} (시뮬레이션)`}
+                          className="ctl conn-toggle"
                           disabled={busy}
-                          onCheckedChange={() => toggleConnection(service.id)}
-                        />
+                          onPressedChange={() => toggleConnection(service.id)}
+                          pressed={connected}
+                          type="button"
+                        >
+                          {connected ? "연결 해제" : "연결하기"}
+                        </Toggle>
                       </div>
                     );
                   })}

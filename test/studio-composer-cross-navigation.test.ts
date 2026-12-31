@@ -166,6 +166,21 @@ function createControlledWrites(): ControlledWrites {
     saveComposerState() {
       throw new Error("Composer state saves are not used in cross-navigation tests");
     },
+    getVideoStudio() {
+      throw new Error("Video methods are not used in cross-navigation tests");
+    },
+    saveVideoStudioState() {
+      throw new Error("Video methods are not used in cross-navigation tests");
+    },
+    createVideoJob() {
+      throw new Error("Video methods are not used in cross-navigation tests");
+    },
+    saveVideoArtifact() {
+      throw new Error("Video methods are not used in cross-navigation tests");
+    },
+    getVideoArtifactContent() {
+      throw new Error("Video methods are not used in cross-navigation tests");
+    },
   };
   return {
     client,

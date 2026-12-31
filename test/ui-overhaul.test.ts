@@ -30,8 +30,9 @@ const SOURCES = "frontend/src/sources/Sources.tsx";
 const BRAND = "frontend/src/settings/BrandKit.tsx";
 const SETTINGS = "frontend/src/settings/Settings.tsx";
 const COMPOSER = "frontend/src/composer/Composer.tsx";
+const VIDEO = "frontend/src/video/VideoStudio.tsx";
 const SHELL_CSS = "frontend/src/shell.css";
-const ALL_VIEWS = [APP, AUTH, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER];
+const ALL_VIEWS = [APP, AUTH, CALENDAR, SOURCES, BRAND, SETTINGS, COMPOSER, VIDEO];
 
 describe("UI overhaul: DS cascade and calm shell geometry", () => {
   it("loads design-system styles before shell.css and never selects DS classes in shell.css", () => {
@@ -154,6 +155,12 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(source(COMPOSER), /<TabsTrigger value="copy">채널 카피<\/TabsTrigger>/);
     assert.match(source(COMPOSER), /<TabsTrigger value="settings">설정<\/TabsTrigger>/);
     assert.match(source(SETTINGS), /<AlertDialog/);
+    assert.match(source(VIDEO), /<Slider/);
+    assert.match(source(VIDEO), /<RadioGroup/);
+    assert.match(source(VIDEO), /<AlertDialog/);
+    assert.match(source(VIDEO), /<Separator/);
+    assert.match(source(VIDEO), /<Tooltip/);
+    assert.match(source(VIDEO), /<IconButton/);
   });
 
   it("moves channel filters to Calendar and keeps cross-route filter state in App", () => {
@@ -168,7 +175,7 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(calendar, /className="filter-chip ctl"/);
   });
 
-  it("removes analytics and lists four nav destinations with sources under 제작", () => {
+  it("removes analytics and lists four nav destinations with sources and video under 제작", () => {
     const app = source(APP);
     assert.equal(app.includes("OfflineRoute"), false);
     assert.equal(/analytics/i.test(app), false, "no analytics route remains");
@@ -182,10 +189,15 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     for (const label of ["캘린더", "제작", "브랜드", "설정"]) {
       assert.match(nav, new RegExp(`label: "${label}"`), `${label} nav label`);
     }
-    assert.match(nav, /routes: \["composer", "sources"\]/, "sources lives under 제작");
+    assert.match(
+      nav,
+      /routes: \["composer", "sources", "video"\]/,
+      "sources and video live under 제작",
+    );
     const steps = app.slice(stepsStart, themeStart);
     assert.match(steps, /\{ id: "sources", label: "소스" \}/);
     assert.match(steps, /\{ id: "composer", label: "스토리보드" \}/);
+    assert.match(steps, /\{ id: "video", label: "비디오" \}/);
 
     assert.match(app, /applyTheme\(document\.documentElement, "theorvane", themeMode\)/);
     assert.match(app, /localStorage\.getItem\(THEME_STORAGE_KEY\)/);
@@ -232,6 +244,26 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.equal(composer.match(/disabled=\{selectionDisabled\(/g)?.length, 4);
     assert.match(composer, /shouldConfirmDraftSwitch/);
     assert.match(composer, /변경 버리고 전환/);
+    assert.match(source(VIDEO), /aria-label="타임라인 위치"/);
+    assert.match(source(VIDEO), /function jumpToSection/);
+    assert.match(source(VIDEO), /scrollIntoView\(\{ block: "nearest", inline: "nearest" \}\)/);
+    assert.match(source(VIDEO), /#view-video \[role="radio"\]\[aria-checked="false"\]/);
+    assert.match(source(VIDEO), /MediaRecorder를 사용할 수 없습니다\./);
+    assert.match(source(VIDEO), /selectedSceneStart/);
+    assert.match(source(VIDEO), /video-job-list/);
+    assert.equal(source(VIDEO).match(/const originatingJob = snapshot\.activeJob/g)?.length, 3);
+    assert.equal(source(VIDEO).match(/flow\.saveArtifact\(originatingJob/g)?.length, 3);
+    assert.equal(
+      source(VIDEO).match(/const saved = await flow\.saveArtifact\(originatingJob/g)?.length,
+      3,
+    );
+    assert.match(source(VIDEO), /capturingFrame/);
+    assert.match(source(VIDEO), /snapshot\.exporting/);
+    assert.equal(source(VIDEO).match(/flow\.beginExport\(\)/g)?.length, 3);
+    assert.equal(source(VIDEO).match(/flow\.endExport\(\)/g)?.length, 3);
+    assert.match(source(VIDEO), /완료된 영상을 저장하지 못했습니다/);
+    assert.match(source(VIDEO), /완료된 대체 PNG를 저장하지 못했습니다/);
+    assert.match(source(VIDEO), /완료된 프레임을 저장하지 못했습니다/);
   });
 
   it("uses shared icons instead of typographic glyph controls and keeps the BrandMark favicon", () => {

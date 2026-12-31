@@ -68,10 +68,11 @@ import { BrandKit } from "./settings/BrandKit.tsx";
 import { Settings } from "./settings/Settings.tsx";
 import type { StudioClient } from "./sources/client.ts";
 import { Sources } from "./sources/Sources.tsx";
+import { VideoStudio } from "./video/VideoStudio.tsx";
 
-type Route = "calendar" | "composer" | "sources" | "brand" | "settings";
+type Route = "calendar" | "composer" | "video" | "sources" | "brand" | "settings";
 
-const ROUTES: readonly Route[] = ["calendar", "composer", "sources", "brand", "settings"];
+const ROUTES: readonly Route[] = ["calendar", "composer", "video", "sources", "brand", "settings"];
 
 interface NavItem {
   readonly id: Route;
@@ -82,7 +83,7 @@ interface NavItem {
 
 const NAV_ITEMS: readonly NavItem[] = [
   { id: "calendar", label: "캘린더", icon: CalendarIcon, routes: ["calendar"] },
-  { id: "composer", label: "제작", icon: CreateIcon, routes: ["composer", "sources"] },
+  { id: "composer", label: "제작", icon: CreateIcon, routes: ["composer", "sources", "video"] },
   { id: "brand", label: "브랜드", icon: BrandIcon, routes: ["brand"] },
   { id: "settings", label: "설정", icon: SettingsIcon, routes: ["settings"] },
 ];
@@ -90,6 +91,7 @@ const NAV_ITEMS: readonly NavItem[] = [
 const CREATE_STEPS: readonly { readonly id: Route; readonly label: string }[] = [
   { id: "sources", label: "소스" },
   { id: "composer", label: "스토리보드" },
+  { id: "video", label: "비디오" },
 ];
 
 const THEME_STORAGE_KEY = "adfuse.theme-mode";
@@ -632,7 +634,9 @@ export function App({
             </header>
 
             <main id="main-content" tabIndex={-1}>
-              {route === "composer" || route === "sources" ? renderCreateSteps() : null}
+              {route === "composer" || route === "sources" || route === "video"
+                ? renderCreateSteps()
+                : null}
               {route === "calendar" ? (
                 <Calendar
                   anchor={calendarAnchor}
@@ -654,6 +658,13 @@ export function App({
                   onCreateRequestHandled={handleCreateRequestHandled}
                   onDirtyChange={handleComposerDirtyChange}
                   workspaceId={workspaceId}
+                />
+              ) : route === "video" ? (
+                <VideoStudio
+                  client={client}
+                  key={workspaceId}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
                 />
               ) : route === "sources" ? (
                 <Sources
