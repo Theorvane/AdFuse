@@ -64,7 +64,6 @@ describe("admin settings view state", () => {
       true,
       confirmed,
     );
-    assert.equal(result.saving, false);
     assert.equal(result.error, "회원가입 설정 저장 실패");
     assert.equal(result.notice, null);
     assert.equal(result.state.allowSignup, false);
@@ -87,7 +86,6 @@ describe("admin settings view state", () => {
       true,
       confirmed,
     );
-    assert.equal(result.saving, false);
     assert.equal(result.error, null);
     assert.equal(result.state.allowSignup, true);
     assert.match(result.notice ?? "", /회원가입이 허용되었습니다/);

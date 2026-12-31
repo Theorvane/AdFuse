@@ -521,6 +521,8 @@ describe("composer Chromium keyboard regressions", () => {
         window.releaseLogoutPost = null;
         window.holdStatusGet = false;
         window.releaseStatusGet = null;
+        window.holdAdminSave = false;
+        window.releaseAdminSave = null;
         window.fetch = async (url, init) => {
           const target = String(url);
           if (init?.method !== "POST") {
@@ -545,6 +547,21 @@ describe("composer Chromium keyboard regressions", () => {
               JSON.stringify({ error: { code: "unauthorized", message: "로그인이 필요합니다." } }),
               { status: 401, headers: { "Content-Type": "application/json" } },
             );
+          }
+          if (target.endsWith("/admin/settings") && window.holdAdminSave) {
+            window.holdAdminSave = false;
+            return new Promise(resolve => {
+              window.releaseAdminSave = () => {
+                resolve(
+                  new Response(
+                    JSON.stringify({
+                      error: { code: "unavailable", message: "관리자 설정 저장 실패" },
+                    }),
+                    { status: 503, headers: { "Content-Type": "application/json" } },
+                  ),
+                );
+              };
+            });
           }
           if (target.endsWith("/auth/logout")) {
             window.logoutAttempts += 1;
@@ -1056,6 +1073,11 @@ describe("composer Chromium keyboard regressions", () => {
       `document.querySelector("main")?.inert === true && document.querySelector("main")?.getAttribute("aria-busy") === "true"`,
       "workspace inert while logout POST pending",
     );
+    // History navigation (hashchange) during pending logout must restore hash and queue no dialog.
+    await evaluate(`window.location.hash = "#/sources"; void 0`);
+    await waitFor(`location.hash === "#/composer"`, "hash restored during rejected logout POST");
+    assert.equal(await evaluate(`document.getElementById("view-composer") !== null`), true);
+    assert.equal(await evaluate(`document.querySelector('[role="alertdialog"]') === null`), true);
     assert.equal(
       await evaluate(`document.getElementById("composer-draft-name")?.value`),
       "Tab Unsaved Draft",
@@ -1208,10 +1230,65 @@ describe("composer Chromium keyboard regressions", () => {
       }
     }
 
-    // A delayed status GET after successful logout shows signed-out loading before AuthScreen.
+    // Deferred rejected admin signup toggle disables the switch while pending, then recovers.
     await viewport(1440, 900);
-    await evaluate(`window.holdStatusGet = true; window.releaseStatusGet = null; void 0`);
+    await go("#/settings");
+    await waitFor(`document.getElementById("view-settings") !== null`, "settings view");
+    await evaluate(`(() => {
+        const tab = Array.from(document.querySelectorAll('[role="tab"]')).find((el) =>
+          el.textContent?.includes("계정"),
+        );
+        tab?.click();
+      })()`);
+    await waitFor(`document.getElementById("allowSignupToggle") !== null`, "admin signup switch");
+    assert.equal(
+      await evaluate(`document.getElementById("allowSignupToggle")?.getAttribute("aria-checked")`),
+      "true",
+    );
+    const initialUserCountText = (await evaluate(
+      `document.querySelector(".admin-users h3")?.textContent ?? ""`,
+    )) as string;
+    assert.match(initialUserCountText, /\(1\)/);
+    await evaluate(`window.holdAdminSave = true; window.releaseAdminSave = null; void 0`);
+    await evaluate(`document.getElementById("allowSignupToggle").click()`);
+    await waitFor(`typeof window.releaseAdminSave === "function"`, "admin save POST held");
+    assert.equal(
+      await evaluate(`document.getElementById("allowSignupToggle")?.disabled === true`),
+      true,
+      "admin toggle is disabled while save is pending",
+    );
+    await evaluate(`window.releaseAdminSave(); window.releaseAdminSave = null;`);
+    await waitFor(
+      `document.getElementById("allowSignupToggle")?.disabled === false`,
+      "admin toggle re-enabled after rejected save",
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("allowSignupToggle")?.getAttribute("aria-checked")`),
+      "true",
+      "admin toggle preserves last confirmed value",
+    );
+    assert.equal(
+      await evaluate(`document.body.textContent?.includes("관리자 설정 저장 실패") === true`),
+      true,
+    );
+    assert.equal(
+      await evaluate(`document.querySelector(".admin-users h3")?.textContent ?? ""`),
+      initialUserCountText,
+    );
+
+    // A delayed successful logout POST ignores hashchange and clears pending leave state.
+    await viewport(1440, 900);
+    await go("#/calendar");
+    await waitFor(`document.getElementById("view-calendar") !== null`, "calendar before logout");
+    await evaluate(
+      `window.holdLogoutPost = true; window.heldLogoutFails = false; window.holdStatusGet = true; window.releaseStatusGet = null; void 0`,
+    );
     await evaluate(`document.querySelector('button[aria-label="로그아웃"]').click()`);
+    await waitFor(`typeof window.releaseLogoutPost === "function"`, "successful logout POST held");
+    await evaluate(`window.location.hash = "#/sources"; void 0`);
+    await waitFor(`location.hash === "#/calendar"`, "hash restored during successful logout POST");
+    assert.equal(await evaluate(`document.querySelector('[role="alertdialog"]') === null`), true);
+    await evaluate("window.releaseLogoutPost(); window.releaseLogoutPost = null;");
     await waitFor(
       `typeof window.releaseStatusGet === "function"`,
       "status GET held after logout POST",
@@ -1229,6 +1306,11 @@ describe("composer Chromium keyboard regressions", () => {
     await waitFor(
       `document.querySelector(".auth-shell .auth-card") !== null`,
       "auth screen after logout",
+    );
+    assert.equal(
+      await evaluate(`document.querySelector('[role="alertdialog"]') === null`),
+      true,
+      "no stale leave dialog remains after logout",
     );
     assert.equal(
       await evaluate(`document.body.textContent?.includes("계정 상태를 확인하는 중") === false`),

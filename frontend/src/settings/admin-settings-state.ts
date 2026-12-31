@@ -48,7 +48,6 @@ export interface AdminSettingsSaveResult {
   readonly state: AdminSettingsState;
   readonly notice: string | null;
   readonly error: string | null;
-  readonly saving: false;
 }
 
 export async function saveAdminAllowSignup(
@@ -64,7 +63,6 @@ export async function saveAdminAllowSignup(
         ? "회원가입이 허용되었습니다."
         : "회원가입이 차단되었습니다. 기존 계정만 로그인할 수 있습니다.",
       error: null,
-      saving: false,
     };
   } catch (error) {
     return {
@@ -72,7 +70,6 @@ export async function saveAdminAllowSignup(
       notice: null,
       error:
         error instanceof AuthClientError ? error.message : "회원가입 설정을 저장하지 못했습니다.",
-      saving: false,
     };
   }
 }

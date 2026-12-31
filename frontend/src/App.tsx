@@ -200,8 +200,12 @@ export function App({
   const leaveFocusRef = useRef<HTMLElement | null>(null);
   const leaveConfirmedRef = useRef(false);
   const lastRouteRef = useRef(route);
+  const routeRef = useRef(route);
+  const loggingOutRef = useRef(false);
   const authActionBusyRef = useRef(false);
   const authActionBusy = loggingOut || reauthSubmitting;
+
+  routeRef.current = route;
 
   // Unsaved composer edits live only in the mounted Composer, so anything that
   // would unmount it asks first.
@@ -261,14 +265,19 @@ export function App({
 
   useEffect(() => {
     const onHashChange = () => {
+      if (loggingOutRef.current) {
+        window.history.replaceState(null, "", `#/${routeRef.current}`);
+        return;
+      }
       const next = routeFromHash(window.location.hash);
       if (next !== "composer" && composerDirtyRef.current) {
-        window.history.replaceState(null, "", "#/composer");
+        window.history.replaceState(null, "", `#/${routeRef.current}`);
         requestLeave(() => {
           window.location.hash = `#/${next}`;
         });
         return;
       }
+      routeRef.current = next;
       setRoute(next);
     };
     window.addEventListener("hashchange", onHashChange);
@@ -412,12 +421,16 @@ export function App({
   async function handleLogout(): Promise<void> {
     if (!beginAuthAction(authActionBusyRef)) return;
     bumpAuthEpoch();
+    loggingOutRef.current = true;
     setLoggingOut(true);
     setLogoutError(null);
     try {
       const outcome = await performLogout(authClient, () => {
         bumpAuthEpoch();
         composerDirtyRef.current = false;
+        leaveConfirmedRef.current = false;
+        leaveFocusRef.current = null;
+        setPendingLeave(null);
         setCurrentUser(null);
         setSessionExpired(false);
         setMobileMenuOpen(false);
@@ -440,6 +453,7 @@ export function App({
     } finally {
       setAuthLoading(false);
       endAuthAction(authActionBusyRef);
+      loggingOutRef.current = false;
       setLoggingOut(false);
     }
   }
