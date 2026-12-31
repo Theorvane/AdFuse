@@ -2211,7 +2211,7 @@ function parseQueueStudioData(value: unknown, workspaceId: string): QueueStudioD
   if (receipts.length !== attempts.length) return null;
   const attemptGroups = new Map<string, PublishAttempt[]>();
   for (const attempt of attempts) {
-    const key = `${attempt.targetId}|${attempt.targetRevision}|${attempt.bindingSha256}`;
+    const key = `${attempt.targetId}|${attempt.targetRevision}`;
     const group = attemptGroups.get(key);
     if (group === undefined) attemptGroups.set(key, [attempt]);
     else group.push(attempt);

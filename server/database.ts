@@ -6122,7 +6122,7 @@ function loadValidatedQueueData(db: DatabaseSync, workspaceId: WorkspaceId): Val
     }
     const attemptGroups = new Map<string, PublishAttempt[]>();
     for (const attempt of attempts) {
-      const key = `${attempt.targetId}|${attempt.targetRevision}|${attempt.bindingSha256}`;
+      const key = `${attempt.targetId}|${attempt.targetRevision}`;
       const group = attemptGroups.get(key);
       if (group === undefined) attemptGroups.set(key, [attempt]);
       else group.push(attempt);
@@ -6145,7 +6145,8 @@ function loadValidatedQueueData(db: DatabaseSync, workspaceId: WorkspaceId): Val
           attempt.channel !== reference.channel ||
           attempt.format !== reference.format ||
           attempt.title !== reference.title ||
-          attempt.account !== reference.account
+          attempt.account !== reference.account ||
+          attempt.bindingSha256 !== reference.bindingSha256
         ) {
           return {
             ok: false,

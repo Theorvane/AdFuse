@@ -490,6 +490,132 @@ describe("StudioClient publish queue reads", () => {
   });
 });
 
+describe("StudioClient queue target-revision chain grouping", () => {
+  it("accepts distinct revisions 2 and 4 and rejects duplicate initial claims on one revision across queue, analytics, and claim responses", async () => {
+    const fixture = setup();
+    fixture.setNow(DUE_AT);
+    const revisionTwo = fixture.target.target;
+    assert.equal(revisionTwo.revision, 2);
+    const claimedTwo = fixture.service.claimPublishTarget("growth", {
+      targetId: revisionTwo.id,
+      expectedRevision: revisionTwo.revision,
+      confirmedBindingSha256: revisionTwo.bindingSha256,
+      idempotencyKey: "idem_client_history_rev2",
+      simulatedOutcome: "failed",
+    });
+    assert.equal(claimedTwo.ok, true, claimedTwo.ok ? "" : claimedTwo.message);
+    if (!claimedTwo.ok) throw new Error("revision 2 claim failed");
+    const updated = fixture.service.saveTarget("growth", {
+      targetId: revisionTwo.id,
+      expectedRevision: revisionTwo.revision,
+      input: input(revisionTwo.artifactId, {
+        title: "Updated revision four target",
+        scheduledDate: "2027-01-03",
+        scheduledTime: "10:30",
+      }),
+    });
+    assert.equal(updated.ok, true, updated.ok ? "" : updated.message);
+    if (!updated.ok) throw new Error("target update failed");
+    assert.equal(updated.target.revision, 3);
+    const approvedFour = fixture.service.approveTarget("growth", {
+      targetId: updated.target.id,
+      expectedRevision: updated.target.revision,
+      confirmedBindingSha256: updated.target.bindingSha256,
+    });
+    assert.equal(approvedFour.ok, true, approvedFour.ok ? "" : approvedFour.message);
+    if (!approvedFour.ok) throw new Error("revision 4 approval failed");
+    assert.equal(approvedFour.target.revision, 4);
+    assert.notEqual(approvedFour.target.bindingSha256, revisionTwo.bindingSha256);
+    fixture.setNow("2027-01-03T05:00:00.000Z");
+    const claimedFour = fixture.service.claimPublishTarget("growth", {
+      targetId: approvedFour.target.id,
+      expectedRevision: approvedFour.target.revision,
+      confirmedBindingSha256: approvedFour.target.bindingSha256,
+      idempotencyKey: "idem_client_history_rev4",
+      simulatedOutcome: "failed",
+    });
+    assert.equal(claimedFour.ok, true, claimedFour.ok ? "" : claimedFour.message);
+    if (!claimedFour.ok) throw new Error("revision 4 claim failed");
+    assert.equal(claimedFour.attempts.length, 2);
+    assert.deepEqual(
+      claimedFour.attempts.map((attempt) => attempt.targetRevision).sort((a, b) => a - b),
+      [2, 4],
+    );
+    const data: QueueStudioData = {
+      attempts: claimedFour.attempts,
+      receipts: claimedFour.receipts,
+      events: claimedFour.events,
+      analytics: claimedFour.analytics,
+    };
+    const validQueue = await makeClient(responseFetch(() => ({ body: data })).fetch).getQueueStudio(
+      "growth",
+    );
+    assert.equal(validQueue.attempts.length, 2);
+    assert.notEqual(
+      validQueue.attempts.find((attempt) => attempt.targetRevision === 2)?.bindingSha256,
+      validQueue.attempts.find((attempt) => attempt.targetRevision === 4)?.bindingSha256,
+    );
+    const validAnalytics = await makeClient(
+      responseFetch(() => ({ body: data })).fetch,
+    ).getAnalyticsStudio("growth");
+    assert.equal(validAnalytics.attempts.length, 2);
+    assert.equal(validAnalytics.analytics.totalAttempts, 2);
+    const validClaimResponse: QueueMutationResponse = {
+      applied: claimedFour.applied,
+      attempt: claimedFour.attempt,
+      receipt: claimedFour.receipt,
+      attempts: claimedFour.attempts,
+      receipts: claimedFour.receipts,
+      events: claimedFour.events,
+      analytics: claimedFour.analytics,
+    };
+    const claimInput = {
+      targetId: approvedFour.target.id,
+      expectedRevision: approvedFour.target.revision,
+      confirmedBindingSha256: approvedFour.target.bindingSha256,
+      idempotencyKey: "idem_client_history_rev4",
+      simulatedOutcome: "failed" as const,
+    };
+    const validClaim = await makeClient(
+      responseFetch(() => ({ status: 201, body: validClaimResponse })).fetch,
+    ).claimPublishTarget("growth", claimInput);
+    assert.equal(validClaim.attempts.length, 2);
+
+    const tampered = clone(data);
+    const oldAttempt = must(tampered.attempts.find((attempt) => attempt.targetRevision === 2));
+    const oldReceipt = must(
+      tampered.receipts.find((receipt) => receipt.attemptId === oldAttempt.id),
+    );
+    const newAttempt = must(tampered.attempts.find((attempt) => attempt.targetRevision === 4));
+    assert.notEqual(oldAttempt.bindingSha256, newAttempt.bindingSha256);
+    oldAttempt.targetRevision = 4;
+    oldReceipt.targetRevision = 4;
+    await expectUnexpected(
+      makeClient(responseFetch(() => ({ body: tampered })).fetch).getQueueStudio("growth"),
+      "duplicate initial claims on revision 4 queue",
+    );
+    await expectUnexpected(
+      makeClient(responseFetch(() => ({ body: tampered })).fetch).getAnalyticsStudio("growth"),
+      "duplicate initial claims on revision 4 analytics",
+    );
+    const tamperedClaimResponse: QueueMutationResponse = {
+      applied: true,
+      attempt: must(tampered.attempts.find((attempt) => attempt.id === claimedFour.attempt.id)),
+      receipt: must(tampered.receipts.find((receipt) => receipt.id === claimedFour.receipt.id)),
+      attempts: tampered.attempts,
+      receipts: tampered.receipts,
+      events: tampered.events,
+      analytics: tampered.analytics,
+    };
+    await expectUnexpected(
+      makeClient(
+        responseFetch(() => ({ status: 201, body: tamperedClaimResponse })).fetch,
+      ).claimPublishTarget("growth", claimInput),
+      "duplicate initial claims on revision 4 claim response",
+    );
+  });
+});
+
 describe("StudioClient publish queue mutations", () => {
   it("validates local claim/retry/reconcile inputs before any fetch", async () => {
     const mock = responseFetch(() => ({ body: {} }));
