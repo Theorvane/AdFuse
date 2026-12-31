@@ -193,6 +193,21 @@ function createControlledClient(): ControlledCostClient {
       releases.push({ workspaceId, input, deferred });
       return deferred.promise;
     },
+    getTargetStudio() {
+      throw new Error("Target methods are not used in this flow test");
+    },
+    createTarget() {
+      throw new Error("Target methods are not used in this flow test");
+    },
+    saveTarget() {
+      throw new Error("Target methods are not used in this flow test");
+    },
+    approveTarget() {
+      throw new Error("Target methods are not used in this flow test");
+    },
+    revokeTarget() {
+      throw new Error("Target methods are not used in this flow test");
+    },
   };
   return {
     client,

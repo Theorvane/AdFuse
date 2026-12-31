@@ -1188,23 +1188,10 @@ describe("composer Chromium keyboard regressions", () => {
     );
     await waitFor(`document.querySelector(".source-card") !== null`, "sources loaded");
 
-    // Ledger timestamps stay separated from event bodies at mobile, tablet and desktop widths.
+    // Phase 7 Calendar renders without horizontal overflow at mobile, tablet and desktop widths.
     await viewport(390, 844);
     await go("#/calendar");
-    await waitFor(`document.querySelector("details.fold") !== null`, "calendar activity fold");
-    await evaluate(`(() => {
-        const details = Array.from(document.querySelectorAll("details.fold")).find((item) =>
-          item.querySelector("summary")?.textContent?.includes("활동 기록"),
-        );
-        if (!details) return false;
-        if (!details.open) details.querySelector("summary")?.click();
-        return details.open;
-      })()`);
-    await waitFor(
-      `Array.from(document.querySelectorAll("details.fold")).some((item) => item.open && item.querySelector("summary")?.textContent?.includes("활동 기록"))`,
-      "activity fold open",
-    );
-    await waitFor(`document.querySelectorAll(".event-item").length > 0`, "calendar ledger events");
+    await waitFor(`document.getElementById("view-calendar") !== null`, "calendar view");
     await sleep(150);
     for (const [width, height] of [
       [390, 844],
@@ -1213,21 +1200,10 @@ describe("composer Chromium keyboard regressions", () => {
     ] as const) {
       await viewport(width, height);
       await sleep(120);
-      const gaps = await evaluate(
-        `Array.from(document.querySelectorAll(".event-item")).map((item) => {
-            const time = item.querySelector(".event-time")?.getBoundingClientRect();
-            const body = item.querySelector(".event-body")?.getBoundingClientRect();
-            if (!time || !body) return null;
-            return { gap: body.left - time.right, overflow: document.documentElement.scrollWidth - innerWidth };
-          })`,
-      );
-      assert.ok(Array.isArray(gaps) && gaps.length > 0);
-      for (const gap of gaps as Array<{ readonly gap: number; readonly overflow: number } | null>) {
-        assert.ok(gap !== null);
-        if (gap === null) continue;
-        assert.ok(gap.gap >= 8, `ledger time separation at ${width}: ${gap.gap}`);
-        assert.ok(gap.overflow <= 0, `no horizontal overflow at ${width}`);
-      }
+      const overflow = (await evaluate(
+        `document.documentElement.scrollWidth - innerWidth`,
+      )) as number;
+      assert.ok(overflow <= 0, `no horizontal overflow at ${width}`);
     }
 
     // Deferred rejected admin signup toggle disables the switch while pending, then recovers.

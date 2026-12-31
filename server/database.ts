@@ -24,6 +24,7 @@ import {
   isBrandTone,
   isBudgetLedgerEntryId,
   isBudgetLedgerEntryType,
+  isCanonicalTargetCopy,
   isCostApprovalId,
   isCostApprovalStatus,
   isCostEstimateId,
@@ -32,10 +33,17 @@ import {
   isCostSpendKind,
   isDeliveryFormat,
   isHexColor,
+  isKstSlotAligned,
   isMediaAssetKind,
   isPositiveSafeRevision,
   isStoryboardSceneRole,
   isStoryChannel,
+  isTargetAccount,
+  isTargetApprovalId,
+  isTargetApprovalStatus,
+  isTargetId,
+  isTargetRevokeReason,
+  isTargetStatus,
   isVideoArtifactId,
   isVideoArtifactKind,
   isVideoArtifactMimeType,
@@ -44,8 +52,10 @@ import {
   isWorkspaceId,
   kstMonthBoundsFor,
   kstMonthKeyForIso,
+  kstScheduleFromUtc,
   MAX_VIDEO_ARTIFACT_BYTES,
   type MediaAsset,
+  type ReviewTarget,
   type ScheduleSlotMinutes,
   SOURCE_KINDS,
   type Source,
@@ -56,6 +66,13 @@ import {
   type StoryboardScene,
   type StoryboardValueProposition,
   type StoryChannelCopy,
+  TARGET_CAPTION_MAX_LENGTH,
+  TARGET_TITLE_MAX_LENGTH,
+  type TargetApproval,
+  type TargetInput,
+  type TargetRevokeReason,
+  type TargetStatus,
+  targetBindingSha256,
   truncateTextUnits,
   type VideoArtifact,
   type VideoJobSnapshot,
@@ -507,7 +524,77 @@ Step 3: Approve the exact creative and schedule before publishing.',
     `,
   },
   {
-    id: "007_auth_accounts_schema",
+    id: "007_target_review_scheduling_schema",
+    sql: `
+      CREATE TABLE review_targets (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        job_id TEXT NOT NULL REFERENCES video_render_jobs(id) ON DELETE RESTRICT,
+        job_revision INTEGER NOT NULL CHECK (job_revision >= 1),
+        draft_id TEXT NOT NULL,
+        draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+        brand_revision INTEGER NOT NULL CHECK (brand_revision >= 1),
+        artifact_id TEXT NOT NULL REFERENCES video_artifacts(id) ON DELETE RESTRICT,
+        media_sha256 TEXT NOT NULL CHECK (length(media_sha256) = 64),
+        media_byte_size INTEGER NOT NULL CHECK (media_byte_size > 0),
+        media_kind TEXT NOT NULL CHECK (
+          media_kind IN ('preview-frame', 'video-export', 'fallback-image')
+        ),
+        media_mime_type TEXT NOT NULL CHECK (
+          media_mime_type IN ('image/png', 'video/webm', 'video/mp4')
+        ),
+        media_filename TEXT NOT NULL,
+        format TEXT NOT NULL CHECK (format IN ('9:16', '16:9', '1:1', '4:5')),
+        channel TEXT NOT NULL CHECK (channel IN ('youtube', 'instagram', 'tiktok')),
+        account TEXT NOT NULL,
+        title TEXT NOT NULL,
+        caption TEXT NOT NULL,
+        scheduled_date TEXT NOT NULL,
+        scheduled_time TEXT NOT NULL,
+        scheduled_timezone TEXT NOT NULL CHECK (scheduled_timezone = 'Asia/Seoul'),
+        scheduled_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('draft', 'approved', 'revoked')),
+        binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64),
+        approval_id TEXT,
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        approved_at TEXT,
+        revoked_at TEXT,
+        revoked_reason TEXT CHECK (
+          revoked_reason IS NULL OR revoked_reason IN ('changed', 'channel-disconnected', 'manual')
+        ),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX review_targets_workspace_updated_idx
+        ON review_targets (workspace_id, updated_at DESC, id ASC);
+
+      CREATE INDEX review_targets_slot_idx
+        ON review_targets (workspace_id, channel, scheduled_at, status);
+
+      CREATE TABLE target_approvals (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        target_id TEXT NOT NULL REFERENCES review_targets(id) ON DELETE RESTRICT,
+        target_revision INTEGER NOT NULL CHECK (target_revision >= 1),
+        binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64),
+        status TEXT NOT NULL CHECK (status IN ('approved', 'revoked')),
+        revoke_reason TEXT CHECK (
+          revoke_reason IS NULL OR revoke_reason IN ('changed', 'channel-disconnected', 'manual')
+        ),
+        approved_at TEXT NOT NULL,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (target_id, target_revision)
+      );
+
+      CREATE INDEX target_approvals_workspace_created_idx
+        ON target_approvals (workspace_id, created_at DESC, id ASC);
+    `,
+  },
+  {
+    id: "008_auth_accounts_schema",
     sql: `
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
@@ -888,28 +975,88 @@ export function updateStudioWorkspaceSettings(
   db: DatabaseSync,
   update: StudioWorkspaceSettingsUpdate,
 ): WorkspaceSettings | null {
-  const result = db
-    .prepare(
-      `UPDATE workspace_settings
-       SET default_formats_json = ?, schedule_timezone = ?, schedule_slot_minutes = ?,
-           youtube = ?, instagram = ?, tiktok = ?, monthly_budget_krw = ?,
-           external_hosting = 0, revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ? AND revision = ?`,
-    )
-    .run(
-      JSON.stringify(update.input.defaultFormats),
-      update.input.scheduleTimezone,
-      update.input.scheduleSlotMinutes,
-      update.input.connections.youtube ? 1 : 0,
-      update.input.connections.instagram ? 1 : 0,
-      update.input.connections.tiktok ? 1 : 0,
-      update.input.monthlyBudgetKrw,
-      update.updatedAt,
-      update.workspaceId,
-      update.expectedRevision,
-    );
-  if (Number(result.changes) !== 1) return null;
-  return getStudioWorkspaceSettings(db, update.workspaceId);
+  const schemaStatus = targetSchemaStatus(db);
+  if (schemaStatus === "damaged") return null;
+  if (schemaStatus === "absent") {
+    const result = db
+      .prepare(
+        `UPDATE workspace_settings
+         SET default_formats_json = ?, schedule_timezone = ?, schedule_slot_minutes = ?,
+             youtube = ?, instagram = ?, tiktok = ?, monthly_budget_krw = ?,
+             external_hosting = 0, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND revision = ?`,
+      )
+      .run(
+        JSON.stringify(update.input.defaultFormats),
+        update.input.scheduleTimezone,
+        update.input.scheduleSlotMinutes,
+        update.input.connections.youtube ? 1 : 0,
+        update.input.connections.instagram ? 1 : 0,
+        update.input.connections.tiktok ? 1 : 0,
+        update.input.monthlyBudgetKrw,
+        update.updatedAt,
+        update.workspaceId,
+        update.expectedRevision,
+      );
+    if (Number(result.changes) !== 1) return null;
+    return getStudioWorkspaceSettings(db, update.workspaceId);
+  }
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return null;
+  }
+  try {
+    if (targetSchemaStatus(db) !== "valid") {
+      db.exec("ROLLBACK");
+      return null;
+    }
+    const data = loadValidatedTargetData(db, update.workspaceId);
+    if (!data.ok) {
+      db.exec("ROLLBACK");
+      return null;
+    }
+    const result = db
+      .prepare(
+        `UPDATE workspace_settings
+         SET default_formats_json = ?, schedule_timezone = ?, schedule_slot_minutes = ?,
+             youtube = ?, instagram = ?, tiktok = ?, monthly_budget_krw = ?,
+             external_hosting = 0, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND revision = ?`,
+      )
+      .run(
+        JSON.stringify(update.input.defaultFormats),
+        update.input.scheduleTimezone,
+        update.input.scheduleSlotMinutes,
+        update.input.connections.youtube ? 1 : 0,
+        update.input.connections.instagram ? 1 : 0,
+        update.input.connections.tiktok ? 1 : 0,
+        update.input.monthlyBudgetKrw,
+        update.updatedAt,
+        update.workspaceId,
+        update.expectedRevision,
+      );
+    if (Number(result.changes) !== 1) {
+      db.exec("ROLLBACK");
+      return null;
+    }
+    if (data.targets.some((target) => target.status === "approved")) {
+      if (!revokeDisconnectedTargetsAfterSettings(db, update.workspaceId, data, update.updatedAt)) {
+        db.exec("ROLLBACK");
+        return null;
+      }
+    }
+    const stored = getStudioWorkspaceSettings(db, update.workspaceId);
+    db.exec("COMMIT");
+    return stored;
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return null;
+  }
 }
 
 export interface StudioConfigReset {
@@ -925,8 +1072,80 @@ export function resetStudioWorkspaceConfig(
 ): { readonly brandKit: BrandKit; readonly settings: WorkspaceSettings } | null {
   const brandInput = DEFAULT_BRANDS[reset.workspaceId];
   const settingsInput = DEFAULT_SETTINGS_INPUT;
-  db.exec("BEGIN IMMEDIATE");
+  const schemaStatus = targetSchemaStatus(db);
+  if (schemaStatus === "damaged") return null;
+  if (schemaStatus === "absent") {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const brandResult = db
+        .prepare(
+          `UPDATE brand_kits
+           SET preset = ?, name = ?, accent = ?, ink = ?, paper = ?, tone = ?,
+               media_assets_json = ?, revision = revision + 1, updated_at = ?
+           WHERE workspace_id = ? AND revision = ?`,
+        )
+        .run(
+          defaultBrandPreset(brandInput),
+          brandInput.name,
+          brandInput.accent,
+          brandInput.ink,
+          brandInput.paper,
+          brandInput.tone,
+          JSON.stringify(brandInput.mediaAssets),
+          reset.updatedAt,
+          reset.workspaceId,
+          reset.expectedBrandRevision,
+        );
+      const settingsResult = db
+        .prepare(
+          `UPDATE workspace_settings
+           SET default_formats_json = ?, schedule_timezone = ?, schedule_slot_minutes = ?,
+               youtube = ?, instagram = ?, tiktok = ?, monthly_budget_krw = ?,
+               external_hosting = 0, revision = revision + 1, updated_at = ?
+           WHERE workspace_id = ? AND revision = ?`,
+        )
+        .run(
+          JSON.stringify(settingsInput.defaultFormats),
+          settingsInput.scheduleTimezone,
+          settingsInput.scheduleSlotMinutes,
+          settingsInput.connections.youtube ? 1 : 0,
+          settingsInput.connections.instagram ? 1 : 0,
+          settingsInput.connections.tiktok ? 1 : 0,
+          settingsInput.monthlyBudgetKrw,
+          reset.updatedAt,
+          reset.workspaceId,
+          reset.expectedSettingsRevision,
+        );
+      if (Number(brandResult.changes) !== 1 || Number(settingsResult.changes) !== 1) {
+        db.exec("ROLLBACK");
+        return null;
+      }
+      const result = {
+        brandKit: getStudioBrandKit(db, reset.workspaceId),
+        settings: getStudioWorkspaceSettings(db, reset.workspaceId),
+      };
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return null;
+  }
+  try {
+    if (targetSchemaStatus(db) !== "valid") {
+      db.exec("ROLLBACK");
+      return null;
+    }
+    const data = loadValidatedTargetData(db, reset.workspaceId);
+    if (!data.ok) {
+      db.exec("ROLLBACK");
+      return null;
+    }
     const brandResult = db
       .prepare(
         `UPDATE brand_kits
@@ -970,15 +1189,27 @@ export function resetStudioWorkspaceConfig(
       db.exec("ROLLBACK");
       return null;
     }
+    for (const target of data.targets) {
+      if (target.status !== "approved") continue;
+      const reason = settingsInput.connections[target.channel] ? "changed" : "channel-disconnected";
+      if (!revokeStoredTarget(db, target, reason, reset.updatedAt)) {
+        db.exec("ROLLBACK");
+        return null;
+      }
+    }
     const result = {
       brandKit: getStudioBrandKit(db, reset.workspaceId),
       settings: getStudioWorkspaceSettings(db, reset.workspaceId),
     };
     db.exec("COMMIT");
     return result;
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return null;
   }
 }
 
@@ -1782,6 +2013,21 @@ export function listStudioVideoRenderJobs(
     )
     .all(workspaceId) as unknown as VideoRenderJobRow[];
   return rows.map((row) => rowToVideoRenderJob(row, currentBrandRevision));
+}
+
+export function getStudioVideoArtifact(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  artifactId: string,
+): VideoArtifact | null {
+  const row = db
+    .prepare(
+      `SELECT ${VIDEO_ARTIFACT_COLUMNS}
+       FROM video_artifacts
+       WHERE workspace_id = ? AND id = ?`,
+    )
+    .get(workspaceId, artifactId) as unknown as VideoArtifactRow | undefined;
+  return row === undefined ? null : rowToVideoArtifact(row);
 }
 
 export function listStudioVideoArtifacts(
@@ -3113,5 +3359,1925 @@ export function releaseStudioCostApproval(
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
+  }
+}
+
+/* ---------- Phase 7: target review and scheduling ---------- */
+
+interface TargetRow {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly job_id: string;
+  readonly job_revision: number;
+  readonly draft_id: string;
+  readonly draft_revision: number;
+  readonly brand_revision: number;
+  readonly artifact_id: string;
+  readonly media_sha256: string;
+  readonly media_byte_size: number;
+  readonly media_kind: string;
+  readonly media_mime_type: string;
+  readonly media_filename: string;
+  readonly format: string;
+  readonly channel: string;
+  readonly account: string;
+  readonly title: string;
+  readonly caption: string;
+  readonly scheduled_date: string;
+  readonly scheduled_time: string;
+  readonly scheduled_timezone: string;
+  readonly scheduled_at: string;
+  readonly status: string;
+  readonly binding_sha256: string;
+  readonly approval_id: string | null;
+  readonly revision: number;
+  readonly approved_at: string | null;
+  readonly revoked_at: string | null;
+  readonly revoked_reason: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface TargetApprovalRow {
+  readonly id: string;
+  readonly workspace_id: string;
+  readonly target_id: string;
+  readonly target_revision: number;
+  readonly binding_sha256: string;
+  readonly status: string;
+  readonly revoke_reason: string | null;
+  readonly approved_at: string;
+  readonly revoked_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+const TARGET_COLUMNS = `
+  id, workspace_id, job_id, job_revision, draft_id, draft_revision, brand_revision,
+  artifact_id, media_sha256, media_byte_size, media_kind, media_mime_type, media_filename,
+  format, channel, account, title, caption, scheduled_date, scheduled_time,
+  scheduled_timezone, scheduled_at, status, binding_sha256, approval_id, revision,
+  approved_at, revoked_at, revoked_reason, created_at, updated_at
+`;
+
+const TARGET_APPROVAL_COLUMNS = `
+  id, workspace_id, target_id, target_revision, binding_sha256, status,
+  revoke_reason, approved_at, revoked_at, created_at, updated_at
+`;
+
+function isStoredResourceId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    value === value.trim() &&
+    !Array.from(value).some((character) => {
+      const code = character.charCodeAt(0);
+      return code < 32 || code === 127;
+    })
+  );
+}
+
+const REVIEW_TARGET_SCHEMA_COLUMNS = [
+  ["id", "TEXT", 0, 1],
+  ["workspace_id", "TEXT", 1, 0],
+  ["job_id", "TEXT", 1, 0],
+  ["job_revision", "INTEGER", 1, 0],
+  ["draft_id", "TEXT", 1, 0],
+  ["draft_revision", "INTEGER", 1, 0],
+  ["brand_revision", "INTEGER", 1, 0],
+  ["artifact_id", "TEXT", 1, 0],
+  ["media_sha256", "TEXT", 1, 0],
+  ["media_byte_size", "INTEGER", 1, 0],
+  ["media_kind", "TEXT", 1, 0],
+  ["media_mime_type", "TEXT", 1, 0],
+  ["media_filename", "TEXT", 1, 0],
+  ["format", "TEXT", 1, 0],
+  ["channel", "TEXT", 1, 0],
+  ["account", "TEXT", 1, 0],
+  ["title", "TEXT", 1, 0],
+  ["caption", "TEXT", 1, 0],
+  ["scheduled_date", "TEXT", 1, 0],
+  ["scheduled_time", "TEXT", 1, 0],
+  ["scheduled_timezone", "TEXT", 1, 0],
+  ["scheduled_at", "TEXT", 1, 0],
+  ["status", "TEXT", 1, 0],
+  ["binding_sha256", "TEXT", 1, 0],
+  ["approval_id", "TEXT", 0, 0],
+  ["revision", "INTEGER", 1, 0],
+  ["approved_at", "TEXT", 0, 0],
+  ["revoked_at", "TEXT", 0, 0],
+  ["revoked_reason", "TEXT", 0, 0],
+  ["created_at", "TEXT", 1, 0],
+  ["updated_at", "TEXT", 1, 0],
+] as const;
+
+const TARGET_APPROVAL_SCHEMA_COLUMNS = [
+  ["id", "TEXT", 0, 1],
+  ["workspace_id", "TEXT", 1, 0],
+  ["target_id", "TEXT", 1, 0],
+  ["target_revision", "INTEGER", 1, 0],
+  ["binding_sha256", "TEXT", 1, 0],
+  ["status", "TEXT", 1, 0],
+  ["revoke_reason", "TEXT", 0, 0],
+  ["approved_at", "TEXT", 1, 0],
+  ["revoked_at", "TEXT", 0, 0],
+  ["created_at", "TEXT", 1, 0],
+  ["updated_at", "TEXT", 1, 0],
+] as const;
+
+type TableInfoRow = {
+  readonly name?: string;
+  readonly type?: string;
+  readonly notnull?: number;
+  readonly pk?: number;
+};
+
+function targetTableColumnsMatch(
+  db: DatabaseSync,
+  table: string,
+  expected: readonly (readonly [string, string, number, number])[],
+): boolean {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as TableInfoRow[];
+  if (rows.length !== expected.length) return false;
+  for (const [index, row] of rows.entries()) {
+    const want = expected[index];
+    if (
+      want === undefined ||
+      row.name !== want[0] ||
+      String(row.type ?? "").toUpperCase() !== want[1] ||
+      Number(row.notnull ?? 0) !== want[2] ||
+      Number(row.pk ?? 0) !== want[3]
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+type ExpectedIndexColumn = { readonly name: string; readonly desc: boolean };
+
+interface ExpectedIndexSpec {
+  readonly name: string;
+  readonly sql: string;
+  readonly unique: boolean;
+  readonly partial: boolean;
+  readonly columns: readonly ExpectedIndexColumn[];
+}
+
+const EXPECTED_REVIEW_TARGETS_TABLE_SQL =
+  "CREATE TABLE review_targets ( id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, job_id TEXT NOT NULL REFERENCES video_render_jobs(id) ON DELETE RESTRICT, job_revision INTEGER NOT NULL CHECK (job_revision >= 1), draft_id TEXT NOT NULL, draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1), brand_revision INTEGER NOT NULL CHECK (brand_revision >= 1), artifact_id TEXT NOT NULL REFERENCES video_artifacts(id) ON DELETE RESTRICT, media_sha256 TEXT NOT NULL CHECK (length(media_sha256) = 64), media_byte_size INTEGER NOT NULL CHECK (media_byte_size > 0), media_kind TEXT NOT NULL CHECK ( media_kind IN ('preview-frame', 'video-export', 'fallback-image') ), media_mime_type TEXT NOT NULL CHECK ( media_mime_type IN ('image/png', 'video/webm', 'video/mp4') ), media_filename TEXT NOT NULL, format TEXT NOT NULL CHECK (format IN ('9:16', '16:9', '1:1', '4:5')), channel TEXT NOT NULL CHECK (channel IN ('youtube', 'instagram', 'tiktok')), account TEXT NOT NULL, title TEXT NOT NULL, caption TEXT NOT NULL, scheduled_date TEXT NOT NULL, scheduled_time TEXT NOT NULL, scheduled_timezone TEXT NOT NULL CHECK (scheduled_timezone = 'Asia/Seoul'), scheduled_at TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('draft', 'approved', 'revoked')), binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64), approval_id TEXT, revision INTEGER NOT NULL CHECK (revision >= 1), approved_at TEXT, revoked_at TEXT, revoked_reason TEXT CHECK ( revoked_reason IS NULL OR revoked_reason IN ('changed', 'channel-disconnected', 'manual') ), created_at TEXT NOT NULL, updated_at TEXT NOT NULL )";
+
+const EXPECTED_TARGET_APPROVALS_TABLE_SQL =
+  "CREATE TABLE target_approvals ( id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, target_id TEXT NOT NULL REFERENCES review_targets(id) ON DELETE RESTRICT, target_revision INTEGER NOT NULL CHECK (target_revision >= 1), binding_sha256 TEXT NOT NULL CHECK (length(binding_sha256) = 64), status TEXT NOT NULL CHECK (status IN ('approved', 'revoked')), revoke_reason TEXT CHECK ( revoke_reason IS NULL OR revoke_reason IN ('changed', 'channel-disconnected', 'manual') ), approved_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (target_id, target_revision) )";
+
+const EXPECTED_REVIEW_TARGETS_INDEXES: readonly ExpectedIndexSpec[] = [
+  {
+    name: "review_targets_workspace_updated_idx",
+    sql: "CREATE INDEX review_targets_workspace_updated_idx ON review_targets (workspace_id, updated_at DESC, id ASC)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "updated_at", desc: true },
+      { name: "id", desc: false },
+    ],
+  },
+  {
+    name: "review_targets_slot_idx",
+    sql: "CREATE INDEX review_targets_slot_idx ON review_targets (workspace_id, channel, scheduled_at, status)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "channel", desc: false },
+      { name: "scheduled_at", desc: false },
+      { name: "status", desc: false },
+    ],
+  },
+];
+
+const EXPECTED_TARGET_APPROVAL_INDEXES: readonly ExpectedIndexSpec[] = [
+  {
+    name: "target_approvals_workspace_created_idx",
+    sql: "CREATE INDEX target_approvals_workspace_created_idx ON target_approvals (workspace_id, created_at DESC, id ASC)",
+    unique: false,
+    partial: false,
+    columns: [
+      { name: "workspace_id", desc: false },
+      { name: "created_at", desc: true },
+      { name: "id", desc: false },
+    ],
+  },
+];
+
+function targetTableHasIndex(
+  db: DatabaseSync,
+  table: string,
+  options: {
+    readonly name?: string;
+    readonly unique?: boolean;
+    readonly partial?: boolean;
+    readonly columns?: readonly ExpectedIndexColumn[];
+  },
+): boolean {
+  const indexes = db.prepare(`PRAGMA index_list(${table})`).all() as unknown as {
+    readonly name?: string;
+    readonly unique?: number;
+    readonly partial?: number;
+  }[];
+  for (const index of indexes) {
+    if (typeof index.name !== "string") continue;
+    if (options.name !== undefined && index.name !== options.name) continue;
+    if (options.unique !== undefined && Number(index.unique ?? 0) !== (options.unique ? 1 : 0)) {
+      continue;
+    }
+    if (options.partial !== undefined && Number(index.partial ?? 0) !== (options.partial ? 1 : 0)) {
+      continue;
+    }
+    if (options.columns !== undefined) {
+      const expectedColumns = options.columns;
+      const info = db.prepare(`PRAGMA index_xinfo(${index.name})`).all() as unknown as {
+        readonly seqno?: number;
+        readonly name?: string | null;
+        readonly desc?: number;
+        readonly coll?: string;
+        readonly key?: number;
+      }[];
+      const keyColumns = info
+        .filter((column) => Number(column.key ?? 0) === 1)
+        .sort((left, right) => Number(left.seqno ?? 0) - Number(right.seqno ?? 0));
+      if (
+        keyColumns.length !== expectedColumns.length ||
+        keyColumns.some(
+          (column, position) =>
+            column.name !== expectedColumns[position]?.name ||
+            Number(column.desc ?? 0) !== (expectedColumns[position]?.desc ? 1 : 0) ||
+            String(column.coll ?? "").toUpperCase() !== "BINARY",
+        )
+      ) {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function targetExplicitIndexesMatch(
+  db: DatabaseSync,
+  table: string,
+  expected: readonly ExpectedIndexSpec[],
+): boolean {
+  const rows = db
+    .prepare(
+      "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL ORDER BY name",
+    )
+    .all(table) as unknown as { readonly name?: string; readonly sql?: string }[];
+  if (rows.length !== expected.length) return false;
+  const expectedByName = new Map(expected.map((spec) => [spec.name, spec]));
+  for (const row of rows) {
+    if (typeof row.name !== "string" || typeof row.sql !== "string") return false;
+    const spec = expectedByName.get(row.name);
+    if (spec === undefined || normalizedSchemaSql(row.sql) !== normalizedSchemaSql(spec.sql)) {
+      return false;
+    }
+  }
+  return expected.every((spec) =>
+    targetTableHasIndex(db, table, {
+      name: spec.name,
+      unique: spec.unique,
+      partial: spec.partial,
+      columns: spec.columns,
+    }),
+  );
+}
+
+function targetTableForeignKeysMatch(
+  db: DatabaseSync,
+  table: string,
+  expected: readonly {
+    readonly from: string;
+    readonly table: string;
+    readonly to: string;
+    readonly onDelete: string;
+    readonly onUpdate: string;
+  }[],
+): boolean {
+  const rows = db.prepare(`PRAGMA foreign_key_list(${table})`).all() as unknown as {
+    readonly table?: string;
+    readonly from?: string;
+    readonly to?: string;
+    readonly on_delete?: string;
+    readonly on_update?: string;
+  }[];
+  if (rows.length !== expected.length) return false;
+  for (const want of expected) {
+    const found = rows.some(
+      (row) =>
+        row.from === want.from &&
+        row.table === want.table &&
+        row.to === want.to &&
+        row.on_delete === want.onDelete &&
+        row.on_update === want.onUpdate,
+    );
+    if (!found) return false;
+  }
+  return true;
+}
+
+function normalizedSchemaSql(sql: string): string {
+  return sql.trim().replace(/\s+/g, " ");
+}
+
+function reviewTargetsSchemaIsExpected(db: DatabaseSync, sql: string): boolean {
+  if (!targetTableColumnsMatch(db, "review_targets", REVIEW_TARGET_SCHEMA_COLUMNS)) {
+    return false;
+  }
+  if (
+    !targetTableForeignKeysMatch(db, "review_targets", [
+      {
+        from: "workspace_id",
+        table: "workspaces",
+        to: "id",
+        onDelete: "CASCADE",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "job_id",
+        table: "video_render_jobs",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "artifact_id",
+        table: "video_artifacts",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
+    ])
+  ) {
+    return false;
+  }
+  if (!targetExplicitIndexesMatch(db, "review_targets", EXPECTED_REVIEW_TARGETS_INDEXES)) {
+    return false;
+  }
+  return normalizedSchemaSql(sql) === EXPECTED_REVIEW_TARGETS_TABLE_SQL;
+}
+
+function targetApprovalsSchemaIsExpected(db: DatabaseSync, sql: string): boolean {
+  if (!targetTableColumnsMatch(db, "target_approvals", TARGET_APPROVAL_SCHEMA_COLUMNS)) {
+    return false;
+  }
+  if (
+    !targetTableForeignKeysMatch(db, "target_approvals", [
+      {
+        from: "workspace_id",
+        table: "workspaces",
+        to: "id",
+        onDelete: "CASCADE",
+        onUpdate: "NO ACTION",
+      },
+      {
+        from: "target_id",
+        table: "review_targets",
+        to: "id",
+        onDelete: "RESTRICT",
+        onUpdate: "NO ACTION",
+      },
+    ])
+  ) {
+    return false;
+  }
+  if (
+    !targetExplicitIndexesMatch(db, "target_approvals", EXPECTED_TARGET_APPROVAL_INDEXES) ||
+    !targetTableHasIndex(db, "target_approvals", {
+      unique: true,
+      partial: false,
+      columns: [
+        { name: "target_id", desc: false },
+        { name: "target_revision", desc: false },
+      ],
+    })
+  ) {
+    return false;
+  }
+  return normalizedSchemaSql(sql) === EXPECTED_TARGET_APPROVALS_TABLE_SQL;
+}
+
+type TargetSchemaStatus = "absent" | "valid" | "damaged";
+
+function targetSchemaStatus(db: DatabaseSync): TargetSchemaStatus {
+  try {
+    const migrationTableExists =
+      db
+        .prepare(
+          "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+        )
+        .get() !== undefined;
+    const migration007Applied =
+      migrationTableExists &&
+      db
+        .prepare("SELECT 1 AS present FROM schema_migrations WHERE id = ?")
+        .get("007_target_review_scheduling_schema") !== undefined;
+    const reviewTargets = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'review_targets'")
+      .get() as unknown as { readonly sql?: string } | undefined;
+    const targetApprovals = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'target_approvals'")
+      .get() as unknown as { readonly sql?: string } | undefined;
+    if (!migration007Applied) {
+      return reviewTargets === undefined && targetApprovals === undefined ? "absent" : "damaged";
+    }
+    if (
+      reviewTargets === undefined ||
+      targetApprovals === undefined ||
+      typeof reviewTargets.sql !== "string" ||
+      typeof targetApprovals.sql !== "string"
+    ) {
+      return "damaged";
+    }
+    if (
+      !reviewTargetsSchemaIsExpected(db, reviewTargets.sql) ||
+      !targetApprovalsSchemaIsExpected(db, targetApprovals.sql)
+    ) {
+      return "damaged";
+    }
+    return "valid";
+  } catch {
+    return "damaged";
+  }
+}
+
+function rowToReviewTarget(row: TargetRow): ReviewTarget | null {
+  if (
+    !isTargetId(row.id) ||
+    !isWorkspaceId(row.workspace_id) ||
+    !isVideoJobId(row.job_id) ||
+    !isPositiveSafeRevision(row.job_revision) ||
+    !isStoredResourceId(row.draft_id) ||
+    !isPositiveSafeRevision(row.draft_revision) ||
+    !isPositiveSafeRevision(row.brand_revision) ||
+    !isVideoArtifactId(row.artifact_id) ||
+    typeof row.media_sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(row.media_sha256) ||
+    !Number.isSafeInteger(row.media_byte_size) ||
+    row.media_byte_size <= 0 ||
+    !isVideoArtifactKind(row.media_kind) ||
+    !isVideoArtifactMimeType(row.media_mime_type) ||
+    !isCanonicalTargetCopy(row.media_filename, 160) ||
+    !isDeliveryFormat(row.format) ||
+    !isStoryChannel(row.channel) ||
+    !isTargetAccount(row.account) ||
+    !isCanonicalTargetCopy(row.title, TARGET_TITLE_MAX_LENGTH) ||
+    !isCanonicalTargetCopy(row.caption, TARGET_CAPTION_MAX_LENGTH) ||
+    !isTargetStatus(row.status) ||
+    typeof row.binding_sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(row.binding_sha256) ||
+    !isPositiveSafeRevision(row.revision) ||
+    !isCanonicalIsoTimestamp(row.created_at) ||
+    !isCanonicalIsoTimestamp(row.updated_at) ||
+    (row.approval_id !== null && !isTargetApprovalId(row.approval_id)) ||
+    (row.approved_at !== null && !isCanonicalIsoTimestamp(row.approved_at)) ||
+    (row.revoked_at !== null && !isCanonicalIsoTimestamp(row.revoked_at)) ||
+    (row.revoked_reason !== null && !isTargetRevokeReason(row.revoked_reason))
+  ) {
+    return null;
+  }
+  if (
+    !isCanonicalTargetCopy(row.scheduled_date, 10) ||
+    !isCanonicalTargetCopy(row.scheduled_time, 5) ||
+    row.scheduled_timezone !== "Asia/Seoul" ||
+    !isCanonicalIsoTimestamp(row.scheduled_at)
+  ) {
+    return null;
+  }
+  if (!isValidArtifactFilenameFor(row.media_filename, row.media_kind, row.media_mime_type)) {
+    return null;
+  }
+  const schedule = kstScheduleFromUtc(row.scheduled_at);
+  if (
+    schedule === null ||
+    schedule.scheduledDate !== row.scheduled_date ||
+    schedule.scheduledTime !== row.scheduled_time ||
+    !isKstSlotAligned(row.scheduled_time, 15)
+  ) {
+    return null;
+  }
+  if (Date.parse(row.updated_at) < Date.parse(row.created_at)) return null;
+  if (row.media_filename !== row.media_filename.trim() || row.media_filename.length === 0)
+    return null;
+  if (!isStoredResourceId(row.draft_id)) return null;
+  const target: ReviewTarget = {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    jobId: row.job_id,
+    jobRevision: row.job_revision,
+    draftId: row.draft_id,
+    draftRevision: row.draft_revision,
+    brandRevision: row.brand_revision,
+    artifactId: row.artifact_id,
+    mediaSha256: row.media_sha256,
+    mediaByteSize: row.media_byte_size,
+    mediaKind: row.media_kind,
+    mediaMimeType: row.media_mime_type,
+    mediaFilename: row.media_filename,
+    format: row.format,
+    channel: row.channel,
+    account: row.account,
+    title: row.title,
+    caption: row.caption,
+    scheduledDate: row.scheduled_date,
+    scheduledTime: row.scheduled_time,
+    scheduledTimezone: "Asia/Seoul",
+    scheduledAt: row.scheduled_at,
+    status: row.status,
+    bindingSha256: row.binding_sha256,
+    approvalId: row.approval_id,
+    revision: row.revision,
+    approvedAt: row.approved_at,
+    revokedAt: row.revoked_at,
+    revokedReason: row.revoked_reason,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+  if (targetBindingSha256(target) !== target.bindingSha256) return null;
+  if (target.status === "draft") {
+    if (
+      target.approvalId !== null ||
+      target.approvedAt !== null ||
+      target.revokedAt !== null ||
+      target.revokedReason !== null
+    ) {
+      return null;
+    }
+  } else if (target.status === "approved") {
+    if (
+      target.approvalId === null ||
+      target.approvedAt === null ||
+      target.revokedAt !== null ||
+      target.revokedReason !== null ||
+      target.updatedAt !== target.approvedAt ||
+      target.revision < 2
+    ) {
+      return null;
+    }
+  } else if (target.approvalId === null) {
+    if (
+      target.approvedAt !== null ||
+      target.revokedAt === null ||
+      target.revokedReason === null ||
+      target.updatedAt !== target.revokedAt ||
+      target.revision < 2 ||
+      Date.parse(target.revokedAt) < Date.parse(target.createdAt)
+    ) {
+      return null;
+    }
+  } else if (
+    target.approvedAt === null ||
+    target.revokedAt === null ||
+    target.revokedReason === null ||
+    target.revision < 3
+  ) {
+    return null;
+  }
+  return target;
+}
+
+function rowToTargetApproval(row: TargetApprovalRow): TargetApproval | null {
+  if (
+    !isTargetApprovalId(row.id) ||
+    !isWorkspaceId(row.workspace_id) ||
+    !isTargetId(row.target_id) ||
+    !isPositiveSafeRevision(row.target_revision) ||
+    row.target_revision < 2 ||
+    typeof row.binding_sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(row.binding_sha256) ||
+    !isTargetApprovalStatus(row.status) ||
+    (row.revoke_reason !== null && !isTargetRevokeReason(row.revoke_reason)) ||
+    !isCanonicalIsoTimestamp(row.approved_at) ||
+    !isCanonicalIsoTimestamp(row.created_at) ||
+    !isCanonicalIsoTimestamp(row.updated_at) ||
+    (row.revoked_at !== null && !isCanonicalIsoTimestamp(row.revoked_at))
+  ) {
+    return null;
+  }
+  if (row.created_at !== row.approved_at) return null;
+  if (row.status === "approved") {
+    if (
+      row.revoked_at !== null ||
+      row.revoke_reason !== null ||
+      row.updated_at !== row.approved_at
+    ) {
+      return null;
+    }
+  } else if (
+    row.revoked_at === null ||
+    row.revoke_reason === null ||
+    row.updated_at !== row.revoked_at ||
+    Date.parse(row.revoked_at) < Date.parse(row.approved_at)
+  ) {
+    return null;
+  }
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    targetId: row.target_id,
+    targetRevision: row.target_revision,
+    bindingSha256: row.binding_sha256,
+    status: row.status,
+    revokeReason: row.revoke_reason,
+    approvedAt: row.approved_at,
+    revokedAt: row.revoked_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function artifactBlobIntegrityOk(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  artifact: VideoArtifact,
+): boolean {
+  const row = db
+    .prepare(
+      "SELECT byte_size, bytes FROM video_artifact_blobs WHERE workspace_id = ? AND sha256 = ?",
+    )
+    .get(workspaceId, artifact.sha256) as unknown as
+    | { readonly byte_size?: number; readonly bytes?: Uint8Array }
+    | undefined;
+  if (row === undefined || !(row.bytes instanceof Uint8Array)) return false;
+  if (!Number.isSafeInteger(row.byte_size) || Number(row.byte_size) !== row.bytes.byteLength) {
+    return false;
+  }
+  if (row.bytes.byteLength !== artifact.byteSize) return false;
+  const digest = createHash("sha256").update(row.bytes).digest("hex");
+  return digest === artifact.sha256;
+}
+
+type ValidatedTargetData =
+  | {
+      readonly ok: true;
+      readonly targets: ReviewTarget[];
+      readonly approvals: TargetApproval[];
+      readonly targetsById: Map<string, ReviewTarget>;
+      readonly approvalsById: Map<string, TargetApproval>;
+    }
+  | { readonly ok: false; readonly code: "conflict"; readonly message: string };
+
+function loadValidatedTargetData(db: DatabaseSync, workspaceId: WorkspaceId): ValidatedTargetData {
+  try {
+    if (targetSchemaStatus(db) !== "valid") {
+      return {
+        ok: false,
+        code: "conflict",
+        message:
+          "Target review schema failed integrity validation for the target workspace. Reload and try again.",
+      };
+    }
+    const targetRows = db
+      .prepare(
+        `SELECT ${TARGET_COLUMNS} FROM review_targets WHERE workspace_id = ? ORDER BY created_at DESC, id ASC`,
+      )
+      .all(workspaceId) as unknown as TargetRow[];
+    const approvalRows = db
+      .prepare(
+        `SELECT ${TARGET_APPROVAL_COLUMNS} FROM target_approvals WHERE workspace_id = ? ORDER BY created_at DESC, id ASC`,
+      )
+      .all(workspaceId) as unknown as TargetApprovalRow[];
+    const targets: ReviewTarget[] = [];
+    const targetsById = new Map<string, ReviewTarget>();
+    for (const row of targetRows) {
+      const target = rowToReviewTarget(row);
+      if (target === null || target.workspaceId !== workspaceId) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored target row failed integrity validation for the target workspace.",
+        };
+      }
+      if (targetsById.has(target.id)) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Duplicate stored target identifier in the target workspace.",
+        };
+      }
+      targets.push(target);
+      targetsById.set(target.id, target);
+    }
+    const approvals: TargetApproval[] = [];
+    const approvalsById = new Map<string, TargetApproval>();
+    for (const row of approvalRows) {
+      const approval = rowToTargetApproval(row);
+      if (
+        approval === null ||
+        approval.workspaceId !== workspaceId ||
+        approvalsById.has(approval.id)
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored target approval failed integrity validation for the target workspace.",
+        };
+      }
+      approvals.push(approval);
+      approvalsById.set(approval.id, approval);
+    }
+    const approvalRevisionsByTarget = new Map<string, number[]>();
+    for (const approval of approvals) {
+      const target = targetsById.get(approval.targetId);
+      if (target === undefined) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored target approval references a missing target in the target workspace.",
+        };
+      }
+      if (approval.targetRevision > target.revision) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored target approval revision exceeds its target revision.",
+        };
+      }
+      if (approval.status === "approved") {
+        if (
+          target.status !== "approved" ||
+          target.approvalId !== approval.id ||
+          approval.targetRevision !== target.revision ||
+          approval.bindingSha256 !== target.bindingSha256
+        ) {
+          return {
+            ok: false,
+            code: "conflict",
+            message: "Stored approved target approval is not bound to the active approved target.",
+          };
+        }
+      } else if (approval.targetRevision >= target.revision) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored revoked target approval revision must predate the target revision.",
+        };
+      }
+      const revisions = approvalRevisionsByTarget.get(approval.targetId) ?? [];
+      revisions.push(approval.targetRevision);
+      approvalRevisionsByTarget.set(approval.targetId, revisions);
+    }
+    for (const revisions of approvalRevisionsByTarget.values()) {
+      const sorted = [...revisions].sort((left, right) => left - right);
+      for (let index = 1; index < sorted.length; index += 1) {
+        if ((sorted[index] ?? 0) - (sorted[index - 1] ?? 0) < 2) {
+          return {
+            ok: false,
+            code: "conflict",
+            message:
+              "Stored target approval revisions require an intervening revocation or edit revision between approvals.",
+          };
+        }
+      }
+    }
+    for (const target of targets) {
+      const approval =
+        target.approvalId === null ? undefined : approvalsById.get(target.approvalId);
+      if (target.approvalId !== null && approval === undefined) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored target references a missing approval record in the target workspace.",
+        };
+      }
+      if (target.status === "approved") {
+        if (
+          approval === undefined ||
+          approval.status !== "approved" ||
+          approval.targetId !== target.id ||
+          approval.targetRevision !== target.revision ||
+          approval.bindingSha256 !== target.bindingSha256 ||
+          approval.approvedAt !== target.approvedAt
+        ) {
+          return {
+            ok: false,
+            code: "conflict",
+            message: "Stored approved target binding does not match its approval record.",
+          };
+        }
+      } else if (target.status === "revoked" && target.approvalId !== null) {
+        if (
+          approval === undefined ||
+          approval.status !== "revoked" ||
+          approval.targetId !== target.id ||
+          approval.approvedAt !== target.approvedAt ||
+          approval.revokedAt !== target.revokedAt ||
+          approval.revokeReason !== target.revokedReason
+        ) {
+          return {
+            ok: false,
+            code: "conflict",
+            message: "Stored revoked target does not match its revoked approval record.",
+          };
+        }
+      }
+      const job = getStudioVideoRenderJob(db, workspaceId, target.jobId);
+      const draft = getStudioStoryboardDraft(db, workspaceId, target.draftId);
+      const brandKit = getStudioBrandKit(db, workspaceId);
+      const artifact = getStudioVideoArtifact(db, workspaceId, target.artifactId);
+      if (
+        job === null ||
+        job.workspaceId !== workspaceId ||
+        job.draftId !== target.draftId ||
+        job.draftRevision !== target.draftRevision ||
+        job.brandRevision !== target.brandRevision ||
+        job.format !== target.format ||
+        job.channel !== target.channel ||
+        job.revision < target.jobRevision
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Stored target snapshot no longer matches its render job in the target workspace.",
+        };
+      }
+      if (
+        draft === null ||
+        draft.workspaceId !== workspaceId ||
+        draft.revision < target.draftRevision
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored target snapshot references an invalid storyboard draft revision.",
+        };
+      }
+      if (brandKit.workspaceId !== workspaceId || brandKit.revision < target.brandRevision) {
+        return {
+          ok: false,
+          code: "conflict",
+          message: "Stored target snapshot references an invalid brand revision.",
+        };
+      }
+      if (
+        artifact === null ||
+        artifact.workspaceId !== workspaceId ||
+        artifact.jobId !== target.jobId ||
+        artifact.draftId !== target.draftId ||
+        artifact.draftRevision !== target.draftRevision ||
+        artifact.brandRevision !== target.brandRevision ||
+        artifact.sha256 !== target.mediaSha256 ||
+        artifact.byteSize !== target.mediaByteSize ||
+        artifact.kind !== target.mediaKind ||
+        artifact.mimeType !== target.mediaMimeType ||
+        artifact.filename !== target.mediaFilename ||
+        !artifactBlobIntegrityOk(db, workspaceId, artifact)
+      ) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "Stored target media snapshot no longer matches its artifact bytes in the target workspace.",
+        };
+      }
+    }
+    return {
+      ok: true,
+      targets,
+      approvals,
+      targetsById,
+      approvalsById,
+    };
+  } catch {
+    return {
+      ok: false,
+      code: "conflict",
+      message: "Stored target rows could not be validated for the target workspace.",
+    };
+  }
+}
+
+function revokeStoredTarget(
+  db: DatabaseSync,
+  target: ReviewTarget,
+  reason: TargetRevokeReason,
+  nowIso: string,
+): boolean {
+  const approval = target.approvalId;
+  if (approval !== null) {
+    const approvalResult = db
+      .prepare(
+        `UPDATE target_approvals
+         SET status = 'revoked', revoke_reason = ?, revoked_at = ?, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND status = 'approved'`,
+      )
+      .run(reason, nowIso, nowIso, target.workspaceId, approval);
+    if (Number(approvalResult.changes) !== 1) return false;
+  } else if (target.status !== "draft") {
+    return false;
+  }
+  const targetResult = db
+    .prepare(
+      `UPDATE review_targets
+       SET status = 'revoked', revoked_reason = ?, revoked_at = ?,
+           revision = revision + 1, updated_at = ?
+       WHERE workspace_id = ? AND id = ? AND status = ? AND revision = ?`,
+    )
+    .run(reason, nowIso, nowIso, target.workspaceId, target.id, target.status, target.revision);
+  if (Number(targetResult.changes) !== 1) return false;
+  return true;
+}
+
+function targetSnapshotStale(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  target: ReviewTarget,
+): boolean {
+  const job = getStudioVideoRenderJob(db, workspaceId, target.jobId);
+  if (job === null || job.revision !== target.jobRevision) return true;
+  const draft = getStudioStoryboardDraft(db, workspaceId, target.draftId);
+  if (draft === null || draft.revision !== target.draftRevision) return true;
+  const brandKit = getStudioBrandKit(db, workspaceId);
+  if (brandKit.revision !== target.brandRevision) return true;
+  const artifact = getStudioVideoArtifact(db, workspaceId, target.artifactId);
+  return (
+    artifact === null ||
+    artifact.workspaceId !== workspaceId ||
+    artifact.jobId !== target.jobId ||
+    artifact.draftId !== target.draftId ||
+    artifact.draftRevision !== target.draftRevision ||
+    artifact.brandRevision !== target.brandRevision ||
+    artifact.sha256 !== target.mediaSha256 ||
+    artifact.byteSize !== target.mediaByteSize ||
+    artifact.kind !== target.mediaKind ||
+    artifact.mimeType !== target.mediaMimeType ||
+    artifact.filename !== target.mediaFilename ||
+    !artifactBlobIntegrityOk(db, workspaceId, artifact)
+  );
+}
+
+function targetCurrentSnapshotReason(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  target: ReviewTarget,
+): TargetRevokeReason | null {
+  const settings = getStudioWorkspaceSettings(db, workspaceId);
+  if (!settings.connections[target.channel]) return "channel-disconnected";
+  return targetSnapshotStale(db, workspaceId, target) ? "changed" : null;
+}
+
+function applyStaleTargetRevocations(
+  db: DatabaseSync,
+  data: Extract<ValidatedTargetData, { readonly ok: true }>,
+  nowIso: string,
+): boolean {
+  for (const target of data.targets) {
+    if (target.status === "draft") {
+      if (!targetSnapshotStale(db, target.workspaceId, target)) continue;
+      if (!revokeStoredTarget(db, target, "changed", nowIso)) return false;
+      continue;
+    }
+    if (target.status !== "approved") continue;
+    const reason = targetCurrentSnapshotReason(db, target.workspaceId, target);
+    if (reason === null) continue;
+    if (!revokeStoredTarget(db, target, reason, nowIso)) return false;
+  }
+  return true;
+}
+
+function revokeDisconnectedTargetsAfterSettings(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  data: Extract<ValidatedTargetData, { readonly ok: true }>,
+  nowIso: string,
+): boolean {
+  const settings = getStudioWorkspaceSettings(db, workspaceId);
+  for (const target of data.targets) {
+    if (target.status !== "approved") continue;
+    if (settings.connections[target.channel]) continue;
+    if (!revokeStoredTarget(db, target, "channel-disconnected", nowIso)) return false;
+  }
+  return true;
+}
+
+function reloadValidatedTargetData(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+): Extract<ValidatedTargetData, { readonly ok: true }> | null {
+  const next = loadValidatedTargetData(db, workspaceId);
+  return next.ok ? next : null;
+}
+
+export type StudioTargetStudioResult =
+  | { readonly ok: true; readonly targets: ReviewTarget[]; readonly approvals: TargetApproval[] }
+  | {
+      readonly ok: false;
+      readonly code: "invalid" | "conflict";
+      readonly message: string;
+      readonly issues?: readonly string[];
+    };
+
+export type StudioTargetMutationResult =
+  | {
+      readonly ok: true;
+      readonly target: ReviewTarget;
+      readonly approval: TargetApproval | null;
+      readonly targets: ReviewTarget[];
+      readonly approvals: TargetApproval[];
+    }
+  | {
+      readonly ok: false;
+      readonly code: "invalid" | "conflict";
+      readonly message: string;
+      readonly issues?: readonly string[];
+    };
+
+function targetFailure(
+  message: string,
+  code: "invalid" | "conflict" = "conflict",
+): { readonly ok: false; readonly code: "invalid" | "conflict"; readonly message: string } {
+  return { ok: false, code, message };
+}
+
+export function getStudioTargetStudioData(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  nowIso: string,
+): StudioTargetStudioResult {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return targetFailure("Local Studio target state is busy. Reload and try again.");
+  }
+  try {
+    const initial = loadValidatedTargetData(db, workspaceId);
+    if (!initial.ok) {
+      db.exec("ROLLBACK");
+      return targetFailure(initial.message);
+    }
+    if (!applyStaleTargetRevocations(db, initial, nowIso)) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be reconciled for the target workspace.");
+    }
+    const finalData = reloadValidatedTargetData(db, workspaceId);
+    if (finalData === null) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be validated for the target workspace.");
+    }
+    db.exec("COMMIT");
+    return { ok: true, targets: finalData.targets, approvals: finalData.approvals };
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return targetFailure("Local Studio target state could not be read. Reload and try again.");
+  }
+}
+
+function validateTargetSemantics(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  snapshot: {
+    readonly jobId: string;
+    readonly expectedJobRevision: number;
+    readonly expectedDraftRevision: number;
+    readonly expectedBrandRevision: number;
+  },
+  input: TargetInput,
+  scheduled: {
+    readonly scheduledDate: string;
+    readonly scheduledTime: string;
+    readonly scheduledAt: string;
+  },
+  excludeTargetId: string | null,
+  nowIso: string,
+  updateMode = false,
+):
+  | {
+      readonly ok: true;
+      readonly job: VideoRenderJob;
+      readonly artifact: VideoArtifact;
+      readonly settings: WorkspaceSettings;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "invalid" | "conflict";
+      readonly message: string;
+      readonly issues?: readonly string[];
+    } {
+  const job = getStudioVideoRenderJob(db, workspaceId, snapshot.jobId);
+  if (
+    job === null ||
+    (updateMode
+      ? job.revision < snapshot.expectedJobRevision
+      : job.revision !== snapshot.expectedJobRevision)
+  ) {
+    return targetFailure(
+      "Video render job was not found in the target workspace or has a stale revision. Reload and try again.",
+    );
+  }
+  const draft = getStudioStoryboardDraft(db, workspaceId, job.draftId);
+  if (
+    draft === null ||
+    job.draftRevision !== snapshot.expectedDraftRevision ||
+    draft.revision !== snapshot.expectedDraftRevision
+  ) {
+    return targetFailure(
+      "Storyboard draft was not found in the target workspace or has a stale revision. Create a fresh render and target after storyboard changes.",
+    );
+  }
+  const brandKit = getStudioBrandKit(db, workspaceId);
+  if (
+    job.brandRevision !== snapshot.expectedBrandRevision ||
+    brandKit.revision !== snapshot.expectedBrandRevision
+  ) {
+    return targetFailure(
+      "Brand kit revision is stale for the target workspace. Create a fresh render and target after brand changes.",
+    );
+  }
+  const artifact = getStudioVideoArtifact(db, workspaceId, input.artifactId);
+  if (
+    artifact === null ||
+    artifact.workspaceId !== workspaceId ||
+    artifact.jobId !== job.id ||
+    artifact.draftId !== job.draftId ||
+    artifact.draftRevision !== job.draftRevision ||
+    artifact.brandRevision !== job.brandRevision ||
+    !artifactBlobIntegrityOk(db, workspaceId, artifact)
+  ) {
+    return targetFailure(
+      "Media artifact was not found or failed byte integrity validation for the selected render job in the target workspace. Reload and try again.",
+    );
+  }
+  const formatIssues: string[] = [];
+  if (input.format !== job.format) {
+    formatIssues.push("format must match the selected render job format.");
+  }
+  if (input.channel !== job.channel) {
+    formatIssues.push("channel must match the selected render job channel.");
+  }
+  if (formatIssues.length > 0) {
+    return {
+      ok: false,
+      code: "invalid",
+      message: "Target format or channel is invalid for the selected render job.",
+      issues: formatIssues,
+    };
+  }
+  const settings = getStudioWorkspaceSettings(db, workspaceId);
+  if (!settings.connections[input.channel]) {
+    return targetFailure(
+      "The selected channel is disconnected in workspace settings. Reconnect it before saving or approving a target.",
+    );
+  }
+  if (!isKstSlotAligned(scheduled.scheduledTime, settings.scheduleSlotMinutes)) {
+    return {
+      ok: false,
+      code: "invalid",
+      message: "Scheduled KST time is not aligned with the workspace slot interval.",
+      issues: [
+        `scheduledTime must align to ${settings.scheduleSlotMinutes}-minute slots in Asia/Seoul.`,
+      ],
+    };
+  }
+  if (Date.parse(scheduled.scheduledAt) <= Date.parse(nowIso)) {
+    return {
+      ok: false,
+      code: "invalid",
+      message: "Scheduled slot must be in the future in Asia/Seoul.",
+      issues: ["scheduledDate and scheduledTime must resolve to a future KST slot."],
+    };
+  }
+  const conflictRow = db
+    .prepare(
+      `SELECT id FROM review_targets
+       WHERE workspace_id = ? AND channel = ? AND scheduled_at = ?
+         AND status IN ('draft', 'approved') AND (? IS NULL OR id != ?)
+       LIMIT 1`,
+    )
+    .get(
+      workspaceId,
+      input.channel,
+      scheduled.scheduledAt,
+      excludeTargetId,
+      excludeTargetId,
+    ) as unknown as { readonly id?: string } | undefined;
+  if (conflictRow !== undefined) {
+    return targetFailure(
+      "Another draft or approved target already occupies this channel KST slot in the target workspace. Choose another available slot.",
+    );
+  }
+  return { ok: true, job, artifact, settings };
+}
+
+export interface CreateStudioTargetInput {
+  readonly workspaceId: WorkspaceId;
+  readonly jobId: string;
+  readonly expectedJobRevision: number;
+  readonly expectedDraftRevision: number;
+  readonly expectedBrandRevision: number;
+  readonly input: TargetInput;
+  readonly scheduledDate: string;
+  readonly scheduledTime: string;
+  readonly scheduledAt: string;
+  readonly nowIso: string;
+}
+
+export function createStudioTarget(
+  db: DatabaseSync,
+  create: CreateStudioTargetInput,
+): StudioTargetMutationResult {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return targetFailure("Local Studio target state is busy. Reload and try again.");
+  }
+  try {
+    const initial = loadValidatedTargetData(db, create.workspaceId);
+    if (!initial.ok) {
+      db.exec("ROLLBACK");
+      return targetFailure(initial.message);
+    }
+    if (!applyStaleTargetRevocations(db, initial, create.nowIso)) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be reconciled for the target workspace.");
+    }
+    const validated = validateTargetSemantics(
+      db,
+      create.workspaceId,
+      {
+        jobId: create.jobId,
+        expectedJobRevision: create.expectedJobRevision,
+        expectedDraftRevision: create.expectedDraftRevision,
+        expectedBrandRevision: create.expectedBrandRevision,
+      },
+      create.input,
+      {
+        scheduledDate: create.scheduledDate,
+        scheduledTime: create.scheduledTime,
+        scheduledAt: create.scheduledAt,
+      },
+      null,
+      create.nowIso,
+    );
+    if (!validated.ok) {
+      db.exec("ROLLBACK");
+      return validated;
+    }
+    const targetFields = {
+      id: `tgt_${randomUUID()}`,
+      workspaceId: create.workspaceId,
+      jobId: validated.job.id,
+      jobRevision: validated.job.revision,
+      draftId: validated.job.draftId,
+      draftRevision: validated.job.draftRevision,
+      brandRevision: validated.job.brandRevision,
+      artifactId: validated.artifact.id,
+      mediaSha256: validated.artifact.sha256,
+      mediaByteSize: validated.artifact.byteSize,
+      mediaKind: validated.artifact.kind,
+      mediaMimeType: validated.artifact.mimeType,
+      mediaFilename: validated.artifact.filename,
+      format: validated.job.format,
+      channel: validated.job.channel,
+      account: create.input.account,
+      title: create.input.title,
+      caption: create.input.caption,
+      scheduledDate: create.scheduledDate,
+      scheduledTime: create.scheduledTime,
+      scheduledTimezone: "Asia/Seoul" as const,
+      scheduledAt: create.scheduledAt,
+    };
+    const target: ReviewTarget = {
+      ...targetFields,
+      status: "draft",
+      bindingSha256: targetBindingSha256(targetFields),
+      approvalId: null,
+      revision: 1,
+      approvedAt: null,
+      revokedAt: null,
+      revokedReason: null,
+      createdAt: create.nowIso,
+      updatedAt: create.nowIso,
+    };
+    db.prepare(
+      `INSERT INTO review_targets (
+         id, workspace_id, job_id, job_revision, draft_id, draft_revision, brand_revision,
+         artifact_id, media_sha256, media_byte_size, media_kind, media_mime_type, media_filename,
+         format, channel, account, title, caption, scheduled_date, scheduled_time,
+         scheduled_timezone, scheduled_at, status, binding_sha256, approval_id, revision,
+         approved_at, revoked_at, revoked_reason, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      target.id,
+      target.workspaceId,
+      target.jobId,
+      target.jobRevision,
+      target.draftId,
+      target.draftRevision,
+      target.brandRevision,
+      target.artifactId,
+      target.mediaSha256,
+      target.mediaByteSize,
+      target.mediaKind,
+      target.mediaMimeType,
+      target.mediaFilename,
+      target.format,
+      target.channel,
+      target.account,
+      target.title,
+      target.caption,
+      target.scheduledDate,
+      target.scheduledTime,
+      target.scheduledTimezone,
+      target.scheduledAt,
+      target.status,
+      target.bindingSha256,
+      target.approvalId,
+      target.revision,
+      target.approvedAt,
+      target.revokedAt,
+      target.revokedReason,
+      target.createdAt,
+      target.updatedAt,
+    );
+    const finalData = reloadValidatedTargetData(db, create.workspaceId);
+    if (finalData === null) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be validated for the target workspace.");
+    }
+    const stored = finalData.targetsById.get(target.id);
+    if (stored === undefined) {
+      db.exec("ROLLBACK");
+      return targetFailure("Target creation could not be persisted for the target workspace.");
+    }
+    db.exec("COMMIT");
+    return {
+      ok: true,
+      target: stored,
+      approval: null,
+      targets: finalData.targets,
+      approvals: finalData.approvals,
+    };
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return targetFailure(
+      "Target creation conflicted with concurrent or damaged workspace state. Reload and try again.",
+    );
+  }
+}
+
+export interface UpdateStudioTargetInput {
+  readonly workspaceId: WorkspaceId;
+  readonly targetId: string;
+  readonly expectedRevision: number;
+  readonly input: TargetInput;
+  readonly scheduledDate: string;
+  readonly scheduledTime: string;
+  readonly scheduledAt: string;
+  readonly nowIso: string;
+}
+
+export function updateStudioTarget(
+  db: DatabaseSync,
+  update: UpdateStudioTargetInput,
+): StudioTargetMutationResult {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return targetFailure("Local Studio target state is busy. Reload and try again.");
+  }
+  try {
+    const initial = loadValidatedTargetData(db, update.workspaceId);
+    if (!initial.ok) {
+      db.exec("ROLLBACK");
+      return targetFailure(initial.message);
+    }
+    const initialTarget = initial.targetsById.get(update.targetId);
+    if (!applyStaleTargetRevocations(db, initial, update.nowIso)) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be reconciled for the target workspace.");
+    }
+    const data = reloadValidatedTargetData(db, update.workspaceId);
+    if (data === null) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be validated for the target workspace.");
+    }
+    const existing = data.targetsById.get(update.targetId);
+    const autoReleasedStaleDraft =
+      initialTarget !== undefined &&
+      initialTarget.status === "draft" &&
+      initialTarget.revision === update.expectedRevision &&
+      existing !== undefined &&
+      existing.status === "revoked" &&
+      existing.approvalId === null &&
+      existing.revokedReason === "changed";
+    if (
+      existing === undefined ||
+      (existing.revision !== update.expectedRevision && !autoReleasedStaleDraft)
+    ) {
+      db.exec("ROLLBACK");
+      return targetFailure(
+        "Target was not found in the target workspace or has a stale revision. Reload and try again.",
+      );
+    }
+    const validated = validateTargetSemantics(
+      db,
+      update.workspaceId,
+      {
+        jobId: existing.jobId,
+        expectedJobRevision: existing.jobRevision,
+        expectedDraftRevision: existing.draftRevision,
+        expectedBrandRevision: existing.brandRevision,
+      },
+      update.input,
+      {
+        scheduledDate: update.scheduledDate,
+        scheduledTime: update.scheduledTime,
+        scheduledAt: update.scheduledAt,
+      },
+      existing.id,
+      update.nowIso,
+      true,
+    );
+    if (!validated.ok) {
+      db.exec("ROLLBACK");
+      return validated;
+    }
+    const approval =
+      existing.approvalId === null ? undefined : data.approvalsById.get(existing.approvalId);
+    let status: TargetStatus = existing.status;
+    let approvedAt = existing.approvedAt;
+    let revokedAt = existing.revokedAt;
+    let revokedReason = existing.revokedReason;
+    if (existing.status === "approved") {
+      if (approval === undefined) {
+        db.exec("ROLLBACK");
+        return targetFailure("Approved target is missing its approval record.");
+      }
+      const approvalResult = db
+        .prepare(
+          `UPDATE target_approvals
+           SET status = 'revoked', revoke_reason = 'changed', revoked_at = ?, updated_at = ?
+           WHERE workspace_id = ? AND id = ? AND status = 'approved'`,
+        )
+        .run(update.nowIso, update.nowIso, update.workspaceId, approval.id);
+      if (Number(approvalResult.changes) !== 1) {
+        db.exec("ROLLBACK");
+        return targetFailure("Target approval changed concurrently. Reload and try again.");
+      }
+      status = "revoked";
+      revokedAt = update.nowIso;
+      revokedReason = "changed";
+    } else if (
+      existing.status === "draft" ||
+      (existing.status === "revoked" && existing.approvalId === null)
+    ) {
+      status = "draft";
+      approvedAt = null;
+      revokedAt = null;
+      revokedReason = null;
+    }
+    const nextFields = {
+      id: existing.id,
+      workspaceId: existing.workspaceId,
+      jobId: validated.job.id,
+      jobRevision: validated.job.revision,
+      draftId: validated.job.draftId,
+      draftRevision: validated.job.draftRevision,
+      brandRevision: validated.job.brandRevision,
+      artifactId: validated.artifact.id,
+      mediaSha256: validated.artifact.sha256,
+      mediaByteSize: validated.artifact.byteSize,
+      mediaKind: validated.artifact.kind,
+      mediaMimeType: validated.artifact.mimeType,
+      mediaFilename: validated.artifact.filename,
+      format: validated.job.format,
+      channel: validated.job.channel,
+      account: update.input.account,
+      title: update.input.title,
+      caption: update.input.caption,
+      scheduledDate: update.scheduledDate,
+      scheduledTime: update.scheduledTime,
+      scheduledTimezone: "Asia/Seoul" as const,
+      scheduledAt: update.scheduledAt,
+    };
+    const bindingSha256 = targetBindingSha256(nextFields);
+    const nextRevision = update.expectedRevision + 1;
+    const result = db
+      .prepare(
+        `UPDATE review_targets
+         SET job_id = ?, job_revision = ?, draft_id = ?, draft_revision = ?, brand_revision = ?,
+             artifact_id = ?, media_sha256 = ?, media_byte_size = ?, media_kind = ?,
+             media_mime_type = ?, media_filename = ?, format = ?, channel = ?, account = ?,
+             title = ?, caption = ?, scheduled_date = ?, scheduled_time = ?, scheduled_timezone = ?,
+             scheduled_at = ?, status = ?, binding_sha256 = ?, approval_id = ?, revision = ?,
+             approved_at = ?, revoked_at = ?, revoked_reason = ?, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND revision = ?`,
+      )
+      .run(
+        nextFields.jobId,
+        nextFields.jobRevision,
+        nextFields.draftId,
+        nextFields.draftRevision,
+        nextFields.brandRevision,
+        nextFields.artifactId,
+        nextFields.mediaSha256,
+        nextFields.mediaByteSize,
+        nextFields.mediaKind,
+        nextFields.mediaMimeType,
+        nextFields.mediaFilename,
+        nextFields.format,
+        nextFields.channel,
+        nextFields.account,
+        nextFields.title,
+        nextFields.caption,
+        nextFields.scheduledDate,
+        nextFields.scheduledTime,
+        nextFields.scheduledTimezone,
+        nextFields.scheduledAt,
+        status,
+        bindingSha256,
+        existing.approvalId,
+        nextRevision,
+        approvedAt,
+        revokedAt,
+        revokedReason,
+        update.nowIso,
+        update.workspaceId,
+        existing.id,
+        existing.revision,
+      );
+    if (Number(result.changes) !== 1) {
+      db.exec("ROLLBACK");
+      return targetFailure("Target changed concurrently. Reload and try again.");
+    }
+    const finalData = reloadValidatedTargetData(db, update.workspaceId);
+    if (finalData === null) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be validated for the target workspace.");
+    }
+    const stored = finalData.targetsById.get(existing.id);
+    if (stored === undefined) {
+      db.exec("ROLLBACK");
+      return targetFailure("Updated target could not be read back for the target workspace.");
+    }
+    const storedApproval =
+      stored.approvalId === null ? null : (finalData.approvalsById.get(stored.approvalId) ?? null);
+    db.exec("COMMIT");
+    return {
+      ok: true,
+      target: stored,
+      approval: storedApproval,
+      targets: finalData.targets,
+      approvals: finalData.approvals,
+    };
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return targetFailure(
+      "Target update conflicted with concurrent or damaged workspace state. Reload and try again.",
+    );
+  }
+}
+
+export interface ApproveStudioTargetInput {
+  readonly workspaceId: WorkspaceId;
+  readonly targetId: string;
+  readonly expectedRevision: number;
+  readonly confirmedBindingSha256: string;
+  readonly nowIso: string;
+}
+
+export function approveStudioTarget(
+  db: DatabaseSync,
+  approve: ApproveStudioTargetInput,
+): StudioTargetMutationResult {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return targetFailure("Local Studio target state is busy. Reload and try again.");
+  }
+  try {
+    const initial = loadValidatedTargetData(db, approve.workspaceId);
+    if (!initial.ok) {
+      db.exec("ROLLBACK");
+      return targetFailure(initial.message);
+    }
+    if (!applyStaleTargetRevocations(db, initial, approve.nowIso)) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be reconciled for the target workspace.");
+    }
+    const data = reloadValidatedTargetData(db, approve.workspaceId);
+    if (data === null) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be validated for the target workspace.");
+    }
+    const target = data.targetsById.get(approve.targetId);
+    if (target === undefined || target.revision !== approve.expectedRevision) {
+      db.exec("ROLLBACK");
+      return targetFailure(
+        "Target was not found in the target workspace or has a stale revision. Reload and try again.",
+      );
+    }
+    if (target.status === "approved") {
+      db.exec("ROLLBACK");
+      return targetFailure(
+        "Target is already approved for the target workspace. Reload and try again.",
+      );
+    }
+    if (approve.confirmedBindingSha256 !== target.bindingSha256) {
+      db.exec("ROLLBACK");
+      return {
+        ok: false,
+        code: "invalid",
+        message: "Scheduling approval confirmation does not match the exact target snapshot.",
+        issues: ["confirmedBindingSha256 must equal the current target bindingSha256."],
+      };
+    }
+    const settings = getStudioWorkspaceSettings(db, approve.workspaceId);
+    if (!settings.connections[target.channel]) {
+      db.exec("ROLLBACK");
+      return targetFailure(
+        "The target channel is disconnected in workspace settings. Reconnect it before approving.",
+      );
+    }
+    if (!isKstSlotAligned(target.scheduledTime, settings.scheduleSlotMinutes)) {
+      db.exec("ROLLBACK");
+      return targetFailure(
+        "Scheduled KST slot is no longer aligned with the current workspace slot interval. Choose an available slot and approve again.",
+      );
+    }
+    if (targetCurrentSnapshotReason(db, approve.workspaceId, target) !== null) {
+      db.exec("ROLLBACK");
+      return targetFailure(
+        "Target snapshot is no longer current for its render job, draft, brand, or media artifact. Create a fresh target.",
+      );
+    }
+    if (Date.parse(target.scheduledAt) <= Date.parse(approve.nowIso)) {
+      db.exec("ROLLBACK");
+      return targetFailure(
+        "Scheduled KST slot is no longer in the future. Choose a future slot before approval.",
+      );
+    }
+    const conflictRow = db
+      .prepare(
+        `SELECT id FROM review_targets
+         WHERE workspace_id = ? AND channel = ? AND scheduled_at = ?
+           AND status IN ('draft', 'approved') AND id != ?
+         LIMIT 1`,
+      )
+      .get(approve.workspaceId, target.channel, target.scheduledAt, target.id) as unknown as
+      | { readonly id?: string }
+      | undefined;
+    if (conflictRow !== undefined) {
+      db.exec("ROLLBACK");
+      return targetFailure(
+        "Another draft or approved target already occupies this channel KST slot in the target workspace.",
+      );
+    }
+    const approvalId = `tap_${randomUUID()}`;
+    const nextRevision = target.revision + 1;
+    db.prepare(
+      `INSERT INTO target_approvals (
+         id, workspace_id, target_id, target_revision, binding_sha256, status,
+         revoke_reason, approved_at, revoked_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 'approved', NULL, ?, NULL, ?, ?)`,
+    ).run(
+      approvalId,
+      approve.workspaceId,
+      target.id,
+      nextRevision,
+      target.bindingSha256,
+      approve.nowIso,
+      approve.nowIso,
+      approve.nowIso,
+    );
+    const result = db
+      .prepare(
+        `UPDATE review_targets
+         SET status = 'approved', approval_id = ?, revision = revision + 1,
+             approved_at = ?, revoked_at = NULL, revoked_reason = NULL, updated_at = ?
+         WHERE workspace_id = ? AND id = ? AND revision = ? AND status IN ('draft', 'revoked')`,
+      )
+      .run(
+        approvalId,
+        approve.nowIso,
+        approve.nowIso,
+        approve.workspaceId,
+        target.id,
+        target.revision,
+      );
+    if (Number(result.changes) !== 1) {
+      db.exec("ROLLBACK");
+      return targetFailure("Target changed concurrently. Reload and try again.");
+    }
+    const finalData = reloadValidatedTargetData(db, approve.workspaceId);
+    if (finalData === null) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be validated for the target workspace.");
+    }
+    const storedTarget = finalData.targetsById.get(target.id);
+    const storedApproval = finalData.approvalsById.get(approvalId);
+    if (storedTarget === undefined || storedApproval === undefined) {
+      db.exec("ROLLBACK");
+      return targetFailure("Approved target could not be read back for the target workspace.");
+    }
+    db.exec("COMMIT");
+    return {
+      ok: true,
+      target: storedTarget,
+      approval: storedApproval,
+      targets: finalData.targets,
+      approvals: finalData.approvals,
+    };
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return targetFailure(
+      "Target approval conflicted with concurrent or damaged workspace state. Reload and try again.",
+    );
+  }
+}
+
+export interface RevokeStudioTargetInput {
+  readonly workspaceId: WorkspaceId;
+  readonly targetId: string;
+  readonly expectedRevision: number;
+  readonly nowIso: string;
+}
+
+export function revokeStudioTarget(
+  db: DatabaseSync,
+  revoke: RevokeStudioTargetInput,
+): StudioTargetMutationResult {
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch {
+    return targetFailure("Local Studio target state is busy. Reload and try again.");
+  }
+  try {
+    const initial = loadValidatedTargetData(db, revoke.workspaceId);
+    if (!initial.ok) {
+      db.exec("ROLLBACK");
+      return targetFailure(initial.message);
+    }
+    const initialTarget = initial.targetsById.get(revoke.targetId);
+    if (!applyStaleTargetRevocations(db, initial, revoke.nowIso)) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be reconciled for the target workspace.");
+    }
+    const data = reloadValidatedTargetData(db, revoke.workspaceId);
+    if (data === null) {
+      db.exec("ROLLBACK");
+      return targetFailure("Stored target state could not be validated for the target workspace.");
+    }
+    const target = data.targetsById.get(revoke.targetId);
+    if (target === undefined) {
+      db.exec("ROLLBACK");
+      return targetFailure("Target was not found in the target workspace. Reload and try again.");
+    }
+    const autoReleasedStaleDraft =
+      initialTarget !== undefined &&
+      initialTarget.status === "draft" &&
+      initialTarget.revision === revoke.expectedRevision &&
+      target.status === "revoked" &&
+      target.approvalId === null &&
+      target.revokedReason === "changed";
+    if (
+      target.status === "approved" &&
+      target.revision === revoke.expectedRevision &&
+      target.approvalId !== null
+    ) {
+      if (!revokeStoredTarget(db, target, "manual", revoke.nowIso)) {
+        db.exec("ROLLBACK");
+        return targetFailure("Target approval changed concurrently. Reload and try again.");
+      }
+      const finalData = reloadValidatedTargetData(db, revoke.workspaceId);
+      if (finalData === null) {
+        db.exec("ROLLBACK");
+        return targetFailure(
+          "Stored target state could not be validated for the target workspace.",
+        );
+      }
+      const storedTarget = finalData.targetsById.get(target.id);
+      const storedApproval = finalData.approvalsById.get(target.approvalId);
+      if (storedTarget === undefined || storedApproval === undefined) {
+        db.exec("ROLLBACK");
+        return targetFailure("Revoked target could not be read back for the target workspace.");
+      }
+      db.exec("COMMIT");
+      return {
+        ok: true,
+        target: storedTarget,
+        approval: storedApproval,
+        targets: finalData.targets,
+        approvals: finalData.approvals,
+      };
+    }
+    if (target.status === "draft" && target.revision === revoke.expectedRevision) {
+      const result = db
+        .prepare(
+          `UPDATE review_targets
+           SET status = 'revoked', revoked_reason = 'manual', revoked_at = ?, updated_at = ?,
+               revision = ?
+           WHERE workspace_id = ? AND id = ? AND status = 'draft' AND revision = ?`,
+        )
+        .run(
+          revoke.nowIso,
+          revoke.nowIso,
+          revoke.expectedRevision + 1,
+          revoke.workspaceId,
+          target.id,
+          revoke.expectedRevision,
+        );
+      if (Number(result.changes) !== 1) {
+        db.exec("ROLLBACK");
+        return targetFailure("Target changed concurrently. Reload and try again.");
+      }
+      const finalData = reloadValidatedTargetData(db, revoke.workspaceId);
+      if (finalData === null) {
+        db.exec("ROLLBACK");
+        return targetFailure(
+          "Stored target state could not be validated for the target workspace.",
+        );
+      }
+      const storedTarget = finalData.targetsById.get(target.id);
+      if (storedTarget === undefined) {
+        db.exec("ROLLBACK");
+        return targetFailure(
+          "Released draft target could not be read back for the target workspace.",
+        );
+      }
+      db.exec("COMMIT");
+      return {
+        ok: true,
+        target: storedTarget,
+        approval: null,
+        targets: finalData.targets,
+        approvals: finalData.approvals,
+      };
+    }
+    if (autoReleasedStaleDraft) {
+      const result = db
+        .prepare(
+          `UPDATE review_targets
+           SET revoked_reason = 'manual', revoked_at = ?, updated_at = ?
+           WHERE workspace_id = ? AND id = ? AND status = 'revoked' AND approval_id IS NULL AND revision = ?`,
+        )
+        .run(revoke.nowIso, revoke.nowIso, revoke.workspaceId, target.id, target.revision);
+      if (Number(result.changes) !== 1) {
+        db.exec("ROLLBACK");
+        return targetFailure("Target changed concurrently. Reload and try again.");
+      }
+      const finalData = reloadValidatedTargetData(db, revoke.workspaceId);
+      if (finalData === null) {
+        db.exec("ROLLBACK");
+        return targetFailure(
+          "Stored target state could not be validated for the target workspace.",
+        );
+      }
+      const storedTarget = finalData.targetsById.get(target.id);
+      if (storedTarget === undefined) {
+        db.exec("ROLLBACK");
+        return targetFailure(
+          "Released draft target could not be read back for the target workspace.",
+        );
+      }
+      db.exec("COMMIT");
+      return {
+        ok: true,
+        target: storedTarget,
+        approval: null,
+        targets: finalData.targets,
+        approvals: finalData.approvals,
+      };
+    }
+    db.exec("ROLLBACK");
+    return targetFailure(
+      "Target was not found in the target workspace, is not approved or an editable draft, or has a stale revision. Reload and try again.",
+    );
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // Transaction may already have been rolled back by SQLite.
+    }
+    return targetFailure(
+      "Target revocation conflicted with concurrent or damaged workspace state. Reload and try again.",
+    );
   }
 }

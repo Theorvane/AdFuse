@@ -71,7 +71,7 @@ import {
   todayAnchor,
   type WorkspaceId,
 } from "./calendar/calendar.ts";
-import { createWorkspaceFixtures, WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
+import { WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
 import {
   BrandIcon,
   BrandLogo,
@@ -183,7 +183,6 @@ export function App({
   const [reauthError, setReauthError] = useState<string | null>(null);
   const [seedNow] = useState(() => Date.now());
   const [now, setNow] = useState(seedNow);
-  const [fixtures] = useState(() => createWorkspaceFixtures(seedNow));
   const [route, setRoute] = useState<Route>(() => routeFromHash(window.location.hash));
   const [workspaceId, setWorkspaceId] = useState<WorkspaceId>("growth");
   const [filters, setFilters] = useState<PlatformFilters>(() => ({ ...ALL_PLATFORMS_ON }));
@@ -333,7 +332,6 @@ export function App({
   }, [route]);
 
   const workspace = WORKSPACE_MAP[workspaceId];
-  const fixture = fixtures[workspaceId];
   const routeLabel = NAV_ITEMS.find((item) => item.routes.includes(route))?.label ?? "캘린더";
   const themeLabel = themeMode === "dark" ? "라이트 모드" : "다크 모드";
   const themeAction = `${themeLabel}로 전환`;
@@ -790,7 +788,7 @@ export function App({
               {route === "calendar" ? (
                 <Calendar
                   anchor={calendarAnchor}
-                  fixture={fixture}
+                  client={client}
                   filters={filters}
                   key={workspaceId}
                   now={now}
@@ -799,6 +797,8 @@ export function App({
                   onTogglePlatform={togglePlatform}
                   onViewChange={setCalendarView}
                   view={calendarView}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
                 />
               ) : route === "composer" ? (
                 <Composer

@@ -19,6 +19,8 @@ import {
   type StudioApiError,
   type StudioErrorCode,
   type StudioErrorResponse,
+  type TargetMutationResponse,
+  type TargetStudioResponse,
   type VideoStudioResponse,
   type VideoStudioStateResponse,
   type WorkspaceSettingsResponse,
@@ -428,7 +430,7 @@ async function handleApiRequest(
   }
 
   const match =
-    /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset|drafts|composer|video(?:\/jobs|\/artifacts)?|cost(?:\/estimates|\/approvals|\/consumptions|\/releases)?)\/?$/.exec(
+    /^\/api\/workspaces\/([^/]+)\/(sources|brand|settings|reset|drafts|composer|video(?:\/jobs|\/artifacts)?|cost(?:\/estimates|\/approvals|\/consumptions|\/releases)?|targets(?:\/approvals|\/revocations)?)\/?$/.exec(
       apiPath,
     );
   if (match === null) {
@@ -827,6 +829,139 @@ async function handleApiRequest(
       approvals: result.approvals,
       ledger: result.ledger,
       budget: result.budget,
+    };
+    sendJson(res, 200, payload);
+    return;
+  }
+
+  if (resource === "targets") {
+    if (method === "GET") {
+      const result = service.getTargetStudio(workspaceId);
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: TargetStudioResponse = {
+        targets: result.targets,
+        approvals: result.approvals,
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+    if (method === "POST") {
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) {
+        sendError(res, bodyResult.status, "invalid", bodyResult.message);
+        return;
+      }
+      const body =
+        typeof bodyResult.body === "object" &&
+        bodyResult.body !== null &&
+        !Array.isArray(bodyResult.body)
+          ? (bodyResult.body as Record<string, unknown>)
+          : null;
+      const isEdit = body !== null && body.targetId !== undefined;
+      let result: ReturnType<StudioService["createTarget"]>;
+      try {
+        result = isEdit
+          ? service.saveTarget(workspaceId, bodyResult.body)
+          : service.createTarget(workspaceId, bodyResult.body);
+      } catch {
+        sendError(
+          res,
+          409,
+          "conflict",
+          "Target operation conflicted with concurrent or damaged workspace state. Reload and try again.",
+        );
+        return;
+      }
+      if (!result.ok) {
+        sendServiceFailure(res, result);
+        return;
+      }
+      const payload: TargetMutationResponse = {
+        target: result.target,
+        approval: result.approval,
+        targets: result.targets,
+        approvals: result.approvals,
+      };
+      sendJson(res, isEdit ? 200 : 201, payload);
+      return;
+    }
+    res.setHeader("Allow", "GET, POST");
+    sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+    return;
+  }
+
+  if (resource === "targets/approvals") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return;
+    }
+    let result: ReturnType<StudioService["approveTarget"]>;
+    try {
+      result = service.approveTarget(workspaceId, bodyResult.body);
+    } catch {
+      sendError(
+        res,
+        409,
+        "conflict",
+        "Target approval conflicted with concurrent or damaged workspace state. Reload and try again.",
+      );
+      return;
+    }
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    const payload: TargetMutationResponse = {
+      target: result.target,
+      approval: result.approval,
+      targets: result.targets,
+      approvals: result.approvals,
+    };
+    sendJson(res, 200, payload);
+    return;
+  }
+
+  if (resource === "targets/revocations") {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendError(res, 405, "invalid", `Method ${method} is not allowed for this route.`);
+      return;
+    }
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendError(res, bodyResult.status, "invalid", bodyResult.message);
+      return;
+    }
+    let result: ReturnType<StudioService["revokeTarget"]>;
+    try {
+      result = service.revokeTarget(workspaceId, bodyResult.body);
+    } catch {
+      sendError(
+        res,
+        409,
+        "conflict",
+        "Target revocation conflicted with concurrent or damaged workspace state. Reload and try again.",
+      );
+      return;
+    }
+    if (!result.ok) {
+      sendServiceFailure(res, result);
+      return;
+    }
+    const payload: TargetMutationResponse = {
+      target: result.target,
+      approval: result.approval,
+      targets: result.targets,
+      approvals: result.approvals,
     };
     sendJson(res, 200, payload);
     return;

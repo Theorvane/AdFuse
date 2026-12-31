@@ -1,6 +1,7 @@
 import { SOURCE_KINDS, type SourceInput, type SourceKind } from "./index.ts";
+import { sha256HexUtf8 } from "./sha256.ts";
 
-export { SOURCE_KINDS, type SourceInput, type SourceKind };
+export { SOURCE_KINDS, type SourceInput, type SourceKind, sha256HexUtf8 };
 
 export const WORKSPACE_IDS = ["growth", "launch"] as const;
 export type WorkspaceId = (typeof WORKSPACE_IDS)[number];
@@ -843,6 +844,284 @@ export interface CostApprovalActionResponse extends CostStudioData {
   readonly estimate: CostEstimate;
   readonly approval: CostApproval;
   readonly ledgerEntry: BudgetLedgerEntry;
+}
+
+export const TARGET_STATUSES = ["draft", "approved", "revoked"] as const;
+export type TargetStatus = (typeof TARGET_STATUSES)[number];
+
+export const TARGET_APPROVAL_STATUSES = ["approved", "revoked"] as const;
+export type TargetApprovalStatus = (typeof TARGET_APPROVAL_STATUSES)[number];
+
+export const TARGET_REVOKE_REASONS = ["changed", "channel-disconnected", "manual"] as const;
+export type TargetRevokeReason = (typeof TARGET_REVOKE_REASONS)[number];
+
+export const TARGET_TITLE_MAX_LENGTH = 100;
+export const TARGET_CAPTION_MAX_LENGTH = 500;
+export const TARGET_ACCOUNT_MAX_LENGTH = 41;
+
+export function isTargetId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^tgt_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isTargetApprovalId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^tap_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+  );
+}
+
+export function isTargetStatus(value: unknown): value is TargetStatus {
+  return typeof value === "string" && (TARGET_STATUSES as readonly string[]).includes(value);
+}
+
+export function isTargetApprovalStatus(value: unknown): value is TargetApprovalStatus {
+  return (
+    typeof value === "string" && (TARGET_APPROVAL_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isTargetRevokeReason(value: unknown): value is TargetRevokeReason {
+  return typeof value === "string" && (TARGET_REVOKE_REASONS as readonly string[]).includes(value);
+}
+
+export function isTargetAccount(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value === value.trim() &&
+    value.length <= TARGET_ACCOUNT_MAX_LENGTH &&
+    /^@?[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/.test(value)
+  );
+}
+
+export function isCanonicalTargetCopy(value: unknown, maxLength: number): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > maxLength) return false;
+  if (value.trim() !== value) return false;
+  return !Array.from(value).some((character) => {
+    const code = character.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+}
+
+export interface TargetScheduleParts {
+  readonly scheduledDate: string;
+  readonly scheduledTime: string;
+  readonly scheduledAt: string;
+}
+
+/**
+ * Convert an Asia/Seoul (KST, UTC+9) calendar date and HH:mm time into the
+ * canonical UTC timestamp persisted alongside the KST scheduling state.
+ */
+export function kstScheduleToUtc(date: string, time: string): TargetScheduleParts | null {
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  const timeMatch = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(time);
+  if (dateMatch === null || timeMatch === null) return null;
+  const year = Number(dateMatch[1]);
+  const month = Number(dateMatch[2]);
+  const day = Number(dateMatch[3]);
+  const hour = Number(timeMatch[1]);
+  const minute = Number(timeMatch[2]);
+  const localProbe = new Date(Date.UTC(year, month - 1, day, hour, minute, 0, 0));
+  if (
+    localProbe.getUTCFullYear() !== year ||
+    localProbe.getUTCMonth() !== month - 1 ||
+    localProbe.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0) - KST_UTC_OFFSET_MS;
+  const scheduledAt = new Date(utcMs).toISOString();
+  const parsed = kstScheduleFromUtc(scheduledAt);
+  if (parsed === null || parsed.scheduledDate !== date || parsed.scheduledTime !== time)
+    return null;
+  return { scheduledDate: date, scheduledTime: time, scheduledAt };
+}
+
+export function kstScheduleFromUtc(scheduledAt: string): {
+  readonly scheduledDate: string;
+  readonly scheduledTime: string;
+} | null {
+  if (typeof scheduledAt !== "string") return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(scheduledAt)) return null;
+  const timestamp = Date.parse(scheduledAt);
+  if (!Number.isFinite(timestamp)) return null;
+  if (new Date(timestamp).toISOString() !== scheduledAt) return null;
+  const kst = new Date(timestamp + KST_UTC_OFFSET_MS);
+  const date = `${String(kst.getUTCFullYear()).padStart(4, "0")}-${String(kst.getUTCMonth() + 1).padStart(2, "0")}-${String(kst.getUTCDate()).padStart(2, "0")}`;
+  const time = `${String(kst.getUTCHours()).padStart(2, "0")}:${String(kst.getUTCMinutes()).padStart(2, "0")}`;
+  return { scheduledDate: date, scheduledTime: time };
+}
+
+export function isKstSlotAligned(scheduledTime: string, slotMinutes: ScheduleSlotMinutes): boolean {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(scheduledTime);
+  if (match === null) return false;
+  return (Number(match[1]) * 60 + Number(match[2])) % slotMinutes === 0;
+}
+
+export function kstSlotLabel(date: string, time: string): string {
+  return `${date} ${time} KST`;
+}
+
+export interface TargetBindingFields {
+  readonly workspaceId: WorkspaceId;
+  readonly jobId: string;
+  readonly jobRevision: number;
+  readonly draftId: string;
+  readonly draftRevision: number;
+  readonly brandRevision: number;
+  readonly artifactId: string;
+  readonly mediaSha256: string;
+  readonly mediaByteSize: number;
+  readonly mediaKind: VideoArtifactKind;
+  readonly mediaMimeType: VideoArtifactMimeType;
+  readonly mediaFilename: string;
+  readonly format: DeliveryFormat;
+  readonly channel: StoryChannel;
+  readonly account: string;
+  readonly title: string;
+  readonly caption: string;
+  readonly scheduledDate: string;
+  readonly scheduledTime: string;
+  readonly scheduledTimezone: ScheduleTimezone;
+  readonly scheduledAt: string;
+}
+
+/** Canonical tuple hashed into bindingSha256 for exact snapshot-bound approvals. */
+export function targetBindingTuple(target: TargetBindingFields): readonly unknown[] {
+  return [
+    target.workspaceId,
+    target.jobId,
+    target.jobRevision,
+    target.draftId,
+    target.draftRevision,
+    target.brandRevision,
+    target.artifactId,
+    target.mediaSha256,
+    target.mediaByteSize,
+    target.mediaKind,
+    target.mediaMimeType,
+    target.mediaFilename,
+    target.format,
+    target.channel,
+    target.account,
+    target.title,
+    target.caption,
+    target.scheduledDate,
+    target.scheduledTime,
+    target.scheduledTimezone,
+    target.scheduledAt,
+  ];
+}
+
+export function targetBindingSha256(target: TargetBindingFields): string {
+  return sha256HexUtf8(JSON.stringify(targetBindingTuple(target)));
+}
+
+export interface TargetInput {
+  readonly artifactId: string;
+  readonly format: DeliveryFormat;
+  readonly channel: StoryChannel;
+  readonly account: string;
+  readonly title: string;
+  readonly caption: string;
+  readonly scheduledDate: string;
+  readonly scheduledTime: string;
+}
+
+export interface CreateTargetRequest {
+  readonly jobId: string;
+  readonly expectedJobRevision: number;
+  readonly expectedDraftRevision: number;
+  readonly expectedBrandRevision: number;
+  readonly input: TargetInput;
+}
+
+export interface SaveTargetRequest {
+  readonly targetId: string;
+  readonly expectedRevision: number;
+  readonly input: TargetInput;
+}
+
+export interface TargetApprovalRequest {
+  readonly targetId: string;
+  readonly expectedRevision: number;
+  readonly confirmedBindingSha256: string;
+}
+
+export interface TargetRevocationRequest {
+  readonly targetId: string;
+  readonly expectedRevision: number;
+}
+
+export interface ReviewTarget {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly jobId: string;
+  readonly jobRevision: number;
+  readonly draftId: string;
+  readonly draftRevision: number;
+  readonly brandRevision: number;
+  readonly artifactId: string;
+  readonly mediaSha256: string;
+  readonly mediaByteSize: number;
+  readonly mediaKind: VideoArtifactKind;
+  readonly mediaMimeType: VideoArtifactMimeType;
+  readonly mediaFilename: string;
+  readonly format: DeliveryFormat;
+  readonly channel: StoryChannel;
+  readonly account: string;
+  readonly title: string;
+  readonly caption: string;
+  readonly scheduledDate: string;
+  readonly scheduledTime: string;
+  readonly scheduledTimezone: ScheduleTimezone;
+  readonly scheduledAt: string;
+  readonly status: TargetStatus;
+  readonly bindingSha256: string;
+  readonly approvalId: string | null;
+  readonly revision: number;
+  readonly approvedAt: string | null;
+  readonly revokedAt: string | null;
+  readonly revokedReason: TargetRevokeReason | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TargetApproval {
+  readonly id: string;
+  readonly workspaceId: WorkspaceId;
+  readonly targetId: string;
+  readonly targetRevision: number;
+  readonly bindingSha256: string;
+  readonly status: TargetApprovalStatus;
+  readonly revokeReason: TargetRevokeReason | null;
+  readonly approvedAt: string;
+  readonly revokedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TargetStudioData {
+  readonly targets: readonly ReviewTarget[];
+  readonly approvals: readonly TargetApproval[];
+}
+
+export interface TargetStudioResponse {
+  readonly targets: readonly ReviewTarget[];
+  readonly approvals: readonly TargetApproval[];
+}
+
+export interface TargetMutationResponse extends TargetStudioData {
+  readonly target: ReviewTarget;
+  readonly approval: TargetApproval | null;
+}
+
+export interface TargetStudioDataInput {
+  readonly targets: readonly ReviewTarget[];
+  readonly approvals: readonly TargetApproval[];
 }
 
 export const STUDIO_ERROR_CODES = [
