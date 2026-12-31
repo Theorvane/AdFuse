@@ -39,6 +39,8 @@ import {
 import { WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
 import { Composer } from "./composer/Composer.tsx";
 import { CostStudio } from "./cost/CostStudio.tsx";
+import { HostStatus } from "./host/HostStatus.tsx";
+import type { HostCapability } from "./host/host-capability.ts";
 import { BrandKit } from "./settings/BrandKit.tsx";
 import { Settings } from "./settings/Settings.tsx";
 import type { StudioClient } from "./sources/client.ts";
@@ -252,7 +254,13 @@ function BrandMark() {
   );
 }
 
-export function App({ client }: { readonly client: StudioClient }) {
+export function App({
+  client,
+  hostCapability,
+}: {
+  readonly client: StudioClient;
+  readonly hostCapability: HostCapability;
+}) {
   const [seedNow] = useState(() => Date.now());
   const [now, setNow] = useState(seedNow);
   const [route, setRoute] = useState<Route>(() => routeFromHash(window.location.hash));
@@ -526,6 +534,7 @@ export function App({ client }: { readonly client: StudioClient }) {
               </div>
 
               <div className="topbar-actions">
+                <HostStatus capability={hostCapability} />
                 <Button asChild className="topbar-new ctl" size="sm" variant="primary">
                   <a href="#/composer">
                     <span aria-hidden="true">+</span> 새 캠페인
