@@ -7,12 +7,25 @@ import {
   type BrandKitInput,
   type BrandSnapshot,
   type BrandTone,
+  type BudgetLedgerEntry,
   brandPresetFor,
+  COST_ESTIMATE_TTL_MS,
+  COST_EXECUTION_MODE,
+  COST_FREE_PATH_KRW,
+  COST_MOCK_LINE_ITEMS,
+  COST_MOCK_TOTAL_KRW,
   type ComposerState,
   type ComposerStateInput,
+  type CostApproval,
+  type CostBudgetSummary,
+  type CostEstimate,
+  type CostReleaseDisposition,
   DELIVERY_FORMATS,
   type DeliveryFormat,
   isBrandTone,
+  isCostApprovalId,
+  isCostEstimateId,
+  isCostReleaseDisposition,
   isDeliveryFormat,
   isHexColor,
   isIncrementableRevision,
@@ -51,28 +64,41 @@ import {
   type VideoRenderJob,
   type VideoStudioState,
   type VideoStudioStateInput,
+  type WorkspaceId,
   type WorkspaceSettings,
   type WorkspaceSettingsInput,
 } from "../src/studio.ts";
 import {
+  consumeStudioCostApproval,
   getStudioBrandKit,
+  getStudioBudgetSummary,
   getStudioComposerState,
+  getStudioCostApproval,
+  getStudioCostEstimate,
   getStudioSource,
   getStudioStoryboardDraft,
   getStudioVideoArtifactContent,
   getStudioVideoRenderJob,
   getStudioVideoStudioState,
   getStudioWorkspaceSettings,
+  insertStudioCostEstimate,
   insertStudioSource,
   insertStudioStoryboardDraft,
   insertStudioVideoArtifact,
   insertStudioVideoRenderJob,
+  invalidateStudioCostEstimate,
+  listStudioBudgetLedgerEntries,
+  listStudioCostApprovals,
+  listStudioCostEstimates,
   listStudioSources,
   listStudioStoryboardDrafts,
   listStudioVideoArtifacts,
   listStudioVideoRenderJobs,
   reapplyStudioStoryboardBrand,
+  releaseStudioCostApproval,
+  reserveStudioCostApproval,
   resetStudioWorkspaceConfig,
+  sweepStudioCostExpiry,
   updateStudioBrandKit,
   updateStudioComposerState,
   updateStudioSource,
@@ -162,6 +188,40 @@ export type VideoArtifactContentResult =
     }
   | ServiceFailure;
 
+export type CostStudioServiceResult =
+  | {
+      readonly ok: true;
+      readonly estimates: CostEstimate[];
+      readonly approvals: CostApproval[];
+      readonly ledger: BudgetLedgerEntry[];
+      readonly budget: CostBudgetSummary;
+    }
+  | ServiceFailure;
+
+export type CreateCostEstimateServiceResult =
+  | {
+      readonly ok: true;
+      readonly estimate: CostEstimate;
+      readonly estimates: CostEstimate[];
+      readonly approvals: CostApproval[];
+      readonly ledger: BudgetLedgerEntry[];
+      readonly budget: CostBudgetSummary;
+    }
+  | ServiceFailure;
+
+export type CostApprovalActionServiceResult =
+  | {
+      readonly ok: true;
+      readonly estimate: CostEstimate;
+      readonly approval: CostApproval;
+      readonly ledgerEntry: BudgetLedgerEntry;
+      readonly estimates: CostEstimate[];
+      readonly approvals: CostApproval[];
+      readonly ledger: BudgetLedgerEntry[];
+      readonly budget: CostBudgetSummary;
+    }
+  | ServiceFailure;
+
 export interface StudioService {
   listSources(workspaceId: string): ListSourcesResult;
   saveSource(workspaceId: string, payload: unknown): SaveSourceResult;
@@ -179,6 +239,15 @@ export interface StudioService {
   createVideoJob(workspaceId: string, payload: unknown): SaveVideoRenderJobResult;
   saveVideoArtifact(workspaceId: string, payload: unknown): SaveVideoArtifactResult;
   getVideoArtifactContent(workspaceId: string, artifactId: string): VideoArtifactContentResult;
+  getCostStudio(workspaceId: string): CostStudioServiceResult;
+  createCostEstimate(workspaceId: string, payload: unknown): CreateCostEstimateServiceResult;
+  approveCostEstimate(workspaceId: string, payload: unknown): CostApprovalActionServiceResult;
+  consumeCostApproval(workspaceId: string, payload: unknown): CostApprovalActionServiceResult;
+  releaseCostApproval(workspaceId: string, payload: unknown): CostApprovalActionServiceResult;
+}
+
+export interface StudioServiceOptions {
+  readonly now?: () => Date;
 }
 
 function invalid(message: string, issues?: readonly string[]): ServiceFailure {
@@ -1007,7 +1076,71 @@ function buildStoryboardTemplate(
   };
 }
 
-export function createStudioService(db: DatabaseSync): StudioService {
+function costBindingSha256(job: VideoRenderJob): string {
+  const binding = {
+    jobId: job.id,
+    jobRevision: job.revision,
+    draftId: job.draftId,
+    draftRevision: job.draftRevision,
+    brandRevision: job.brandRevision,
+    snapshot: job.snapshot,
+  };
+  return createHash("sha256").update(JSON.stringify(binding)).digest("hex");
+}
+
+function isCostEstimateBindingCurrent(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  estimate: CostEstimate,
+): boolean {
+  const job = getStudioVideoRenderJob(db, workspaceId, estimate.jobId);
+  if (
+    job === null ||
+    job.revision !== estimate.jobRevision ||
+    job.draftId !== estimate.draftId ||
+    job.draftRevision !== estimate.draftRevision ||
+    job.brandRevision !== estimate.brandRevision
+  ) {
+    return false;
+  }
+  const draft = getStudioStoryboardDraft(db, workspaceId, estimate.draftId);
+  if (draft === null || draft.revision !== estimate.draftRevision) return false;
+  const brand = getStudioBrandKit(db, workspaceId);
+  if (brand.revision !== estimate.brandRevision) return false;
+  return costBindingSha256(job) === estimate.bindingSha256;
+}
+
+function readStudioCostData(db: DatabaseSync, workspaceId: WorkspaceId) {
+  return {
+    estimates: listStudioCostEstimates(db, workspaceId),
+    approvals: listStudioCostApprovals(db, workspaceId),
+    ledger: listStudioBudgetLedgerEntries(db, workspaceId),
+    budget: getStudioBudgetSummary(db, workspaceId),
+  };
+}
+
+function sweepStudioCostState(db: DatabaseSync, workspaceId: WorkspaceId, nowIso: string): void {
+  sweepStudioCostExpiry(db, workspaceId, nowIso);
+  const active = listStudioCostEstimates(db, workspaceId).filter(
+    (estimate) => estimate.status === "pending" || estimate.status === "approved",
+  );
+  for (const estimate of active) {
+    if (!isCostEstimateBindingCurrent(db, workspaceId, estimate)) {
+      invalidateStudioCostEstimate(db, {
+        workspaceId,
+        estimateId: estimate.id,
+        expectedRevision: estimate.revision,
+        nowIso,
+      });
+    }
+  }
+}
+
+export function createStudioService(
+  db: DatabaseSync,
+  options: StudioServiceOptions = {},
+): StudioService {
+  const clock = options.now ?? (() => new Date());
   return {
     listSources(workspaceId) {
       if (!isWorkspaceId(workspaceId)) {
@@ -1662,6 +1795,351 @@ export function createStudioService(db: DatabaseSync): StudioService {
         return invalid("Video artifact was not found in the target workspace.");
       }
       return { ok: true, artifact: content.artifact, bytes: content.bytes };
+    },
+
+    getCostStudio(workspaceId) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      const nowIso = clock().toISOString();
+      sweepStudioCostState(db, workspaceId, nowIso);
+      return { ok: true, ...readStudioCostData(db, workspaceId) };
+    },
+
+    createCostEstimate(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const jobId = isVideoJobId(record.jobId) ? record.jobId : null;
+      if (jobId === null) issues.push("jobId must be a valid video job id");
+      const expectedJobRevision = isIncrementableRevision(record.expectedJobRevision)
+        ? record.expectedJobRevision
+        : null;
+      if (expectedJobRevision === null) {
+        issues.push("expectedJobRevision must be a positive safe integer.");
+      }
+      const expectedDraftRevision = isIncrementableRevision(record.expectedDraftRevision)
+        ? record.expectedDraftRevision
+        : null;
+      if (expectedDraftRevision === null) {
+        issues.push("expectedDraftRevision must be a positive safe integer.");
+      }
+      const expectedBrandRevision = isIncrementableRevision(record.expectedBrandRevision)
+        ? record.expectedBrandRevision
+        : null;
+      if (expectedBrandRevision === null) {
+        issues.push("expectedBrandRevision must be a positive safe integer.");
+      }
+      if (
+        issues.length > 0 ||
+        jobId === null ||
+        expectedJobRevision === null ||
+        expectedDraftRevision === null ||
+        expectedBrandRevision === null
+      ) {
+        return invalid("Cost estimate request is invalid.", issues);
+      }
+      const observed = clock();
+      const nowIso = observed.toISOString();
+      sweepStudioCostState(db, workspaceId, nowIso);
+      const job = getStudioVideoRenderJob(db, workspaceId, jobId);
+      if (job === null || job.revision !== expectedJobRevision) {
+        return conflict(
+          "Video render job was not found in the target workspace or has a stale revision. Reload and try again.",
+        );
+      }
+      const draft = getStudioStoryboardDraft(db, workspaceId, job.draftId);
+      if (
+        draft === null ||
+        job.draftRevision !== expectedDraftRevision ||
+        draft.revision !== expectedDraftRevision
+      ) {
+        return conflict(
+          "Storyboard draft was not found in the target workspace or has a stale revision. Reload and try again.",
+        );
+      }
+      const brandKit = getStudioBrandKit(db, workspaceId);
+      if (
+        brandKit.revision !== expectedBrandRevision ||
+        job.brandRevision !== expectedBrandRevision
+      ) {
+        return conflict(
+          "Brand kit revision is stale for the target workspace. Reload and try again.",
+        );
+      }
+      const estimate: CostEstimate = {
+        id: `est_${randomUUID()}`,
+        workspaceId,
+        jobId: job.id,
+        jobRevision: job.revision,
+        draftId: job.draftId,
+        draftRevision: job.draftRevision,
+        brandRevision: job.brandRevision,
+        bindingSha256: costBindingSha256(job),
+        executionMode: COST_EXECUTION_MODE,
+        items: COST_MOCK_LINE_ITEMS.map((item) => ({ ...item })),
+        totalKrw: COST_MOCK_TOTAL_KRW,
+        freePathKrw: COST_FREE_PATH_KRW,
+        status: "pending",
+        approvalId: null,
+        revision: 1,
+        expiresAt: new Date(observed.getTime() + COST_ESTIMATE_TTL_MS).toISOString(),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      insertStudioCostEstimate(db, estimate);
+      const stored = getStudioCostEstimate(db, workspaceId, estimate.id);
+      if (stored === null) {
+        throw new Error(`Inserted cost estimate ${estimate.id} was not found`);
+      }
+      return { ok: true, estimate: stored, ...readStudioCostData(db, workspaceId) };
+    },
+
+    approveCostEstimate(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const estimateId = isCostEstimateId(record.estimateId) ? record.estimateId : null;
+      if (estimateId === null) issues.push("estimateId must be a valid cost estimate id");
+      const expectedRevision = isIncrementableRevision(record.expectedRevision)
+        ? record.expectedRevision
+        : null;
+      if (expectedRevision === null) {
+        issues.push("expectedRevision must be a positive safe integer.");
+      }
+      if (record.executionMode !== COST_EXECUTION_MODE) {
+        issues.push("executionMode must be simulated; real paid generation is disabled.");
+      }
+      const confirmedTotalKrw =
+        typeof record.confirmedTotalKrw === "number" &&
+        Number.isInteger(record.confirmedTotalKrw) &&
+        record.confirmedTotalKrw >= 0 &&
+        record.confirmedTotalKrw <= 1_000_000_000
+          ? record.confirmedTotalKrw
+          : null;
+      if (confirmedTotalKrw === null) {
+        issues.push("confirmedTotalKrw must be an integer between 0 and 1000000000.");
+      }
+      if (
+        issues.length > 0 ||
+        estimateId === null ||
+        expectedRevision === null ||
+        confirmedTotalKrw === null
+      ) {
+        return invalid("Cost approval request is invalid.", issues);
+      }
+      const nowIso = clock().toISOString();
+      sweepStudioCostState(db, workspaceId, nowIso);
+      const estimate = getStudioCostEstimate(db, workspaceId, estimateId);
+      if (
+        estimate === null ||
+        estimate.revision !== expectedRevision ||
+        estimate.status !== "pending"
+      ) {
+        return conflict(
+          "Cost estimate was not found in the target workspace, is not pending, or has a stale revision. Reload and try again.",
+        );
+      }
+      if (!isCostEstimateBindingCurrent(db, workspaceId, estimate)) {
+        invalidateStudioCostEstimate(db, {
+          workspaceId,
+          estimateId: estimate.id,
+          expectedRevision: estimate.revision,
+          nowIso,
+        });
+        return conflict(
+          "Cost estimate binding changed after the estimate was created. Create a fresh estimate and approval.",
+        );
+      }
+      if (confirmedTotalKrw !== estimate.totalKrw) {
+        return invalid("Cost approval confirmation does not match the estimate total.", [
+          "confirmedTotalKrw must equal the current estimate totalKrw.",
+        ]);
+      }
+      const reserved = reserveStudioCostApproval(db, {
+        workspaceId,
+        estimateId,
+        expectedEstimateRevision: expectedRevision,
+        nowIso,
+      });
+      if (!reserved.ok) {
+        return conflict(
+          reserved.reason === "budget"
+            ? "Insufficient available monthly budget to reserve this cost estimate for the target workspace."
+            : "Cost estimate is no longer pending or is already approved for the target workspace. Reload and try again.",
+        );
+      }
+      return {
+        ok: true,
+        estimate: reserved.estimate,
+        approval: reserved.approval,
+        ledgerEntry: reserved.reserveEntry,
+        ...readStudioCostData(db, workspaceId),
+      };
+    },
+
+    consumeCostApproval(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const approvalId = isCostApprovalId(record.approvalId) ? record.approvalId : null;
+      if (approvalId === null) issues.push("approvalId must be a valid cost approval id");
+      const expectedRevision = isIncrementableRevision(record.expectedRevision)
+        ? record.expectedRevision
+        : null;
+      if (expectedRevision === null) {
+        issues.push("expectedRevision must be a positive safe integer.");
+      }
+      if (record.executionMode !== COST_EXECUTION_MODE) {
+        issues.push("executionMode must be simulated; real paid generation is disabled.");
+      }
+      if (issues.length > 0 || approvalId === null || expectedRevision === null) {
+        return invalid("Cost consumption request is invalid.", issues);
+      }
+      const nowIso = clock().toISOString();
+      sweepStudioCostState(db, workspaceId, nowIso);
+      const approval = getStudioCostApproval(db, workspaceId, approvalId);
+      if (
+        approval === null ||
+        approval.revision !== expectedRevision ||
+        approval.status !== "reserved"
+      ) {
+        return conflict(
+          "Cost approval was not found in the target workspace, is not reserved, or has already been consumed, released, expired, invalidated, or updated. Reload and try again.",
+        );
+      }
+      const estimate = getStudioCostEstimate(db, workspaceId, approval.estimateId);
+      if (
+        estimate === null ||
+        estimate.status !== "approved" ||
+        !isCostEstimateBindingCurrent(db, workspaceId, estimate)
+      ) {
+        if (
+          estimate !== null &&
+          (estimate.status === "pending" || estimate.status === "approved")
+        ) {
+          invalidateStudioCostEstimate(db, {
+            workspaceId,
+            estimateId: estimate.id,
+            expectedRevision: estimate.revision,
+            nowIso,
+          });
+        }
+        return conflict(
+          "Cost approval binding is no longer current for the target workspace. Create a fresh estimate and approval.",
+        );
+      }
+      const consumed = consumeStudioCostApproval(db, {
+        workspaceId,
+        approvalId,
+        expectedRevision,
+        nowIso,
+      });
+      if (!consumed.ok) {
+        return conflict(
+          "Cost approval is no longer reserved or has already been settled. Reload and try again.",
+        );
+      }
+      return {
+        ok: true,
+        estimate: consumed.estimate,
+        approval: consumed.approval,
+        ledgerEntry: consumed.ledgerEntry,
+        ...readStudioCostData(db, workspaceId),
+      };
+    },
+
+    releaseCostApproval(workspaceId, payload) {
+      if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
+      if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+        return invalid("Request body must be a JSON object.");
+      }
+      const record = payload as Record<string, unknown>;
+      const issues: string[] = [];
+      const approvalId = isCostApprovalId(record.approvalId) ? record.approvalId : null;
+      if (approvalId === null) issues.push("approvalId must be a valid cost approval id");
+      const expectedRevision = isIncrementableRevision(record.expectedRevision)
+        ? record.expectedRevision
+        : null;
+      if (expectedRevision === null) {
+        issues.push("expectedRevision must be a positive safe integer.");
+      }
+      const disposition: CostReleaseDisposition | null =
+        record.disposition === undefined
+          ? "released"
+          : isCostReleaseDisposition(record.disposition)
+            ? record.disposition
+            : null;
+      if (disposition === null) {
+        issues.push("disposition must be one of: declined, released");
+      }
+      if (
+        issues.length > 0 ||
+        approvalId === null ||
+        expectedRevision === null ||
+        disposition === null
+      ) {
+        return invalid("Cost release request is invalid.", issues);
+      }
+      const nowIso = clock().toISOString();
+      sweepStudioCostState(db, workspaceId, nowIso);
+      const approval = getStudioCostApproval(db, workspaceId, approvalId);
+      if (
+        approval === null ||
+        approval.revision !== expectedRevision ||
+        approval.status !== "reserved"
+      ) {
+        return conflict(
+          "Cost approval was not found in the target workspace, is not reserved, or has already been settled or updated. Reload and try again.",
+        );
+      }
+      const estimate = getStudioCostEstimate(db, workspaceId, approval.estimateId);
+      if (
+        estimate === null ||
+        estimate.status !== "approved" ||
+        !isCostEstimateBindingCurrent(db, workspaceId, estimate)
+      ) {
+        if (
+          estimate !== null &&
+          (estimate.status === "pending" || estimate.status === "approved")
+        ) {
+          invalidateStudioCostEstimate(db, {
+            workspaceId,
+            estimateId: estimate.id,
+            expectedRevision: estimate.revision,
+            nowIso,
+          });
+        }
+        return conflict(
+          "Cost approval binding is no longer current for the target workspace. Create a fresh estimate and approval.",
+        );
+      }
+      const released = releaseStudioCostApproval(db, {
+        workspaceId,
+        approvalId,
+        expectedRevision,
+        disposition,
+        nowIso,
+      });
+      if (!released.ok) {
+        return conflict(
+          "Cost approval is no longer reserved or has already been settled. Reload and try again.",
+        );
+      }
+      return {
+        ok: true,
+        estimate: released.estimate,
+        approval: released.approval,
+        ledgerEntry: released.ledgerEntry,
+        ...readStudioCostData(db, workspaceId),
+      };
     },
   };
 }

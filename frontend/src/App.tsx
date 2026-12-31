@@ -38,18 +38,21 @@ import {
 } from "./calendar/calendar.ts";
 import { createWorkspaceFixtures, WORKSPACE_MAP, WORKSPACES } from "./calendar/fixtures.ts";
 import { Composer } from "./composer/Composer.tsx";
+import { CostStudio } from "./cost/CostStudio.tsx";
 import { BrandKit } from "./settings/BrandKit.tsx";
 import { Settings } from "./settings/Settings.tsx";
 import type { StudioClient } from "./sources/client.ts";
 import { Sources } from "./sources/Sources.tsx";
 import { VideoStudio } from "./video/VideoStudio.tsx";
 
-type Route = "calendar" | "composer" | "video" | "sources" | "brand" | "analytics" | "settings";
+type Route =
+  "calendar" | "composer" | "video" | "cost" | "sources" | "brand" | "analytics" | "settings";
 
 const ROUTES: readonly Route[] = [
   "calendar",
   "composer",
   "video",
+  "cost",
   "sources",
   "brand",
   "analytics",
@@ -60,6 +63,7 @@ const NAV_ITEMS: readonly { readonly id: Route; readonly label: string }[] = [
   { id: "calendar", label: "런치 캘린더" },
   { id: "composer", label: "컴포저" },
   { id: "video", label: "로컬 비디오" },
+  { id: "cost", label: "비용 승인" },
   { id: "sources", label: "소스" },
   { id: "brand", label: "미디어 · 브랜드 키트" },
   { id: "analytics", label: "애널리틱스" },
@@ -146,6 +150,23 @@ function NavIcon({ route }: { readonly route: Route }) {
       >
         <rect height="14" rx="2" width="18" x="3" y="5" />
         <path d="m10 9 5 3-5 3V9Z" />
+      </svg>
+    );
+  }
+  if (route === "cost") {
+    return (
+      <svg
+        aria-hidden="true"
+        fill="none"
+        focusable="false"
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth="1.7"
+        viewBox="0 0 24 24"
+      >
+        <rect height="16" rx="2" width="18" x="3" y="4" />
+        <path d="M3 9h18M8 14h4M8 17h7" />
       </svg>
     );
   }
@@ -606,6 +627,13 @@ export function App({ client }: { readonly client: StudioClient }) {
                 />
               ) : route === "video" ? (
                 <VideoStudio
+                  client={client}
+                  key={workspaceId}
+                  workspaceId={workspaceId}
+                  workspaceName={workspace.name}
+                />
+              ) : route === "cost" ? (
+                <CostStudio
                   client={client}
                   key={workspaceId}
                   workspaceId={workspaceId}

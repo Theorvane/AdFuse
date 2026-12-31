@@ -497,7 +497,7 @@ export function createVideoStudioFlow(client: StudioClient, workspaceId: string)
           code: "unavailable",
           title: "내보내기 또는 저장이 진행 중입니다.",
           detail:
-            "내보내기 또는 아티팩트 저장이 끝난 뒤 다시 시도해 주세요. 완료된 내보내기는 자동으로 저장되지 않습니다.",
+            "내보내기 또는 아티팩트 저장이 끝난 뒤 다시 시도해 주세요. 완료된 내보내기와 프레임은 저장이 끝나면 자동으로 저장됩니다.",
           issues: [],
         },
         jobNotice: null,

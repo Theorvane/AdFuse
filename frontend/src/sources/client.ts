@@ -1,11 +1,26 @@
 import {
+  type ApproveCostEstimateRequest,
   type BrandKit,
   type BrandKitInput,
   type BrandSnapshot,
+  type BudgetLedgerEntry,
   brandPresetFor,
   type ChannelConnections,
+  COST_EXECUTION_MODE,
+  COST_MOCK_LINE_ITEMS,
+  COST_MOCK_TOTAL_KRW,
   type ComposerState,
   type ComposerStateInput,
+  type ConsumeCostApprovalRequest,
+  type CostApproval,
+  type CostApprovalActionResponse,
+  type CostBudgetSummary,
+  type CostEstimate,
+  type CostEstimateResponse,
+  type CostLineItem,
+  type CostReleaseDisposition,
+  type CostStudioData,
+  type CreateCostEstimateRequest,
   type CreateStoryboardDraftRequest,
   type CreateStoryboardDraftResponse,
   type CreateVideoRenderJobRequest,
@@ -13,6 +28,15 @@ import {
   type DeliveryFormat,
   isBrandPresetId,
   isBrandTone,
+  isBudgetLedgerEntryId,
+  isBudgetLedgerEntryType,
+  isCostApprovalId,
+  isCostApprovalStatus,
+  isCostEstimateId,
+  isCostEstimateStatus,
+  isCostLineItemKind,
+  isCostReleaseDisposition,
+  isCostSpendKind,
   isDeliveryFormat,
   isHexColor,
   isIncrementableRevision,
@@ -32,6 +56,7 @@ import {
   type MediaAsset,
   type MediaAssetKind,
   type ReapplyBrandSnapshotRequest,
+  type ReleaseCostApprovalRequest,
   type ResetWorkspaceConfigRequest,
   type SaveBrandKitRequest,
   type SaveComposerStateRequest,
@@ -143,6 +168,23 @@ export interface StudioClient {
     artifactId: string,
     expected?: { readonly byteSize: number; readonly sha256: string },
   ): Promise<Uint8Array>;
+  getCostStudio(workspaceId: string): Promise<CostStudioData>;
+  createCostEstimate(
+    workspaceId: string,
+    input: CreateCostEstimateRequest,
+  ): Promise<CostEstimateResponse>;
+  approveCostEstimate(
+    workspaceId: string,
+    input: ApproveCostEstimateRequest,
+  ): Promise<CostApprovalActionResponse>;
+  consumeCostApproval(
+    workspaceId: string,
+    input: ConsumeCostApprovalRequest,
+  ): Promise<CostApprovalActionResponse>;
+  releaseCostApproval(
+    workspaceId: string,
+    input: ReleaseCostApprovalRequest,
+  ): Promise<CostApprovalActionResponse>;
 }
 
 export interface StudioClientOptions {
@@ -735,6 +777,499 @@ function parseVideoArtifact(value: unknown): VideoArtifact | null {
   };
 }
 
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseCostLineItem(value: unknown): CostLineItem | null {
+  if (!isRecord(value)) return null;
+  if (!isCostLineItemKind(value.kind)) return null;
+  if (!isCanonicalText(value.label, 60) || !isCanonicalText(value.unit, 20)) return null;
+  if (
+    typeof value.quantity !== "number" ||
+    !Number.isSafeInteger(value.quantity) ||
+    value.quantity < 1 ||
+    !isNonNegativeSafeInteger(value.unitPriceKrw) ||
+    !isNonNegativeSafeInteger(value.amountKrw) ||
+    value.amountKrw !== value.quantity * value.unitPriceKrw
+  ) {
+    return null;
+  }
+  if (!isCostSpendKind(value.spendKind) || value.spendKind !== "simulated") return null;
+  if (value.approvalRequired !== true) return null;
+  return {
+    kind: value.kind,
+    label: value.label,
+    unit: value.unit,
+    quantity: value.quantity,
+    unitPriceKrw: value.unitPriceKrw,
+    amountKrw: value.amountKrw,
+    spendKind: "simulated",
+    approvalRequired: true,
+  };
+}
+
+function sameCostLineItem(left: CostLineItem, right: CostLineItem): boolean {
+  return (
+    left.kind === right.kind &&
+    left.label === right.label &&
+    left.unit === right.unit &&
+    left.quantity === right.quantity &&
+    left.unitPriceKrw === right.unitPriceKrw &&
+    left.amountKrw === right.amountKrw &&
+    left.spendKind === right.spendKind &&
+    left.approvalRequired === right.approvalRequired
+  );
+}
+
+function parseCostLineItems(value: unknown): CostLineItem[] | null {
+  if (!Array.isArray(value) || value.length !== COST_MOCK_LINE_ITEMS.length) return null;
+  const items: CostLineItem[] = [];
+  const seenKinds = new Set<string>();
+  const mockByKind = new Map(COST_MOCK_LINE_ITEMS.map((item) => [item.kind, item]));
+  for (const candidate of value) {
+    const item = parseCostLineItem(candidate);
+    if (item === null || seenKinds.has(item.kind)) return null;
+    const mock = mockByKind.get(item.kind);
+    if (mock === undefined || !sameCostLineItem(item, mock)) return null;
+    seenKinds.add(item.kind);
+    items.push(item);
+  }
+  if (seenKinds.size !== COST_MOCK_LINE_ITEMS.length) return null;
+  return items;
+}
+
+function parseCostEstimate(value: unknown): CostEstimate | null {
+  if (!isRecord(value)) return null;
+  const {
+    id,
+    workspaceId,
+    jobId,
+    jobRevision,
+    draftId,
+    draftRevision,
+    brandRevision,
+    bindingSha256,
+    executionMode,
+    items,
+    totalKrw,
+    freePathKrw,
+    status,
+    approvalId,
+    revision,
+    expiresAt,
+    createdAt,
+    updatedAt,
+  } = value;
+  if (
+    !isCostEstimateId(id) ||
+    !isWorkspaceId(workspaceId) ||
+    !isVideoJobId(jobId) ||
+    !isResourceId(draftId) ||
+    !isPositiveSafeRevision(jobRevision) ||
+    !isPositiveSafeRevision(draftRevision) ||
+    !isPositiveSafeRevision(brandRevision) ||
+    typeof bindingSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(bindingSha256) ||
+    executionMode !== COST_EXECUTION_MODE ||
+    totalKrw !== COST_MOCK_TOTAL_KRW ||
+    freePathKrw !== 0 ||
+    !isCostEstimateStatus(status) ||
+    !isPositiveSafeRevision(revision) ||
+    typeof expiresAt !== "string" ||
+    typeof createdAt !== "string" ||
+    typeof updatedAt !== "string"
+  ) {
+    return null;
+  }
+  const parsedItems = parseCostLineItems(items);
+  if (parsedItems === null) return null;
+  if (approvalId !== null && !isCostApprovalId(approvalId)) return null;
+  if (status === "pending" && approvalId !== null) return null;
+  if (
+    (status === "approved" ||
+      status === "consumed" ||
+      status === "declined" ||
+      status === "released") &&
+    approvalId === null
+  ) {
+    return null;
+  }
+  return {
+    id,
+    workspaceId,
+    jobId,
+    jobRevision,
+    draftId,
+    draftRevision,
+    brandRevision,
+    bindingSha256,
+    executionMode: COST_EXECUTION_MODE,
+    items: parsedItems,
+    totalKrw: COST_MOCK_TOTAL_KRW,
+    freePathKrw: 0,
+    status,
+    approvalId,
+    revision,
+    expiresAt,
+    createdAt,
+    updatedAt,
+  };
+}
+
+function parseCostApproval(value: unknown): CostApproval | null {
+  if (!isRecord(value)) return null;
+  const {
+    id,
+    workspaceId,
+    estimateId,
+    jobId,
+    jobRevision,
+    draftId,
+    draftRevision,
+    brandRevision,
+    bindingSha256,
+    executionMode,
+    spendKind,
+    amountKrw,
+    status,
+    revision,
+    expiresAt,
+    approvedAt,
+    settledAt,
+    createdAt,
+    updatedAt,
+  } = value;
+  if (
+    !isCostApprovalId(id) ||
+    !isWorkspaceId(workspaceId) ||
+    !isCostEstimateId(estimateId) ||
+    !isVideoJobId(jobId) ||
+    !isResourceId(draftId) ||
+    !isPositiveSafeRevision(jobRevision) ||
+    !isPositiveSafeRevision(draftRevision) ||
+    !isPositiveSafeRevision(brandRevision) ||
+    typeof bindingSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(bindingSha256) ||
+    executionMode !== COST_EXECUTION_MODE ||
+    !isCostSpendKind(spendKind) ||
+    !isNonNegativeSafeInteger(amountKrw) ||
+    !isCostApprovalStatus(status) ||
+    !isPositiveSafeRevision(revision) ||
+    typeof expiresAt !== "string" ||
+    typeof approvedAt !== "string" ||
+    typeof createdAt !== "string" ||
+    typeof updatedAt !== "string"
+  ) {
+    return null;
+  }
+  const settledAtValue: string | null = typeof settledAt === "string" ? settledAt : null;
+  if (status === "reserved" ? settledAtValue !== null : settledAtValue === null) return null;
+  return {
+    id,
+    workspaceId,
+    estimateId,
+    jobId,
+    jobRevision,
+    draftId,
+    draftRevision,
+    brandRevision,
+    bindingSha256,
+    executionMode: COST_EXECUTION_MODE,
+    spendKind,
+    amountKrw,
+    status,
+    revision,
+    expiresAt,
+    approvedAt,
+    settledAt: settledAtValue,
+    createdAt,
+    updatedAt,
+  };
+}
+
+function parseBudgetLedgerEntry(value: unknown): BudgetLedgerEntry | null {
+  if (!isRecord(value)) return null;
+  const {
+    id,
+    workspaceId,
+    estimateId,
+    approvalId,
+    jobId,
+    entryType,
+    spendKind,
+    amountKrw,
+    note,
+    createdAt,
+  } = value;
+  if (
+    !isBudgetLedgerEntryId(id) ||
+    !isWorkspaceId(workspaceId) ||
+    !isCostEstimateId(estimateId) ||
+    !isCostApprovalId(approvalId) ||
+    !isVideoJobId(jobId) ||
+    !isBudgetLedgerEntryType(entryType) ||
+    !isCostSpendKind(spendKind) ||
+    !isNonNegativeSafeInteger(amountKrw) ||
+    (note !== null && typeof note !== "string") ||
+    typeof createdAt !== "string"
+  ) {
+    return null;
+  }
+  return {
+    id,
+    workspaceId,
+    estimateId,
+    approvalId,
+    jobId,
+    entryType,
+    spendKind,
+    amountKrw,
+    note,
+    createdAt,
+  };
+}
+
+function parseCostBudgetSummary(value: unknown): CostBudgetSummary | null {
+  if (!isRecord(value)) return null;
+  const {
+    workspaceId,
+    monthlyBudgetKrw,
+    spentKrw,
+    reservedKrw,
+    availableKrw,
+    simulatedSpentKrw,
+    realSpentKrw,
+    currency,
+  } = value;
+  if (
+    !isWorkspaceId(workspaceId) ||
+    typeof monthlyBudgetKrw !== "number" ||
+    !Number.isInteger(monthlyBudgetKrw) ||
+    monthlyBudgetKrw < 0 ||
+    monthlyBudgetKrw > 1_000_000_000 ||
+    !isNonNegativeSafeInteger(spentKrw) ||
+    !isNonNegativeSafeInteger(reservedKrw) ||
+    !isNonNegativeSafeInteger(availableKrw) ||
+    !isNonNegativeSafeInteger(simulatedSpentKrw) ||
+    !isNonNegativeSafeInteger(realSpentKrw) ||
+    currency !== "KRW"
+  ) {
+    return null;
+  }
+  if (simulatedSpentKrw + realSpentKrw !== spentKrw) return null;
+  if (availableKrw !== Math.max(0, monthlyBudgetKrw - spentKrw - reservedKrw)) return null;
+  return {
+    workspaceId,
+    monthlyBudgetKrw,
+    spentKrw,
+    reservedKrw,
+    availableKrw,
+    simulatedSpentKrw,
+    realSpentKrw,
+    currency: "KRW",
+  };
+}
+
+function parseCostStudioData(value: unknown, workspaceId: string): CostStudioData | null {
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.estimates) ||
+    !Array.isArray(value.approvals) ||
+    !Array.isArray(value.ledger)
+  ) {
+    return null;
+  }
+  const budget = parseCostBudgetSummary(value.budget);
+  if (budget === null || budget.workspaceId !== workspaceId) return null;
+
+  const estimates: CostEstimate[] = [];
+  const estimateById = new Map<string, CostEstimate>();
+  for (const candidate of value.estimates) {
+    const estimate = parseCostEstimate(candidate);
+    if (
+      estimate === null ||
+      estimate.workspaceId !== workspaceId ||
+      estimateById.has(estimate.id)
+    ) {
+      return null;
+    }
+    estimates.push(estimate);
+    estimateById.set(estimate.id, estimate);
+  }
+
+  const approvals: CostApproval[] = [];
+  const approvalById = new Map<string, CostApproval>();
+  for (const candidate of value.approvals) {
+    const approval = parseCostApproval(candidate);
+    if (
+      approval === null ||
+      approval.workspaceId !== workspaceId ||
+      approvalById.has(approval.id)
+    ) {
+      return null;
+    }
+    approvals.push(approval);
+    approvalById.set(approval.id, approval);
+  }
+
+  for (const approval of approvals) {
+    const estimate = estimateById.get(approval.estimateId);
+    if (estimate === undefined || estimate.approvalId !== approval.id) return null;
+    if (
+      approval.jobId !== estimate.jobId ||
+      approval.jobRevision !== estimate.jobRevision ||
+      approval.draftId !== estimate.draftId ||
+      approval.draftRevision !== estimate.draftRevision ||
+      approval.brandRevision !== estimate.brandRevision ||
+      approval.bindingSha256 !== estimate.bindingSha256 ||
+      approval.executionMode !== estimate.executionMode ||
+      approval.spendKind !== "simulated" ||
+      approval.amountKrw !== estimate.totalKrw
+    ) {
+      return null;
+    }
+    const expectedApprovalStatus =
+      estimate.status === "approved"
+        ? "reserved"
+        : estimate.status === "consumed"
+          ? "consumed"
+          : estimate.status === "declined"
+            ? "declined"
+            : estimate.status === "released"
+              ? "released"
+              : estimate.status === "expired"
+                ? "expired"
+                : estimate.status === "invalidated"
+                  ? "invalidated"
+                  : null;
+    if (expectedApprovalStatus !== approval.status) return null;
+  }
+  for (const estimate of estimates) {
+    if (estimate.approvalId !== null && !approvalById.has(estimate.approvalId)) return null;
+  }
+
+  const ledger: BudgetLedgerEntry[] = [];
+  const ledgerIds = new Set<string>();
+  const entryTypesByApproval = new Map<string, Set<string>>();
+  for (const candidate of value.ledger) {
+    const entry = parseBudgetLedgerEntry(candidate);
+    if (entry === null || entry.workspaceId !== workspaceId || ledgerIds.has(entry.id)) {
+      return null;
+    }
+    const approval = approvalById.get(entry.approvalId);
+    if (approval === undefined) return null;
+    if (
+      entry.estimateId !== approval.estimateId ||
+      entry.jobId !== approval.jobId ||
+      entry.spendKind !== approval.spendKind ||
+      entry.amountKrw !== approval.amountKrw
+    ) {
+      return null;
+    }
+    const types = entryTypesByApproval.get(entry.approvalId) ?? new Set<string>();
+    if (types.has(entry.entryType)) return null;
+    types.add(entry.entryType);
+    entryTypesByApproval.set(entry.approvalId, types);
+    ledgerIds.add(entry.id);
+    ledger.push(entry);
+  }
+  for (const approval of approvals) {
+    const types = entryTypesByApproval.get(approval.id) ?? new Set<string>();
+    if (!types.has("reserve")) return null;
+    if (approval.status === "reserved") {
+      if (types.has("consume") || types.has("release")) return null;
+    } else if (approval.status === "consumed") {
+      if (!types.has("consume") || types.has("release")) return null;
+    } else if (!types.has("release") || types.has("consume")) {
+      return null;
+    }
+  }
+
+  let reserveTotal = 0;
+  let releaseTotal = 0;
+  let spentTotal = 0;
+  let simulatedSpent = 0;
+  let realSpent = 0;
+  for (const entry of ledger) {
+    if (entry.entryType === "reserve") {
+      reserveTotal += entry.amountKrw;
+    } else if (entry.entryType === "release") {
+      releaseTotal += entry.amountKrw;
+    } else {
+      spentTotal += entry.amountKrw;
+      if (entry.spendKind === "simulated") simulatedSpent += entry.amountKrw;
+      else realSpent += entry.amountKrw;
+    }
+  }
+  const reservedTotal = reserveTotal - releaseTotal - spentTotal;
+  if (
+    reservedTotal < 0 ||
+    budget.spentKrw !== spentTotal ||
+    budget.reservedKrw !== reservedTotal ||
+    budget.simulatedSpentKrw !== simulatedSpent ||
+    budget.realSpentKrw !== realSpent ||
+    budget.availableKrw !== Math.max(0, budget.monthlyBudgetKrw - spentTotal - reservedTotal)
+  ) {
+    return null;
+  }
+  return { estimates, approvals, ledger, budget };
+}
+
+function sameJsonValue(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function parseCostEstimateResponse(
+  value: unknown,
+  workspaceId: string,
+): CostEstimateResponse | null {
+  if (!isRecord(value)) return null;
+  const data = parseCostStudioData(value, workspaceId);
+  if (data === null) return null;
+  const estimate = parseCostEstimate(value.estimate);
+  if (estimate === null || estimate.workspaceId !== workspaceId) return null;
+  const stored = data.estimates.find((candidate) => candidate.id === estimate.id);
+  if (stored === undefined || !sameJsonValue(stored, estimate)) return null;
+  return { ...data, estimate };
+}
+
+function parseCostApprovalActionResponse(
+  value: unknown,
+  workspaceId: string,
+): CostApprovalActionResponse | null {
+  if (!isRecord(value)) return null;
+  const data = parseCostStudioData(value, workspaceId);
+  if (data === null) return null;
+  const estimate = parseCostEstimate(value.estimate);
+  const approval = parseCostApproval(value.approval);
+  const ledgerEntry = parseBudgetLedgerEntry(value.ledgerEntry);
+  if (
+    estimate === null ||
+    approval === null ||
+    ledgerEntry === null ||
+    estimate.workspaceId !== workspaceId ||
+    approval.workspaceId !== workspaceId ||
+    ledgerEntry.workspaceId !== workspaceId
+  ) {
+    return null;
+  }
+  const storedEstimate = data.estimates.find((candidate) => candidate.id === estimate.id);
+  const storedApproval = data.approvals.find((candidate) => candidate.id === approval.id);
+  const storedEntry = data.ledger.find((candidate) => candidate.id === ledgerEntry.id);
+  if (
+    storedEstimate === undefined ||
+    storedApproval === undefined ||
+    storedEntry === undefined ||
+    !sameJsonValue(storedEstimate, estimate) ||
+    !sameJsonValue(storedApproval, approval) ||
+    !sameJsonValue(storedEntry, ledgerEntry)
+  ) {
+    return null;
+  }
+  return { ...data, estimate, approval, ledgerEntry };
+}
+
 function parseApiError(value: unknown): StudioApiError | null {
   if (!isRecord(value) || !isRecord(value.error)) return null;
   const { code, message, issues } = value.error;
@@ -795,7 +1330,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
 
   function workspaceResourceUrl(
     workspaceId: string,
-    resource: "sources" | "brand" | "settings" | "reset" | "drafts" | "composer" | "video",
+    resource: "sources" | "brand" | "settings" | "reset" | "drafts" | "composer" | "video" | "cost",
   ): URL {
     return new URL(`workspaces/${encodeURIComponent(workspaceId)}/${resource}`, baseUrl);
   }
@@ -1385,6 +1920,163 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         if (hex !== expected.sha256) throw unexpectedResponse();
       }
       return bytes;
+    },
+
+    async getCostStudio(workspaceId) {
+      const payload = await requestJson(options.fetch, workspaceResourceUrl(workspaceId, "cost"), {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "same-origin",
+      });
+      const data = parseCostStudioData(payload, workspaceId);
+      if (data === null) throw unexpectedResponse();
+      return data;
+    },
+
+    async createCostEstimate(workspaceId, input) {
+      const request: CreateCostEstimateRequest = {
+        jobId: input.jobId,
+        expectedJobRevision: input.expectedJobRevision,
+        expectedDraftRevision: input.expectedDraftRevision,
+        expectedBrandRevision: input.expectedBrandRevision,
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/cost/estimates`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseCostEstimateResponse(payload, workspaceId);
+      if (
+        response === null ||
+        response.estimate.jobId !== input.jobId ||
+        response.estimate.jobRevision !== input.expectedJobRevision ||
+        response.estimate.draftRevision !== input.expectedDraftRevision ||
+        response.estimate.brandRevision !== input.expectedBrandRevision ||
+        response.estimate.status !== "pending" ||
+        response.estimate.revision !== 1 ||
+        response.estimate.approvalId !== null
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
+    },
+
+    async approveCostEstimate(workspaceId, input) {
+      if (input.executionMode !== COST_EXECUTION_MODE) {
+        throw new StudioClientError("invalid", "Only simulated execution mode is supported.");
+      }
+      const request: ApproveCostEstimateRequest = {
+        estimateId: input.estimateId,
+        expectedRevision: input.expectedRevision,
+        executionMode: input.executionMode,
+        confirmedTotalKrw: input.confirmedTotalKrw,
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/cost/approvals`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseCostApprovalActionResponse(payload, workspaceId);
+      if (
+        response === null ||
+        response.approval.estimateId !== input.estimateId ||
+        response.approval.status !== "reserved" ||
+        response.approval.revision !== 1 ||
+        response.approval.amountKrw !== input.confirmedTotalKrw ||
+        response.approval.spendKind !== "simulated" ||
+        response.estimate.status !== "approved" ||
+        response.estimate.approvalId !== response.approval.id ||
+        !isIncrementableRevision(input.expectedRevision) ||
+        response.estimate.revision !== input.expectedRevision + 1 ||
+        response.ledgerEntry.entryType !== "reserve" ||
+        response.ledgerEntry.approvalId !== response.approval.id
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
+    },
+
+    async consumeCostApproval(workspaceId, input) {
+      if (input.executionMode !== COST_EXECUTION_MODE) {
+        throw new StudioClientError("invalid", "Only simulated execution mode is supported.");
+      }
+      const request: ConsumeCostApprovalRequest = {
+        approvalId: input.approvalId,
+        expectedRevision: input.expectedRevision,
+        executionMode: input.executionMode,
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/cost/consumptions`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseCostApprovalActionResponse(payload, workspaceId);
+      if (
+        response === null ||
+        response.approval.id !== input.approvalId ||
+        response.approval.status !== "consumed" ||
+        !isIncrementableRevision(input.expectedRevision) ||
+        response.approval.revision !== input.expectedRevision + 1 ||
+        response.estimate.status !== "consumed" ||
+        response.estimate.approvalId !== response.approval.id ||
+        response.ledgerEntry.entryType !== "consume" ||
+        response.ledgerEntry.approvalId !== response.approval.id
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
+    },
+
+    async releaseCostApproval(workspaceId, input) {
+      const disposition: CostReleaseDisposition = input.disposition ?? "released";
+      if (!isCostReleaseDisposition(disposition)) {
+        throw new StudioClientError("invalid", "Release disposition must be declined or released.");
+      }
+      const request: ReleaseCostApprovalRequest = {
+        approvalId: input.approvalId,
+        expectedRevision: input.expectedRevision,
+        ...(input.disposition === undefined ? {} : { disposition: input.disposition }),
+      };
+      const payload = await requestJson(
+        options.fetch,
+        new URL(`workspaces/${encodeURIComponent(workspaceId)}/cost/releases`, baseUrl),
+        {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify(request),
+        },
+      );
+      const response = parseCostApprovalActionResponse(payload, workspaceId);
+      if (
+        response === null ||
+        response.approval.id !== input.approvalId ||
+        response.approval.status !== disposition ||
+        !isIncrementableRevision(input.expectedRevision) ||
+        response.approval.revision !== input.expectedRevision + 1 ||
+        response.estimate.status !== disposition ||
+        response.estimate.approvalId !== response.approval.id ||
+        response.ledgerEntry.entryType !== "release" ||
+        response.ledgerEntry.approvalId !== response.approval.id
+      ) {
+        throw unexpectedResponse();
+      }
+      return response;
     },
   };
 }
