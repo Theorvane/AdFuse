@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import {
+  bumpAuthEpoch,
+  getAuthEpoch,
+  notifyUnauthorized,
+  subscribeUnauthorized,
+} from "../frontend/src/auth/auth-actions.ts";
 import { createStudioClient, StudioClientError } from "../frontend/src/sources/client.ts";
 import {
   type BudgetLedgerEntry,
@@ -986,5 +992,54 @@ describe("StudioClient cost approval and ledger contract", () => {
       (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
     );
     assert.equal(unauthorizedCalls, 2);
+  });
+
+  it("ignores stale 401 notifications from an older auth epoch for cost requests", async () => {
+    let notifications = 0;
+    const unsubscribe = subscribeUnauthorized(() => {
+      notifications += 1;
+    });
+    let resolveCost: (response: Response) => void = () => {
+      throw new Error("delayed cost response was not captured");
+    };
+    let fetchCalls = 0;
+    const delayedFetch = (() => {
+      fetchCalls += 1;
+      return new Promise<Response>((resolve) => {
+        resolveCost = resolve;
+      });
+    }) as typeof fetch;
+    const client = createStudioClient({
+      fetch: delayedFetch,
+      apiBase: "./api/",
+      documentBase: "http://127.0.0.1:4173/",
+      getAuthEpoch,
+      onUnauthorized: notifyUnauthorized,
+    });
+    const staleCostRequest = client.getCostStudio("growth");
+    bumpAuthEpoch();
+    resolveCost(jsonResponse(401, { error: { code: "unauthorized", message: "expired" } }));
+    await assert.rejects(
+      staleCostRequest,
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    assert.equal(notifications, 0, "stale cost 401 must not re-open re-authentication");
+    assert.equal(fetchCalls, 1, "stale cost 401 must not replay writes");
+
+    const freshClient = createStudioClient({
+      fetch: createFetchStub([
+        jsonResponse(401, { error: { code: "unauthorized", message: "expired" } }),
+      ]).fetchFn,
+      apiBase: "./api/",
+      documentBase: "http://127.0.0.1:4173/",
+      getAuthEpoch,
+      onUnauthorized: notifyUnauthorized,
+    });
+    await assert.rejects(
+      () => freshClient.getCostStudio("growth"),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    assert.equal(notifications, 1, "fresh cost 401 must re-open re-authentication");
+    unsubscribe();
   });
 });

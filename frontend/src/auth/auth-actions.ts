@@ -1,7 +1,17 @@
-import type { AuthStatusResponse } from "../../../src/studio.ts";
+import type { AuthStatusResponse, StudioErrorCode } from "../../../src/studio.ts";
 import { type AuthClient, AuthClientError } from "./auth-client.ts";
 
 let unauthorizedListener: (() => void) | null = null;
+let authEpoch = 0;
+
+export function getAuthEpoch(): number {
+  return authEpoch;
+}
+
+export function bumpAuthEpoch(): number {
+  authEpoch += 1;
+  return authEpoch;
+}
 
 export function subscribeUnauthorized(listener: () => void): () => void {
   unauthorizedListener = listener;
@@ -10,7 +20,8 @@ export function subscribeUnauthorized(listener: () => void): () => void {
   };
 }
 
-export function notifyUnauthorized(): void {
+export function notifyUnauthorized(requestEpoch?: number): void {
+  if (requestEpoch !== undefined && requestEpoch !== authEpoch) return;
   unauthorizedListener?.();
 }
 
@@ -26,31 +37,40 @@ export function authErrorMessage(error: unknown, fallback: string): string {
   return error instanceof AuthClientError ? error.message : fallback;
 }
 
+export function authAccessProblem(code: StudioErrorCode): {
+  readonly code: "unauthorized" | "forbidden";
+  readonly title: string;
+  readonly detail: string;
+} | null {
+  if (code === "unauthorized") {
+    return {
+      code: "unauthorized",
+      title: "세션이 만료되었습니다.",
+      detail: "다시 로그인한 뒤 작업을 직접 다시 실행해 주세요.",
+    };
+  }
+  if (code === "forbidden") {
+    return {
+      code: "forbidden",
+      title: "접근 권한이 없습니다.",
+      detail: "이 작업을 수행할 권한이 없습니다.",
+    };
+  }
+  return null;
+}
+
 export interface AuthActionBusyRef {
   current: boolean;
 }
 
-export interface AuthEpochRef {
-  current: number;
-}
-
-export function beginAuthAction(busyRef: AuthActionBusyRef, epochRef: AuthEpochRef): number | null {
-  if (busyRef.current) return null;
+export function beginAuthAction(busyRef: AuthActionBusyRef): boolean {
+  if (busyRef.current) return false;
   busyRef.current = true;
-  return epochRef.current;
+  return true;
 }
 
 export function endAuthAction(busyRef: AuthActionBusyRef): void {
   busyRef.current = false;
-}
-
-export function invalidateAuthEpoch(epochRef: AuthEpochRef): number {
-  epochRef.current += 1;
-  return epochRef.current;
-}
-
-export function isAuthEpochCurrent(epochRef: { readonly current: number }, epoch: number): boolean {
-  return epochRef.current === epoch;
 }
 
 export interface LogoutTransition {
@@ -68,12 +88,15 @@ export function applyLogoutOutcome(outcome: LogoutOutcome): LogoutTransition {
 
 export async function performLogout(
   authClient: Pick<AuthClient, "logout" | "getStatus">,
+  onLoggedOut?: () => void,
 ): Promise<LogoutOutcome> {
   try {
     await authClient.logout();
   } catch (error) {
     return { kind: "logout-failed", error: authErrorMessage(error, "로그아웃하지 못했습니다.") };
   }
+
+  onLoggedOut?.();
 
   try {
     const status = await authClient.getStatus();

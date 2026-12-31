@@ -51,9 +51,9 @@ import {
   adminSettingsLoaded,
   adminSettingsLoadFailed,
   adminSettingsLoading,
-  adminSettingsSaved,
   adminSettingsVisibility,
   initialAdminSettingsState,
+  saveAdminAllowSignup,
 } from "./admin-settings-state.ts";
 import { restoreResetFocusIfUnclaimed } from "./reset-focus.ts";
 import { createWorkspaceConfigFlow } from "./workspace-config-flow.ts";
@@ -150,18 +150,13 @@ export function Settings({
     setAdminError(null);
     setAdminNotice(null);
     try {
-      const updated = await authClient.updateAdminSettings(nextAllowed);
-      setAdminState(adminSettingsSaved(updated));
-      onSignupSettingChange(updated.allowSignup);
-      setAdminNotice(
-        updated.allowSignup
-          ? "회원가입이 허용되었습니다."
-          : "회원가입이 차단되었습니다. 기존 계정만 로그인할 수 있습니다.",
-      );
-    } catch (error) {
-      setAdminError(
-        error instanceof AuthClientError ? error.message : "회원가입 설정을 저장하지 못했습니다.",
-      );
+      const result = await saveAdminAllowSignup(authClient, nextAllowed, adminState);
+      setAdminState(result.state);
+      setAdminError(result.error);
+      setAdminNotice(result.notice);
+      if (result.error === null && result.state.allowSignup !== null) {
+        onSignupSettingChange(result.state.allowSignup);
+      }
     } finally {
       setAdminSaving(false);
     }

@@ -11,6 +11,7 @@ import type {
   WorkspaceSettingsInput,
 } from "../../../src/studio.ts";
 import { BRAND_PRESETS } from "../../../src/studio.ts";
+import { authAccessProblem } from "../auth/auth-actions.ts";
 import { type StudioClient, StudioClientError } from "../sources/client.ts";
 
 export interface BrandDraft {
@@ -185,21 +186,9 @@ function configProblemFromError(error: unknown): ConfigProblem {
       issues: [],
     };
   }
-  if (error.code === "unauthorized") {
-    return {
-      code: "unauthorized",
-      title: "세션이 만료되었습니다.",
-      detail: "다시 로그인한 뒤 작업을 직접 다시 실행해 주세요.",
-      issues: [],
-    };
-  }
-  if (error.code === "forbidden") {
-    return {
-      code: "forbidden",
-      title: "접근 권한이 없습니다.",
-      detail: "이 작업을 수행할 권한이 없습니다.",
-      issues: [],
-    };
+  const accessProblem = authAccessProblem(error.code);
+  if (accessProblem !== null) {
+    return { ...accessProblem, issues: [] };
   }
   return {
     code: "unavailable",

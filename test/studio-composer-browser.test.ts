@@ -515,12 +515,29 @@ describe("composer Chromium keyboard regressions", () => {
         window.writes = [];
         window.draftSaveAttempts = 0;
         window.forceUnauthorizedNextDraftSave = false;
-        window.forceLogoutFailure = false;
         window.logoutAttempts = 0;
+        window.holdLogoutPost = false;
+        window.heldLogoutFails = false;
+        window.releaseLogoutPost = null;
+        window.holdStatusGet = false;
+        window.releaseStatusGet = null;
         window.fetch = async (url, init) => {
-          if (init?.method !== "POST") return originalFetch(url, init);
-          window.writes.push(String(url));
-          const isDraftSave = String(url).endsWith("/workspaces/growth/drafts");
+          const target = String(url);
+          if (init?.method !== "POST") {
+            if (window.holdStatusGet && target.endsWith("/auth/status")) {
+              window.holdStatusGet = false;
+              return new Promise(resolve => {
+                window.releaseStatusGet = () => {
+                  originalFetch(url, init).then(resolve, () =>
+                    resolve(new Response(null, { status: 500 })),
+                  );
+                };
+              });
+            }
+            return originalFetch(url, init);
+          }
+          window.writes.push(target);
+          const isDraftSave = target.endsWith("/workspaces/growth/drafts");
           if (isDraftSave) window.draftSaveAttempts += 1;
           if (window.forceUnauthorizedNextDraftSave && isDraftSave) {
             window.forceUnauthorizedNextDraftSave = false;
@@ -529,16 +546,33 @@ describe("composer Chromium keyboard regressions", () => {
               { status: 401, headers: { "Content-Type": "application/json" } },
             );
           }
-          if (window.forceLogoutFailure && String(url).endsWith("/auth/logout")) {
-            window.forceLogoutFailure = false;
+          if (target.endsWith("/auth/logout")) {
             window.logoutAttempts += 1;
-            return new Response(
-              JSON.stringify({ error: { code: "unavailable", message: "로그아웃 실패" } }),
-              { status: 503, headers: { "Content-Type": "application/json" } },
-            );
+            if (window.holdLogoutPost) {
+              window.holdLogoutPost = false;
+              return new Promise(resolve => {
+                window.releaseLogoutPost = () => {
+                  if (window.heldLogoutFails) {
+                    window.heldLogoutFails = false;
+                    resolve(
+                      new Response(
+                        JSON.stringify({
+                          error: { code: "unavailable", message: "로그아웃 실패" },
+                        }),
+                        { status: 503, headers: { "Content-Type": "application/json" } },
+                      ),
+                    );
+                    return;
+                  }
+                  originalFetch(url, init).then(resolve, () =>
+                    resolve(new Response(null, { status: 500 })),
+                  );
+                };
+              });
+            }
           }
           const response = await originalFetch(url, init);
-          if (String(url).endsWith("/composer")) {
+          if (target.endsWith("/composer")) {
             window.selectionStatus = response.status;
             await new Promise(resolve => { window.releaseSelection = resolve; });
           }
@@ -1003,8 +1037,10 @@ describe("composer Chromium keyboard regressions", () => {
       "Tab Unsaved Copy",
     );
 
-    // A failed logout keeps Composer dirty so later edits still trigger the leave guard.
-    await evaluate(`window.forceLogoutFailure = true; window.logoutAttempts = 0; void 0`);
+    // A delayed rejected logout blocks the workspace with inert, then restores dirty Composer state.
+    await evaluate(
+      `window.holdLogoutPost = true; window.heldLogoutFails = true; window.logoutAttempts = 0; void 0`,
+    );
     await evaluate(`document.querySelector('button[aria-label="로그아웃"]').click()`);
     await waitFor(
       `document.querySelector('[role="alertdialog"]') !== null`,
@@ -1015,7 +1051,22 @@ describe("composer Chromium keyboard regressions", () => {
       `document.querySelector('[role="alertdialog"]') === null`,
       "logout leave dialog closed",
     );
+    await waitFor(`typeof window.releaseLogoutPost === "function"`, "delayed logout POST held");
+    await waitFor(
+      `document.querySelector("main")?.inert === true && document.querySelector("main")?.getAttribute("aria-busy") === "true"`,
+      "workspace inert while logout POST pending",
+    );
+    assert.equal(
+      await evaluate(`document.getElementById("composer-draft-name")?.value`),
+      "Tab Unsaved Draft",
+    );
+    assert.equal(await evaluate(`document.getElementById("view-composer") !== null`), true);
+    await evaluate("window.releaseLogoutPost(); window.releaseLogoutPost = null;");
     await waitFor(`document.querySelector(".logout-error") !== null`, "failed logout error");
+    await waitFor(
+      `document.querySelector("main")?.inert === false && document.querySelector("main")?.getAttribute("aria-busy") === null`,
+      "workspace restored after failed logout",
+    );
     assert.match(
       (await evaluate(`document.querySelector(".logout-error")?.textContent ?? ""`)) as string,
       /로그아웃 실패/,
@@ -1025,6 +1076,7 @@ describe("composer Chromium keyboard regressions", () => {
       await evaluate(`document.getElementById("composer-draft-name")?.value`),
       "Tab Unsaved Draft",
     );
+    assert.equal(await evaluate("window.draftSaveAttempts"), 1);
     assert.equal(await evaluate("window.logoutAttempts"), 1);
     await setInput("composer-draft-name", "Logout Failed Dirty");
     await waitFor(
@@ -1155,6 +1207,33 @@ describe("composer Chromium keyboard regressions", () => {
         assert.ok(gap.overflow <= 0, `no horizontal overflow at ${width}`);
       }
     }
+
+    // A delayed status GET after successful logout shows signed-out loading before AuthScreen.
+    await viewport(1440, 900);
+    await evaluate(`window.holdStatusGet = true; window.releaseStatusGet = null; void 0`);
+    await evaluate(`document.querySelector('button[aria-label="로그아웃"]').click()`);
+    await waitFor(
+      `typeof window.releaseStatusGet === "function"`,
+      "status GET held after logout POST",
+    );
+    assert.equal(await evaluate(`document.querySelector(".studio-app") === null`), true);
+    assert.equal(await evaluate(`document.querySelector(".auth-card") === null`), true);
+    assert.equal(
+      await evaluate(
+        `document.querySelector(".auth-shell [aria-busy='true']") !== null && document.body.textContent?.includes("계정 상태를 확인하는 중") === true`,
+      ),
+      true,
+      "signed-out loading is shown while status GET is pending",
+    );
+    await evaluate("window.releaseStatusGet(); window.releaseStatusGet = null;");
+    await waitFor(
+      `document.querySelector(".auth-shell .auth-card") !== null`,
+      "auth screen after logout",
+    );
+    assert.equal(
+      await evaluate(`document.body.textContent?.includes("계정 상태를 확인하는 중") === false`),
+      true,
+    );
 
     const consoleErrors = events.filter(
       (event) =>

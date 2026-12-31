@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
+import {
+  bumpAuthEpoch,
+  getAuthEpoch,
+  notifyUnauthorized,
+  subscribeUnauthorized,
+} from "../frontend/src/auth/auth-actions.ts";
 import { createStudioClient, StudioClientError } from "../frontend/src/sources/client.ts";
 import type {
   BrandSnapshot,
@@ -620,5 +626,90 @@ describe("StudioClient local video studio contract", () => {
       (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
     );
     assert.equal(fallbackUnauthorizedCalls, 2);
+  });
+
+  it("ignores stale 401 notifications from an older auth epoch and surfaces fresh ones", async () => {
+    let notifications = 0;
+    const unsubscribe = subscribeUnauthorized(() => {
+      notifications += 1;
+    });
+    let resolveVideo: (response: Response) => void = () => {
+      throw new Error("delayed video response was not captured");
+    };
+    let videoFetchCalls = 0;
+    const delayedVideoFetch = (() => {
+      videoFetchCalls += 1;
+      return new Promise<Response>((resolve) => {
+        resolveVideo = resolve;
+      });
+    }) as typeof fetch;
+    const videoClient = createStudioClient({
+      fetch: delayedVideoFetch,
+      documentBase: "http://127.0.0.1:4173/",
+      getAuthEpoch,
+      onUnauthorized: notifyUnauthorized,
+    });
+    const staleVideoRequest = videoClient.getVideoStudio("growth");
+    bumpAuthEpoch();
+    resolveVideo(jsonResponse(401, { error: { code: "unauthorized", message: "expired" } }));
+    await assert.rejects(
+      staleVideoRequest,
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    assert.equal(notifications, 0, "stale video 401 must not re-open re-authentication");
+    assert.equal(videoFetchCalls, 1, "stale video 401 must not replay writes");
+
+    const freshVideoClient = createStudioClient({
+      fetch: createFetchStub([
+        jsonResponse(401, { error: { code: "unauthorized", message: "expired" } }),
+      ]).fetchFn,
+      documentBase: "http://127.0.0.1:4173/",
+      getAuthEpoch,
+      onUnauthorized: notifyUnauthorized,
+    });
+    await assert.rejects(
+      () => freshVideoClient.getVideoStudio("growth"),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    assert.equal(notifications, 1, "fresh video 401 must re-open re-authentication");
+
+    let resolveArtifact: (response: Response) => void = () => {
+      throw new Error("delayed artifact response was not captured");
+    };
+    let artifactFetchCalls = 0;
+    const delayedArtifactFetch = (() => {
+      artifactFetchCalls += 1;
+      return new Promise<Response>((resolve) => {
+        resolveArtifact = resolve;
+      });
+    }) as typeof fetch;
+    const artifactClient = createStudioClient({
+      fetch: delayedArtifactFetch,
+      documentBase: "http://127.0.0.1:4173/",
+      getAuthEpoch,
+      onUnauthorized: notifyUnauthorized,
+    });
+    const staleArtifactRequest = artifactClient.getVideoArtifactContent("growth", ARTIFACT_ID);
+    bumpAuthEpoch();
+    resolveArtifact(jsonResponse(401, { error: { code: "unauthorized", message: "expired" } }));
+    await assert.rejects(
+      staleArtifactRequest,
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    assert.equal(notifications, 1, "stale artifact 401 must not re-open re-authentication");
+    assert.equal(artifactFetchCalls, 1, "stale artifact 401 must not replay writes");
+
+    const freshArtifactClient = createStudioClient({
+      fetch: createFetchStub([new Response("unauthorized", { status: 401 })]).fetchFn,
+      documentBase: "http://127.0.0.1:4173/",
+      getAuthEpoch,
+      onUnauthorized: notifyUnauthorized,
+    });
+    await assert.rejects(
+      () => freshArtifactClient.getVideoArtifactContent("growth", ARTIFACT_ID),
+      (error: unknown) => error instanceof StudioClientError && error.code === "unauthorized",
+    );
+    assert.equal(notifications, 2, "fresh artifact 401 must re-open re-authentication");
+    unsubscribe();
   });
 });

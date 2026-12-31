@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { AuthClientError } from "../frontend/src/auth/auth-client.ts";
 import {
   adminSettingsLoaded,
   adminSettingsLoadFailed,
   adminSettingsLoading,
-  adminSettingsSaved,
   adminSettingsVisibility,
   initialAdminSettingsState,
+  saveAdminAllowSignup,
 } from "../frontend/src/settings/admin-settings-state.ts";
 import type { AuthUser } from "../src/studio.ts";
 
@@ -50,26 +51,45 @@ describe("admin settings view state", () => {
     });
   });
 
-  it("preserves the last confirmed admin settings when a save POST fails", () => {
+  it("preserves the last confirmed admin settings when a save POST is rejected", async () => {
     const confirmed = adminSettingsLoaded({
       allowSignup: false,
       users: [adminUser],
     });
-    // A failed save leaves the confirmed state untouched so the switch and count remain stable.
-    const afterFailedSave = confirmed;
-    assert.deepEqual(afterFailedSave, confirmed);
-    assert.deepEqual(adminSettingsVisibility(afterFailedSave), {
-      showSwitch: true,
-      showUserList: true,
-      showError: false,
-    });
-    assert.equal(afterFailedSave.allowSignup, false);
-    assert.deepEqual(afterFailedSave.users, [adminUser]);
+    const result = await saveAdminAllowSignup(
+      {
+        updateAdminSettings: () =>
+          Promise.reject(new AuthClientError("unavailable", "회원가입 설정 저장 실패")),
+      },
+      true,
+      confirmed,
+    );
+    assert.equal(result.saving, false);
+    assert.equal(result.error, "회원가입 설정 저장 실패");
+    assert.equal(result.notice, null);
+    assert.equal(result.state.allowSignup, false);
+    assert.deepEqual(result.state.users, [adminUser]);
+    assert.deepEqual(result.state, confirmed);
+  });
 
-    const afterSuccessfulSave = adminSettingsSaved({
-      allowSignup: true,
+  it("returns the updated state and notice when a save POST succeeds", async () => {
+    const confirmed = adminSettingsLoaded({
+      allowSignup: false,
       users: [adminUser],
     });
-    assert.equal(afterSuccessfulSave.allowSignup, true);
+    const result = await saveAdminAllowSignup(
+      {
+        updateAdminSettings: async (allowSignup) => ({
+          allowSignup,
+          users: [adminUser],
+        }),
+      },
+      true,
+      confirmed,
+    );
+    assert.equal(result.saving, false);
+    assert.equal(result.error, null);
+    assert.equal(result.state.allowSignup, true);
+    assert.match(result.notice ?? "", /회원가입이 허용되었습니다/);
   });
 });

@@ -195,7 +195,8 @@ export interface StudioClientOptions {
   readonly fetch: typeof fetch;
   readonly apiBase?: string | undefined;
   readonly documentBase: string;
-  readonly onUnauthorized?: () => void;
+  readonly getAuthEpoch?: () => number;
+  readonly onUnauthorized?: (requestEpoch?: number) => void;
 }
 
 function normalizeApiBase(configuredBase: string | undefined, documentBase: string): URL {
@@ -1413,13 +1414,14 @@ async function requestJson(
   init: RequestInit,
 ): Promise<unknown> {
   let response: Response;
+  const requestEpoch = options.getAuthEpoch?.();
   try {
     response = await options.fetch(url.toString(), init);
   } catch {
     throw new StudioClientError("unavailable", "Unable to reach the local Studio service.");
   }
   if (response.status === 401) {
-    options.onUnauthorized?.();
+    options.onUnauthorized?.(requestEpoch);
   }
 
   let payload: unknown;
@@ -1951,6 +1953,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         baseUrl,
       );
       let response: Response;
+      const requestEpoch = options.getAuthEpoch?.();
       try {
         response = await options.fetch(url.toString(), {
           method: "GET",
@@ -1961,7 +1964,7 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
         throw new StudioClientError("unavailable", "Unable to reach the local Studio service.");
       }
       if (response.status === 401) {
-        options.onUnauthorized?.();
+        options.onUnauthorized?.(requestEpoch);
       }
       if (!response.ok) {
         let payload: unknown;

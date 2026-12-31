@@ -54,9 +54,9 @@ import {
   applyLogoutOutcome,
   authErrorMessage,
   beginAuthAction,
+  bumpAuthEpoch,
   endAuthAction,
-  invalidateAuthEpoch,
-  isAuthEpochCurrent,
+  getAuthEpoch,
   performLogout,
   subscribeUnauthorized,
 } from "./auth/auth-actions.ts";
@@ -201,7 +201,6 @@ export function App({
   const leaveConfirmedRef = useRef(false);
   const lastRouteRef = useRef(route);
   const authActionBusyRef = useRef(false);
-  const authEpochRef = useRef(0);
   const authActionBusy = loggingOut || reauthSubmitting;
 
   // Unsaved composer edits live only in the mounted Composer, so anything that
@@ -241,7 +240,7 @@ export function App({
       .getStatus()
       .then((status) => {
         if (!active) return;
-        invalidateAuthEpoch(authEpochRef);
+        bumpAuthEpoch();
         setCurrentUser(status.user);
         setAllowSignup(status.allowSignup);
         setHasUsers(status.hasUsers);
@@ -385,7 +384,7 @@ export function App({
     setAuthError(null);
     try {
       const status = await authClient.getStatus();
-      invalidateAuthEpoch(authEpochRef);
+      bumpAuthEpoch();
       setCurrentUser(status.user);
       setAllowSignup(status.allowSignup);
       setHasUsers(status.hasUsers);
@@ -399,7 +398,7 @@ export function App({
   }
 
   function handleAuthenticated(session: AuthSessionResponse): void {
-    invalidateAuthEpoch(authEpochRef);
+    bumpAuthEpoch();
     setCurrentUser(session.user);
     setAllowSignup(session.allowSignup);
     setHasUsers(session.hasUsers);
@@ -411,34 +410,35 @@ export function App({
   }
 
   async function handleLogout(): Promise<void> {
-    if (authActionBusyRef.current) return;
-    const actionEpoch = beginAuthAction(authActionBusyRef, authEpochRef);
-    if (actionEpoch === null) return;
-    const logoutEpoch = invalidateAuthEpoch(authEpochRef);
+    if (!beginAuthAction(authActionBusyRef)) return;
+    bumpAuthEpoch();
     setLoggingOut(true);
     setLogoutError(null);
     try {
-      const outcome = await performLogout(authClient);
-      if (!isAuthEpochCurrent(authEpochRef, logoutEpoch)) return;
+      const outcome = await performLogout(authClient, () => {
+        bumpAuthEpoch();
+        composerDirtyRef.current = false;
+        setCurrentUser(null);
+        setSessionExpired(false);
+        setMobileMenuOpen(false);
+        setAuthLoading(true);
+        setReauthPassword("");
+        setReauthError(null);
+        setLogoutError(null);
+      });
       const transition = applyLogoutOutcome(outcome);
       if (transition.signedIn) {
         setLogoutError(transition.logoutError);
         return;
       }
-      invalidateAuthEpoch(authEpochRef);
-      composerDirtyRef.current = false;
-      setCurrentUser(null);
       setLogoutError(transition.logoutError);
       setAuthError(transition.authError);
-      setSessionExpired(false);
-      setMobileMenuOpen(false);
-      setReauthPassword("");
-      setReauthError(null);
       if (outcome.kind === "signed-out" && outcome.status !== null) {
         setAllowSignup(outcome.status.allowSignup);
         setHasUsers(outcome.status.hasUsers);
       }
     } finally {
+      setAuthLoading(false);
       endAuthAction(authActionBusyRef);
       setLoggingOut(false);
     }
@@ -447,16 +447,16 @@ export function App({
   async function handleReauth(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (currentUser === null || loggingOut || reauthSubmitting || authActionBusyRef.current) return;
-    const loginEpoch = beginAuthAction(authActionBusyRef, authEpochRef);
-    if (loginEpoch === null) return;
+    const loginEpoch = getAuthEpoch();
+    if (!beginAuthAction(authActionBusyRef)) return;
     setReauthSubmitting(true);
     setReauthError(null);
     try {
       const session = await authClient.login(currentUser.email, reauthPassword);
-      if (!isAuthEpochCurrent(authEpochRef, loginEpoch)) return;
+      if (loginEpoch !== getAuthEpoch()) return;
       handleAuthenticated(session);
     } catch (error) {
-      if (!isAuthEpochCurrent(authEpochRef, loginEpoch)) return;
+      if (loginEpoch !== getAuthEpoch()) return;
       setReauthError(authErrorMessage(error, "다시 로그인하지 못했습니다."));
     } finally {
       endAuthAction(authActionBusyRef);
@@ -467,7 +467,7 @@ export function App({
   function renderWorkspaceControl(variant: "desktop" | "drawer") {
     if (variant === "drawer") {
       return (
-        <div className="drawer-workspace-section">
+        <div className="drawer-workspace-section" inert={loggingOut}>
           <RadioGroup
             aria-label="워크스페이스 선택"
             className="drawer-workspaces"
@@ -689,16 +689,18 @@ export function App({
         </button>
         <div className="app-shell">
           <aside aria-label="AdFuse 스튜디오" className="sidebar">
-            <div className="sidebar-head">
+            <div className="sidebar-head" inert={loggingOut}>
               <BrandLogo />
               {renderWorkspaceControl("desktop")}
             </div>
-            <div className="nav-wrap">{renderNav()}</div>
+            <div className="nav-wrap" inert={loggingOut}>
+              {renderNav()}
+            </div>
             {renderSidebarFoot(currentUser)}
           </aside>
 
           <div className="main">
-            <header className="topbar">
+            <header className="topbar" inert={loggingOut}>
               <div className="topbar-left">
                 <Sheet onOpenChange={setMobileMenuOpen} open={mobileMenuOpen}>
                   <SheetTrigger asChild>
@@ -716,7 +718,7 @@ export function App({
                     <SheetDescription className="tv-sr-only">
                       워크스페이스와 스튜디오 섹션을 이동합니다.
                     </SheetDescription>
-                    <div className="mobile-drawer-head">
+                    <div className="mobile-drawer-head" inert={loggingOut}>
                       <BrandLogo />
                       <SheetClose asChild>
                         <IconButton
@@ -730,7 +732,9 @@ export function App({
                       </SheetClose>
                     </div>
                     {renderWorkspaceControl("drawer")}
-                    <div className="nav-wrap">{renderNav()}</div>
+                    <div className="nav-wrap" inert={loggingOut}>
+                      {renderNav()}
+                    </div>
                     {renderSidebarFoot(currentUser)}
                   </SheetContent>
                 </Sheet>
@@ -760,7 +764,12 @@ export function App({
               </div>
             </header>
 
-            <main id="main-content" tabIndex={-1}>
+            <main
+              id="main-content"
+              aria-busy={loggingOut ? "true" : undefined}
+              inert={loggingOut}
+              tabIndex={-1}
+            >
               {route === "composer" || route === "sources" || route === "video" || route === "cost"
                 ? renderCreateSteps()
                 : null}
