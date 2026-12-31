@@ -105,6 +105,7 @@ import {
   type TargetMutationResponse,
   type TargetRevocationRequest,
   type TargetStudioData,
+  targetBindingSha256,
   type VideoArtifact,
   type VideoArtifactInput,
   type VideoArtifactKind,
@@ -1516,16 +1517,28 @@ function parseReviewTarget(value: unknown): ReviewTarget | null {
       revokedAt !== null ||
       revokedReason !== null ||
       updatedAt !== approvedAt ||
+      revision < 2 ||
       Date.parse(approvedAt) < createdAtMs
+    ) {
+      return null;
+    }
+  } else if (approvalId === null) {
+    if (
+      approvedAt !== null ||
+      revokedAt === null ||
+      revokedReason === null ||
+      updatedAt !== revokedAt ||
+      revision < 2 ||
+      Date.parse(revokedAt) < createdAtMs
     ) {
       return null;
     }
   } else {
     if (
-      approvalId === null ||
       approvedAt === null ||
       revokedAt === null ||
       revokedReason === null ||
+      revision < 3 ||
       Date.parse(approvedAt) < createdAtMs ||
       Date.parse(revokedAt) < Date.parse(approvedAt) ||
       updatedAtMs < Date.parse(revokedAt)
@@ -1533,7 +1546,7 @@ function parseReviewTarget(value: unknown): ReviewTarget | null {
       return null;
     }
   }
-  return {
+  const target: ReviewTarget = {
     id,
     workspaceId,
     jobId,
@@ -1566,6 +1579,8 @@ function parseReviewTarget(value: unknown): ReviewTarget | null {
     createdAt,
     updatedAt,
   };
+  if (targetBindingSha256(target) !== target.bindingSha256) return null;
+  return target;
 }
 
 function parseTargetApproval(value: unknown): TargetApproval | null {
@@ -1588,6 +1603,7 @@ function parseTargetApproval(value: unknown): TargetApproval | null {
     !isWorkspaceId(workspaceId) ||
     !isTargetId(targetId) ||
     !isPositiveSafeRevision(targetRevision) ||
+    targetRevision < 2 ||
     typeof bindingSha256 !== "string" ||
     !/^[0-9a-f]{64}$/.test(bindingSha256) ||
     !isTargetApprovalStatus(status) ||
@@ -1654,13 +1670,14 @@ function parseTargetStudioData(value: unknown, workspaceId: string): TargetStudi
       return null;
     }
     const target = targetsById.get(approval.targetId);
-    if (target === undefined || approval.targetRevision > target.revision) return null;
+    if (target === undefined) return null;
     if (
-      approval.status === "approved" &&
-      (target.status !== "approved" ||
-        target.approvalId !== approval.id ||
-        approval.targetRevision !== target.revision ||
-        approval.bindingSha256 !== target.bindingSha256)
+      (approval.status === "approved" &&
+        (target.status !== "approved" ||
+          target.approvalId !== approval.id ||
+          approval.targetRevision !== target.revision ||
+          approval.bindingSha256 !== target.bindingSha256)) ||
+      (approval.status === "revoked" && approval.targetRevision >= target.revision)
     ) {
       return null;
     }
@@ -1675,6 +1692,7 @@ function parseTargetStudioData(value: unknown, workspaceId: string): TargetStudi
       if (target.approvalId !== null) return null;
       continue;
     }
+    if (target.status === "revoked" && target.approvalId === null) continue;
     const approval = target.approvalId === null ? undefined : approvalsById.get(target.approvalId);
     if (approval === undefined || approval.targetId !== target.id) return null;
     if (target.approvedAt !== approval.approvedAt) return null;
@@ -2769,16 +2787,27 @@ export function createStudioClient(options: StudioClientOptions): StudioClient {
       const response = parseTargetMutationResponse(payload, workspaceId);
       if (
         response === null ||
-        response.approval === null ||
         response.target.id !== input.targetId ||
         response.target.revision !== input.expectedRevision + 1 ||
         response.target.status !== "revoked" ||
-        response.target.revokedReason !== "manual" ||
+        response.target.revokedReason !== "manual"
+      ) {
+        throw unexpectedResponse();
+      }
+      if (response.approval === null) {
+        if (
+          response.target.approvalId !== null ||
+          response.target.approvedAt !== null ||
+          response.target.revokedAt === null
+        ) {
+          throw unexpectedResponse();
+        }
+      } else if (
         response.target.approvalId !== response.approval.id ||
         response.approval.status !== "revoked" ||
         response.approval.revokeReason !== "manual" ||
         response.approval.targetId !== response.target.id ||
-        response.approval.targetRevision > response.target.revision ||
+        response.approval.targetRevision !== input.expectedRevision ||
         response.approval.revokedAt !== response.target.revokedAt
       ) {
         throw unexpectedResponse();

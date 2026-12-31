@@ -1064,6 +1064,503 @@ describe("target validation, approval and revocation", () => {
     }
   });
 
+  it("allows stale draft targets to be edited or moved to a valid future KST slot with the current job revision", async () => {
+    const fixture = await setup();
+    try {
+      const original = createTarget(fixture).target;
+      assert.equal(original.status, "draft");
+      assert.equal(original.jobRevision, 2);
+      const secondArtifact = fixture.service.saveVideoArtifact("growth", {
+        jobId: fixture.jobId,
+        expectedJobRevision: fixture.artifact.job.revision,
+        kind: "fallback-image",
+        filename: "second-target-media.png",
+        mimeType: "image/png",
+        bytesBase64: PNG_BASE64,
+      });
+      assert.equal(secondArtifact.ok, true);
+      if (!secondArtifact.ok) throw new Error("fixture operation failed");
+      assert.equal(secondArtifact.job.revision, 3);
+      const edited = fixture.service.saveTarget("growth", {
+        targetId: original.id,
+        expectedRevision: 1,
+        input: targetInput({
+          artifactId: secondArtifact.artifact.id,
+          scheduledDate: "2027-01-02",
+          scheduledTime: "11:00",
+          title: "Rescheduled stale draft",
+        }),
+      });
+      assert.equal(edited.ok, true, edited.ok ? "" : edited.message);
+      if (!edited.ok) throw new Error("fixture operation failed");
+      assert.equal(edited.target.status, "draft");
+      assert.equal(edited.target.revision, 2);
+      assert.equal(edited.target.jobRevision, 3);
+      assert.equal(edited.target.artifactId, secondArtifact.artifact.id);
+      assert.equal(edited.target.scheduledTime, "11:00");
+      assert.equal(edited.target.scheduledAt, "2027-01-02T02:00:00.000Z");
+      assert.equal(edited.target.approvalId, null);
+      assert.equal(edited.target.revokedAt, null);
+      assert.equal(edited.approval, null);
+      assert.equal(edited.approvals.length, 0);
+      const updatedData = assertTargetStudioOk(fixture.service.getTargetStudio("growth"));
+      assert.equal(updatedData.targets[0]?.status, "draft");
+      assert.equal(updatedData.targets[0]?.jobRevision, 3);
+      assert.equal(updatedData.targets[0]?.scheduledTime, "11:00");
+      const approvedEdited = fixture.service.approveTarget("growth", {
+        targetId: edited.target.id,
+        expectedRevision: 2,
+        confirmedBindingSha256: edited.target.bindingSha256,
+      });
+      assert.equal(approvedEdited.ok, true, approvedEdited.ok ? "" : approvedEdited.message);
+      if (!approvedEdited.ok) throw new Error("fixture operation failed");
+      assert.equal(approvedEdited.target.status, "approved");
+      assert.equal(approvedEdited.target.revision, 3);
+      assert.equal(approvedEdited.approval?.targetRevision, 3);
+
+      const replacement = fixture.service.createTarget("growth", {
+        jobId: fixture.jobId,
+        expectedJobRevision: secondArtifact.job.revision,
+        expectedDraftRevision: fixture.job.job.draftRevision,
+        expectedBrandRevision: fixture.job.job.brandRevision,
+        input: targetInput({
+          artifactId: fixture.artifactId,
+          scheduledDate: "2027-01-02",
+          scheduledTime: "10:30",
+          title: "Replacement in original slot",
+        }),
+      });
+      assert.equal(replacement.ok, true, replacement.ok ? "" : replacement.message);
+      if (!replacement.ok) throw new Error("fixture operation failed");
+      assert.equal(replacement.target.status, "draft");
+      assert.equal(replacement.target.scheduledTime, "10:30");
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("auto-releases stale drafts on snapshot change and allows releasing or replacing stale draft slots", async () => {
+    const releaseFixture = await setup();
+    try {
+      const draft = createTarget(releaseFixture).target;
+      const newArtifact = releaseFixture.service.saveVideoArtifact("growth", {
+        jobId: releaseFixture.jobId,
+        expectedJobRevision: releaseFixture.artifact.job.revision,
+        kind: "fallback-image",
+        filename: "second-target-media.png",
+        mimeType: "image/png",
+        bytesBase64: PNG_BASE64,
+      });
+      assert.equal(newArtifact.ok, true);
+      if (!newArtifact.ok) throw new Error("fixture operation failed");
+      const released = releaseFixture.service.revokeTarget("growth", {
+        targetId: draft.id,
+        expectedRevision: 1,
+      });
+      assert.equal(released.ok, true, released.ok ? "" : released.message);
+      if (!released.ok) throw new Error("fixture operation failed");
+      assert.equal(released.target.status, "revoked");
+      assert.equal(released.target.revokedReason, "manual");
+      assert.equal(released.target.approvalId, null);
+      assert.equal(released.target.approvedAt, null);
+      assert.equal(released.target.revision, 2);
+      assert.equal(released.approval, null);
+      const replacement = releaseFixture.service.createTarget("growth", {
+        jobId: releaseFixture.jobId,
+        expectedJobRevision: newArtifact.job.revision,
+        expectedDraftRevision: releaseFixture.job.job.draftRevision,
+        expectedBrandRevision: releaseFixture.job.job.brandRevision,
+        input: targetInput({
+          artifactId: newArtifact.artifact.id,
+          scheduledDate: "2027-01-02",
+          scheduledTime: "10:30",
+          title: "Replacement after release",
+        }),
+      });
+      assert.equal(replacement.ok, true, replacement.ok ? "" : replacement.message);
+    } finally {
+      releaseFixture.close();
+    }
+    const replaceFixture = await setup();
+    try {
+      const stale = createTarget(replaceFixture).target;
+      const newArtifact = replaceFixture.service.saveVideoArtifact("growth", {
+        jobId: replaceFixture.jobId,
+        expectedJobRevision: replaceFixture.artifact.job.revision,
+        kind: "fallback-image",
+        filename: "replace-target-media.png",
+        mimeType: "image/png",
+        bytesBase64: PNG_BASE64,
+      });
+      assert.equal(newArtifact.ok, true);
+      if (!newArtifact.ok) throw new Error("fixture operation failed");
+      const replacement = replaceFixture.service.createTarget("growth", {
+        jobId: replaceFixture.jobId,
+        expectedJobRevision: newArtifact.job.revision,
+        expectedDraftRevision: replaceFixture.job.job.draftRevision,
+        expectedBrandRevision: replaceFixture.job.job.brandRevision,
+        input: targetInput({
+          artifactId: newArtifact.artifact.id,
+          scheduledDate: "2027-01-02",
+          scheduledTime: "10:30",
+          title: "Replacement after auto release",
+        }),
+      });
+      assert.equal(replacement.ok, true, replacement.ok ? "" : replacement.message);
+      if (!replacement.ok) throw new Error("fixture operation failed");
+      const data = assertTargetStudioOk(replaceFixture.service.getTargetStudio("growth"));
+      const released = data.targets.find((target) => target.id === stale.id);
+      assert.equal(released?.status, "revoked");
+      assert.equal(released?.revokedReason, "changed");
+      assert.equal(released?.approvalId, null);
+      assert.equal(released?.revision, 2);
+      assert.equal(data.approvals.length, 0);
+      assert.equal(
+        data.targets.some((target) => target.id === replacement.target.id),
+        true,
+      );
+    } finally {
+      replaceFixture.close();
+    }
+  });
+
+  it("rejects approval when the current workspace slot interval no longer aligns the target slot", async () => {
+    const fixture = await setup();
+    try {
+      const created = createTarget(fixture).target;
+      const settings = fixture.service.getSettings("growth");
+      assert.equal(settings.ok, true);
+      if (!settings.ok) throw new Error("fixture operation failed");
+      const changed = fixture.service.saveSettings("growth", {
+        expectedRevision: settings.settings.revision,
+        input: { ...settings.settings, scheduleSlotMinutes: 60 },
+      });
+      assert.equal(changed.ok, true);
+      const rejected = fixture.service.approveTarget("growth", {
+        targetId: created.id,
+        expectedRevision: 1,
+        confirmedBindingSha256: created.bindingSha256,
+      });
+      assert.equal(rejected.ok, false);
+      if (!rejected.ok) assert.equal(rejected.code, "conflict");
+      const rows = fixture.db
+        .prepare(
+          "SELECT (SELECT count(*) FROM target_approvals) AS approvals, (SELECT status FROM review_targets WHERE id = ?) AS status, (SELECT revision FROM review_targets WHERE id = ?) AS revision",
+        )
+        .get(created.id, created.id) as unknown as {
+        readonly approvals: number;
+        readonly status: string;
+        readonly revision: number;
+      };
+      assert.deepEqual({ ...rows }, { approvals: 0, status: "draft", revision: 1 });
+      const rescheduled = fixture.service.saveTarget("growth", {
+        targetId: created.id,
+        expectedRevision: 1,
+        input: targetInput({
+          artifactId: fixture.artifactId,
+          scheduledDate: "2027-01-02",
+          scheduledTime: "10:00",
+        }),
+      });
+      assert.equal(rescheduled.ok, true, rescheduled.ok ? "" : rescheduled.message);
+      if (!rescheduled.ok) throw new Error("fixture operation failed");
+      const approved = fixture.service.approveTarget("growth", {
+        targetId: rescheduled.target.id,
+        expectedRevision: 2,
+        confirmedBindingSha256: rescheduled.target.bindingSha256,
+      });
+      assert.equal(approved.ok, true, approved.ok ? "" : approved.message);
+      if (approved.ok) assert.equal(approved.target.status, "approved");
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("fails closed when stored artifact blob bytes or blob metadata do not match target metadata", async () => {
+    const fixture = await setup();
+    try {
+      const created = createTarget(fixture).target;
+      const sha = fixture.artifact.artifact.sha256;
+      fixture.db
+        .prepare("UPDATE video_artifact_blobs SET bytes = ? WHERE workspace_id = ? AND sha256 = ?")
+        .run(Buffer.alloc(fixture.artifact.artifact.byteSize, 0), "growth", sha);
+      const read = fixture.service.getTargetStudio("growth");
+      assert.equal(read.ok, false);
+      if (!read.ok) assert.equal(read.code, "conflict");
+      const approve = fixture.service.approveTarget("growth", {
+        targetId: created.id,
+        expectedRevision: 1,
+        confirmedBindingSha256: created.bindingSha256,
+      });
+      assert.equal(approve.ok, false);
+      if (!approve.ok) assert.equal(approve.code, "conflict");
+      const create = fixture.service.createTarget("growth", {
+        jobId: fixture.jobId,
+        expectedJobRevision: fixture.job.job.revision,
+        expectedDraftRevision: fixture.job.job.draftRevision,
+        expectedBrandRevision: fixture.job.job.brandRevision,
+        input: targetInput({
+          artifactId: fixture.artifactId,
+          scheduledDate: "2027-01-02",
+          scheduledTime: "11:00",
+        }),
+      });
+      assert.equal(create.ok, false);
+      if (!create.ok) assert.equal(create.code, "conflict");
+      const rows = fixture.db
+        .prepare(
+          "SELECT (SELECT count(*) FROM review_targets) AS targets, (SELECT count(*) FROM target_approvals) AS approvals, (SELECT status FROM review_targets WHERE id = ?) AS status, (SELECT revision FROM review_targets WHERE id = ?) AS revision",
+        )
+        .get(created.id, created.id) as unknown as {
+        readonly targets: number;
+        readonly approvals: number;
+        readonly status: string;
+        readonly revision: number;
+      };
+      assert.deepEqual({ ...rows }, { targets: 1, approvals: 0, status: "draft", revision: 1 });
+
+      // Restore bytes but corrupt blob-length metadata; validation must still fail closed.
+      fixture.db
+        .prepare("UPDATE video_artifact_blobs SET bytes = ? WHERE workspace_id = ? AND sha256 = ?")
+        .run(Buffer.from(PNG_BASE64, "base64"), "growth", sha);
+      fixture.db
+        .prepare(
+          "UPDATE video_artifact_blobs SET byte_size = ? WHERE workspace_id = ? AND sha256 = ?",
+        )
+        .run(999, "growth", sha);
+      const corruptMetadata = fixture.service.getTargetStudio("growth");
+      assert.equal(corruptMetadata.ok, false);
+      if (!corruptMetadata.ok) assert.equal(corruptMetadata.code, "conflict");
+      const approveAgain = fixture.service.approveTarget("growth", {
+        targetId: created.id,
+        expectedRevision: 1,
+        confirmedBindingSha256: created.bindingSha256,
+      });
+      assert.equal(approveAgain.ok, false);
+      if (!approveAgain.ok) assert.equal(approveAgain.code, "conflict");
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("rejects impossible revoked approval revisions across reads and mutations atomically", async () => {
+    const fixture = await setup();
+    try {
+      const created = createTarget(fixture).target;
+      const approved = fixture.service.approveTarget("growth", {
+        targetId: created.id,
+        expectedRevision: 1,
+        confirmedBindingSha256: created.bindingSha256,
+      });
+      assert.equal(approved.ok, true);
+      if (!approved.ok) throw new Error("fixture operation failed");
+      const revoked = fixture.service.revokeTarget("growth", {
+        targetId: created.id,
+        expectedRevision: 2,
+      });
+      assert.equal(revoked.ok, true);
+      if (!revoked.ok) throw new Error("fixture operation failed");
+      const approvalId = revoked.approval?.id;
+      assert.ok(approvalId !== undefined);
+      if (approvalId === undefined) throw new Error("fixture operation failed");
+      fixture.db
+        .prepare("UPDATE target_approvals SET target_revision = 3 WHERE id = ?")
+        .run(approvalId);
+      const read = fixture.service.getTargetStudio("growth");
+      assert.equal(read.ok, false);
+      if (!read.ok) assert.equal(read.code, "conflict");
+      const create = fixture.service.createTarget("growth", {
+        jobId: fixture.jobId,
+        expectedJobRevision: fixture.job.job.revision,
+        expectedDraftRevision: fixture.job.job.draftRevision,
+        expectedBrandRevision: fixture.job.job.brandRevision,
+        input: targetInput({
+          artifactId: fixture.artifactId,
+          scheduledDate: "2027-01-02",
+          scheduledTime: "11:00",
+        }),
+      });
+      assert.equal(create.ok, false);
+      if (!create.ok) assert.equal(create.code, "conflict");
+      const settingsBefore = fixture.service.getSettings("growth");
+      assert.equal(settingsBefore.ok, true);
+      if (!settingsBefore.ok) throw new Error("fixture operation failed");
+      const saveSettings = fixture.service.saveSettings("growth", {
+        expectedRevision: settingsBefore.settings.revision,
+        input: { ...settingsBefore.settings, monthlyBudgetKrw: 123456 },
+      });
+      assert.equal(saveSettings.ok, false);
+      if (!saveSettings.ok) assert.equal(saveSettings.code, "conflict");
+      const settingsAfter = fixture.service.getSettings("growth");
+      assert.equal(settingsAfter.ok, true);
+      if (settingsAfter.ok) {
+        assert.equal(
+          settingsAfter.settings.monthlyBudgetKrw,
+          settingsBefore.settings.monthlyBudgetKrw,
+        );
+        assert.equal(settingsAfter.settings.revision, settingsBefore.settings.revision);
+      }
+      const brandBefore = fixture.service.getBrandKit("growth");
+      assert.equal(brandBefore.ok, true);
+      if (!brandBefore.ok) throw new Error("fixture operation failed");
+      const reset = fixture.service.resetWorkspaceConfig("growth", {
+        expectedBrandRevision: brandBefore.brandKit.revision,
+        expectedSettingsRevision: settingsBefore.settings.revision,
+      });
+      assert.equal(reset.ok, false);
+      if (!reset.ok) assert.equal(reset.code, "conflict");
+      const counts = fixture.db
+        .prepare(
+          "SELECT (SELECT count(*) FROM review_targets) AS targets, (SELECT count(*) FROM target_approvals) AS approvals",
+        )
+        .get() as unknown as { readonly targets: number; readonly approvals: number };
+      assert.deepEqual({ ...counts }, { targets: 1, approvals: 1 });
+    } finally {
+      fixture.close();
+    }
+  });
+
+  it("fails closed on damaged migration 007 schema while preserving genuine pre-007 settings saves", () => {
+    const dir = mkdtempSync(join(tmpdir(), "adfuse-target-schema-"));
+    try {
+      const legacyPath = join(dir, "phase6.sqlite");
+      const legacyMigrations = STUDIO_MIGRATIONS.filter(
+        (migration) => !migration.id.startsWith("007_"),
+      );
+      const legacyDb = new DatabaseSync(legacyPath);
+      legacyDb.exec("PRAGMA foreign_keys = ON;");
+      applyMigrations(legacyDb, legacyMigrations);
+      const legacyService = createStudioService(legacyDb, {
+        now: () => new Date("2026-12-31T00:00:00.000Z"),
+      });
+      const legacySettings = legacyService.getSettings("growth");
+      assert.equal(legacySettings.ok, true);
+      if (!legacySettings.ok) throw new Error("fixture operation failed");
+      const legacySaved = legacyService.saveSettings("growth", {
+        expectedRevision: legacySettings.settings.revision,
+        input: { ...legacySettings.settings, monthlyBudgetKrw: 250000 },
+      });
+      assert.equal(legacySaved.ok, true, legacySaved.ok ? "" : legacySaved.message);
+      legacyDb.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+
+    const fixture = { current: null as ReturnType<typeof openStudioDatabase> | null };
+    return (async () => {
+      const db = openStudioDatabase(":memory:");
+      fixture.current = db;
+      try {
+        const service = createStudioService(db, {
+          now: () => new Date("2026-12-31T00:00:00.000Z"),
+        });
+        const sources = service.listSources("growth");
+        assert.equal(sources.ok, true);
+        if (!sources.ok) throw new Error("fixture operation failed");
+        const sourceId = sources.sources[0]?.id;
+        if (sourceId === undefined) throw new Error("fixture operation failed");
+        const draft = service.saveDraft("growth", { sourceId });
+        assert.equal(draft.ok, true);
+        if (!draft.ok) throw new Error("fixture operation failed");
+        const job = service.createVideoJob("growth", {
+          draftId: draft.draft.id,
+          expectedDraftRevision: draft.draft.revision,
+          expectedBrandRevision: draft.draft.brandSnapshot.brandRevision,
+          format: "9:16",
+          channel: "youtube",
+        });
+        assert.equal(job.ok, true);
+        if (!job.ok) throw new Error("fixture operation failed");
+        const artifact = service.saveVideoArtifact("growth", {
+          jobId: job.job.id,
+          expectedJobRevision: job.job.revision,
+          kind: "fallback-image",
+          filename: "schema-media.png",
+          mimeType: "image/png",
+          bytesBase64: PNG_BASE64,
+        });
+        assert.equal(artifact.ok, true);
+        if (!artifact.ok) throw new Error("fixture operation failed");
+        const created = service.createTarget("growth", {
+          jobId: job.job.id,
+          expectedJobRevision: artifact.job.revision,
+          expectedDraftRevision: draft.draft.revision,
+          expectedBrandRevision: draft.draft.brandSnapshot.brandRevision,
+          input: targetInput({
+            artifactId: artifact.artifact.id,
+            scheduledDate: "2027-01-02",
+            scheduledTime: "10:30",
+          }),
+        });
+        assert.equal(created.ok, true);
+        if (!created.ok) throw new Error("fixture operation failed");
+        const approved = service.approveTarget("growth", {
+          targetId: created.target.id,
+          expectedRevision: 1,
+          confirmedBindingSha256: created.target.bindingSha256,
+        });
+        assert.equal(approved.ok, true);
+        if (!approved.ok) throw new Error("fixture operation failed");
+        const settingsBefore = service.getSettings("growth");
+        const brandBefore = service.getBrandKit("growth");
+        assert.equal(settingsBefore.ok, true);
+        assert.equal(brandBefore.ok, true);
+        if (!settingsBefore.ok || !brandBefore.ok) throw new Error("fixture operation failed");
+
+        db.exec("DROP TABLE target_approvals");
+        const damagedRead = service.getTargetStudio("growth");
+        assert.equal(damagedRead.ok, false);
+        if (!damagedRead.ok) assert.equal(damagedRead.code, "conflict");
+        const damagedSettings = service.saveSettings("growth", {
+          expectedRevision: settingsBefore.settings.revision,
+          input: { ...settingsBefore.settings, monthlyBudgetKrw: 111111 },
+        });
+        assert.equal(damagedSettings.ok, false);
+        if (!damagedSettings.ok) assert.equal(damagedSettings.code, "conflict");
+        const damagedReset = service.resetWorkspaceConfig("growth", {
+          expectedBrandRevision: brandBefore.brandKit.revision,
+          expectedSettingsRevision: settingsBefore.settings.revision,
+        });
+        assert.equal(damagedReset.ok, false);
+        if (!damagedReset.ok) assert.equal(damagedReset.code, "conflict");
+        const settingsAfterDamage = service.getSettings("growth");
+        assert.equal(settingsAfterDamage.ok, true);
+        if (settingsAfterDamage.ok) {
+          assert.equal(
+            settingsAfterDamage.settings.monthlyBudgetKrw,
+            settingsBefore.settings.monthlyBudgetKrw,
+          );
+          assert.equal(settingsAfterDamage.settings.revision, settingsBefore.settings.revision);
+        }
+        const rawApproved = db
+          .prepare("SELECT status, revision FROM review_targets WHERE id = ?")
+          .get(created.target.id) as unknown as
+          | { readonly status: string; readonly revision: number }
+          | undefined;
+        assert.equal(rawApproved?.status, "approved");
+        assert.equal(rawApproved?.revision, 2);
+
+        db.exec(
+          "CREATE TABLE target_approvals (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, target_id TEXT NOT NULL, target_revision INTEGER NOT NULL, binding_sha256 TEXT NOT NULL, status TEXT NOT NULL, revoke_reason TEXT, approved_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        );
+        const incompleteSettings = service.saveSettings("growth", {
+          expectedRevision: settingsBefore.settings.revision,
+          input: { ...settingsBefore.settings, monthlyBudgetKrw: 222222 },
+        });
+        assert.equal(incompleteSettings.ok, false);
+        if (!incompleteSettings.ok) assert.equal(incompleteSettings.code, "conflict");
+        const incompleteReset = service.resetWorkspaceConfig("growth", {
+          expectedBrandRevision: brandBefore.brandKit.revision,
+          expectedSettingsRevision: settingsBefore.settings.revision,
+        });
+        assert.equal(incompleteReset.ok, false);
+        if (!incompleteReset.ok) assert.equal(incompleteReset.code, "conflict");
+      } finally {
+        db.close();
+      }
+    })();
+  });
+
   it("validates brand snapshot defaults and supports 60-minute slot alignment", async () => {
     const fixture = await setup();
     try {

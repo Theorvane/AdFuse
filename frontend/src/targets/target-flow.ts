@@ -513,7 +513,10 @@ export function createTargetStudioFlow(
   function revokeTarget(targetId: string): Promise<boolean> {
     if (disposed || isTargetBusy(state)) return Promise.resolve(false);
     const target = state.targets.find((item) => item.id === targetId);
-    if (target === undefined || target.status !== "approved") return Promise.resolve(false);
+    if (target === undefined || (target.status !== "approved" && target.status !== "draft")) {
+      return Promise.resolve(false);
+    }
+    const releasingDraft = target.status === "draft";
     return runTargetAction(
       "revoke",
       () =>
@@ -524,7 +527,9 @@ export function createTargetStudioFlow(
       (response) => {
         applyTargetResponse(
           response,
-          "예약 승인을 철회했습니다. 타겟은 게시되지 않으며 다시 검토하고 승인해야 합니다.",
+          releasingDraft
+            ? "타겟 초안을 해제했습니다. KST 슬롯 점유가 풀리며 이후 수정하거나 다시 명시적으로 승인할 수 있습니다."
+            : "예약 승인을 철회했습니다. 타겟은 게시되지 않으며 다시 검토하고 승인해야 합니다.",
         );
       },
     );

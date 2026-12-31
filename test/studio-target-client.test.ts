@@ -232,6 +232,27 @@ describe("StudioClient target reads", () => {
         if (value.targets[0]) value.targets[0] = { ...value.targets[0], title: "" };
       },
       (value) => {
+        if (value.targets[0])
+          value.targets[0] = {
+            ...value.targets[0],
+            caption: "Changed caption with original digest",
+          };
+      },
+      (value) => {
+        if (value.targets[0])
+          value.targets[0] = {
+            ...value.targets[0],
+            title: "Changed title with original digest",
+          };
+      },
+      (value) => {
+        if (value.targets[0])
+          value.targets[0] = {
+            ...value.targets[0],
+            account: "@changed_account",
+          };
+      },
+      (value) => {
         if (value.targets[0]) value.targets[0] = { ...value.targets[0], caption: "bad\ncaption" };
       },
       (value) => {
@@ -337,6 +358,53 @@ describe("StudioClient target reads", () => {
       });
       await expectUnexpected(client.getTargetStudio("growth"), `tamper ${index}`);
     }
+  });
+
+  it("rejects revoked approval revisions that do not predate the current target revision", async () => {
+    const fixture = setup();
+    const created = fixture.service.createTarget("growth", {
+      jobId: fixture.jobId,
+      expectedJobRevision: fixture.jobRevision,
+      expectedDraftRevision: fixture.draftRevision,
+      expectedBrandRevision: fixture.brandRevision,
+      input: baseInput(fixture.artifactId),
+    });
+    assert.equal(created.ok, true);
+    if (!created.ok) throw new Error("fixture operation failed");
+    const approved = fixture.service.approveTarget("growth", {
+      targetId: created.target.id,
+      expectedRevision: 1,
+      confirmedBindingSha256: created.target.bindingSha256,
+    });
+    assert.equal(approved.ok, true);
+    if (!approved.ok) throw new Error("fixture operation failed");
+    const revoked = fixture.service.revokeTarget("growth", {
+      targetId: created.target.id,
+      expectedRevision: 2,
+    });
+    assert.equal(revoked.ok, true);
+    if (!revoked.ok) throw new Error("fixture operation failed");
+    const validData = clone({ targets: revoked.targets, approvals: revoked.approvals });
+    const validMock = responseFetch(() => ({ body: validData }));
+    const validClient = createStudioClient({
+      fetch: validMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    const loaded = await validClient.getTargetStudio("growth");
+    assert.equal(loaded.approvals[0]?.targetRevision, 2);
+    assert.equal(loaded.targets[0]?.revision, 3);
+    const tampered = clone(validData);
+    if (tampered.approvals[0])
+      tampered.approvals[0] = { ...tampered.approvals[0], targetRevision: 3 };
+    const tamperedMock = responseFetch(() => ({ body: tampered }));
+    const tamperedClient = createStudioClient({
+      fetch: tamperedMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    await expectUnexpected(
+      tamperedClient.getTargetStudio("growth"),
+      "revoked revision equal target",
+    );
   });
 });
 
@@ -504,6 +572,10 @@ describe("StudioClient target mutations", () => {
         response.targets = [response.target];
       },
       (response) => {
+        response.target = { ...response.target, caption: "Changed copy with original digest" };
+        response.targets = [response.target];
+      },
+      (response) => {
         response.approval = clone(approved.approval);
       },
     ];
@@ -611,6 +683,15 @@ describe("StudioClient target mutations", () => {
         }
       },
       (response) => {
+        if (response.target) {
+          response.target = {
+            ...response.target,
+            caption: "Changed copy under original binding",
+          };
+          response.targets = [response.target];
+        }
+      },
+      (response) => {
         response.approval = null;
       },
     ];
@@ -668,6 +749,15 @@ describe("StudioClient target mutations", () => {
         }
         response.approvals = response.approval ? [response.approval] : [];
       },
+      (response) => {
+        if (response.target) {
+          response.target = {
+            ...response.target,
+            title: "Changed revoked copy under original digest",
+          };
+          response.targets = [response.target];
+        }
+      },
     ];
     for (const [index, mutate] of revokeTamperCases.entries()) {
       const copy = clone(revokeBase);
@@ -685,6 +775,124 @@ describe("StudioClient target mutations", () => {
         `revoke tamper ${index}`,
       );
     }
+  });
+
+  it("rejects changed copy that keeps the original snapshot digest on create and save mutations even when the response copy matches the request", async () => {
+    const fixture = setup();
+    const created = fixture.service.createTarget("growth", {
+      jobId: fixture.jobId,
+      expectedJobRevision: fixture.jobRevision,
+      expectedDraftRevision: fixture.draftRevision,
+      expectedBrandRevision: fixture.brandRevision,
+      input: baseInput(fixture.artifactId),
+    });
+    assert.equal(created.ok, true);
+    if (!created.ok) throw new Error("fixture operation failed");
+    const tamperedCreate = mutationBody({
+      target: { ...created.target, caption: "Request matching changed copy" },
+      approval: null,
+      targets: [{ ...created.target, caption: "Request matching changed copy" }],
+      approvals: [],
+    });
+    const createMock = responseFetch(() => ({ status: 201, body: tamperedCreate }));
+    const createClient = createStudioClient({
+      fetch: createMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    await expectUnexpected(
+      createClient.createTarget("growth", {
+        jobId: fixture.jobId,
+        expectedJobRevision: fixture.jobRevision,
+        expectedDraftRevision: fixture.draftRevision,
+        expectedBrandRevision: fixture.brandRevision,
+        input: baseInput(fixture.artifactId, { caption: "Request matching changed copy" }),
+      }),
+      "create copy mismatch keeps digest",
+    );
+    const tamperedSaveTarget = {
+      ...created.target,
+      revision: 2,
+      title: "Request matching changed title",
+      scheduledTime: "11:00",
+      scheduledAt: "2027-01-02T02:00:00.000Z",
+    };
+    const tamperedSave = mutationBody({
+      target: tamperedSaveTarget,
+      approval: null,
+      targets: [tamperedSaveTarget],
+      approvals: [],
+    });
+    const saveMock = responseFetch(() => ({ body: tamperedSave }));
+    const saveClient = createStudioClient({
+      fetch: saveMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    await expectUnexpected(
+      saveClient.saveTarget("growth", {
+        targetId: created.target.id,
+        expectedRevision: 1,
+        input: baseInput(fixture.artifactId, {
+          title: "Request matching changed title",
+          scheduledTime: "11:00",
+        }),
+      }),
+      "save copy mismatch keeps digest",
+    );
+  });
+
+  it("accepts released draft responses without approvals and rejects mismatched released draft transformations", async () => {
+    const fixture = setup();
+    const created = fixture.service.createTarget("growth", {
+      jobId: fixture.jobId,
+      expectedJobRevision: fixture.jobRevision,
+      expectedDraftRevision: fixture.draftRevision,
+      expectedBrandRevision: fixture.brandRevision,
+      input: baseInput(fixture.artifactId),
+    });
+    assert.equal(created.ok, true);
+    if (!created.ok) throw new Error("fixture operation failed");
+    const released = fixture.service.revokeTarget("growth", {
+      targetId: created.target.id,
+      expectedRevision: 1,
+    });
+    assert.equal(released.ok, true);
+    if (!released.ok) throw new Error("fixture operation failed");
+    assert.equal(released.approval, null);
+    assert.equal(released.target.status, "revoked");
+    assert.equal(released.target.revokedReason, "manual");
+    assert.equal(released.target.approvalId, null);
+    const validResponse = mutationBody({
+      target: released.target,
+      approval: null,
+      targets: [released.target],
+      approvals: [],
+    });
+    const validMock = responseFetch(() => ({ body: validResponse }));
+    const validClient = createStudioClient({
+      fetch: validMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    const result = await validClient.revokeTarget("growth", {
+      targetId: created.target.id,
+      expectedRevision: 1,
+    });
+    assert.equal(result.target.status, "revoked");
+    assert.equal(result.approval, null);
+    const tampered = clone(validResponse);
+    tampered.target = { ...tampered.target, revokedReason: "changed" };
+    tampered.targets = [tampered.target];
+    const tamperedMock = responseFetch(() => ({ body: tampered }));
+    const tamperedClient = createStudioClient({
+      fetch: tamperedMock.fetch,
+      documentBase: "http://127.0.0.1:4317/",
+    });
+    await expectUnexpected(
+      tamperedClient.revokeTarget("growth", {
+        targetId: created.target.id,
+        expectedRevision: 1,
+      }),
+      "draft release reason mismatch",
+    );
   });
 
   it("validates request fields locally before fetch and surfaces server error codes", async () => {

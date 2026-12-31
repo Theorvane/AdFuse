@@ -169,13 +169,12 @@ function availableSlotsFor(
     const schedule = kstScheduleToUtc(scheduledDate, time);
     if (schedule === null || !isKstSlotAligned(time, slotMinutes)) continue;
     if (Date.parse(schedule.scheduledAt) <= now) continue;
-    const occupied = snapshot.targets.some(
-      (target) =>
-        target.id !== excludeTargetId &&
-        target.status !== "revoked" &&
-        target.channel === channel &&
-        target.scheduledAt === schedule.scheduledAt,
-    );
+    const occupied = snapshot.targets.some((target) => {
+      if (target.id === excludeTargetId || target.status === "revoked") return false;
+      if (target.channel !== channel || target.scheduledAt !== schedule.scheduledAt) return false;
+      const targetJob = snapshot.jobs.find((job) => job.id === target.jobId);
+      return targetJob !== undefined && targetJob.revision === target.jobRevision;
+    });
     if (!occupied) slots.push(time);
   }
   return slots;
@@ -974,7 +973,7 @@ export function Calendar({
     if (reviewTarget === null) return null;
     const targetApproval = reviewApproval;
     const canApprove = reviewTarget.status !== "approved";
-    const canRevoke = reviewTarget.status === "approved";
+    const canRevoke = reviewTarget.status === "approved" || reviewTarget.status === "draft";
     return (
       <Dialog
         onOpenChange={(open) => {
@@ -1148,7 +1147,9 @@ export function Calendar({
               >
                 {snapshot.pendingAction === "revoke" && snapshot.submitting
                   ? "철회 처리 중…"
-                  : "예약 승인 철회"}
+                  : reviewTarget.status === "draft"
+                    ? "초안 해제"
+                    : "예약 승인 철회"}
               </Button>
             ) : null}
             <DialogClose asChild>
@@ -1386,6 +1387,7 @@ export function Calendar({
   function renderConfirmDialog() {
     if (confirmTarget === null || confirmAction === null) return null;
     const isApprove = confirmAction.kind === "approve";
+    const isDraftRelease = !isApprove && confirmTarget.status === "draft";
     return (
       <AlertDialog
         onOpenChange={(open) => {
@@ -1404,12 +1406,18 @@ export function Calendar({
           }}
         >
           <AlertDialogTitle>
-            {isApprove ? "정확한 스냅샷으로 예약 승인을 확정할까요?" : "예약 승인을 철회할까요?"}
+            {isApprove
+              ? "정확한 스냅샷으로 예약 승인을 확정할까요?"
+              : isDraftRelease
+                ? "초안 타겟을 해제할까요?"
+                : "예약 승인을 철회할까요?"}
           </AlertDialogTitle>
           <AlertDialogDescription>
             {isApprove
               ? "이 승인은 현재 미디어 해시·문구·채널·계정·KST 슬롯 스냅샷에만 묶이며 실제 게시나 업로드는 실행되지 않습니다. 문구·미디어·계정·시간을 바꾸거나 채널 연결을 해제하면 자동으로 철회됩니다."
-              : "철회하면 이 타겟은 승인 상태에서 제거되며 다시 게시 승인을 받을 수 없습니다. 이후 수정하거나 다시 명시적으로 승인해야 합니다."}
+              : isDraftRelease
+                ? "초안 타겟을 해제하면 철회 상태로 전환되어 KST 슬롯 점유가 풀립니다. 이후 수정하거나 다시 명시적으로 승인할 수 있으며 실제 게시는 실행되지 않습니다."
+                : "철회하면 이 타겟은 승인 상태에서 제거되며 다시 게시 승인을 받을 수 없습니다. 이후 수정하거나 다시 명시적으로 승인해야 합니다."}
           </AlertDialogDescription>
           <dl className="detail-list target-detail-list" id="target-confirm-summary">
             <div className="detail-row">
@@ -1458,7 +1466,7 @@ export function Calendar({
               }}
               type="button"
             >
-              {isApprove ? "승인 확정" : "승인 철회"}
+              {isApprove ? "승인 확정" : isDraftRelease ? "초안 해제" : "승인 철회"}
             </AlertDialogAction>
           </div>
         </AlertDialogContent>
@@ -1759,6 +1767,33 @@ export function Calendar({
                         >
                           예약 승인 철회
                         </Button>
+                      ) : target.status === "draft" ? (
+                        <>
+                          <Button
+                            className="ctl"
+                            disabled={busy}
+                            onClick={(event) =>
+                              openConfirm("approve", target.id, event.currentTarget)
+                            }
+                            size="sm"
+                            type="button"
+                            variant="secondary"
+                          >
+                            예약 승인 확정
+                          </Button>
+                          <Button
+                            className="ctl"
+                            disabled={busy}
+                            onClick={(event) =>
+                              openConfirm("revoke", target.id, event.currentTarget)
+                            }
+                            size="sm"
+                            type="button"
+                            variant="secondary"
+                          >
+                            초안 해제
+                          </Button>
+                        </>
                       ) : (
                         <Button
                           className="ctl"

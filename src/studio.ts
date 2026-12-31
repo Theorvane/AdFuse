@@ -1,6 +1,7 @@
 import { SOURCE_KINDS, type SourceInput, type SourceKind } from "./index.ts";
+import { sha256HexUtf8 } from "./sha256.ts";
 
-export { SOURCE_KINDS, type SourceInput, type SourceKind };
+export { SOURCE_KINDS, type SourceInput, type SourceKind, sha256HexUtf8 };
 
 export const WORKSPACE_IDS = ["growth", "launch"] as const;
 export type WorkspaceId = (typeof WORKSPACE_IDS)[number];
@@ -964,9 +965,8 @@ export function kstSlotLabel(date: string, time: string): string {
   return `${date} ${time} KST`;
 }
 
-/** Canonical tuple hashed into bindingSha256 for exact snapshot-bound approvals. */
-export function targetBindingTuple(target: {
-  readonly workspaceId: string;
+export interface TargetBindingFields {
+  readonly workspaceId: WorkspaceId;
   readonly jobId: string;
   readonly jobRevision: number;
   readonly draftId: string;
@@ -975,19 +975,22 @@ export function targetBindingTuple(target: {
   readonly artifactId: string;
   readonly mediaSha256: string;
   readonly mediaByteSize: number;
-  readonly mediaKind: string;
-  readonly mediaMimeType: string;
+  readonly mediaKind: VideoArtifactKind;
+  readonly mediaMimeType: VideoArtifactMimeType;
   readonly mediaFilename: string;
-  readonly format: string;
-  readonly channel: string;
+  readonly format: DeliveryFormat;
+  readonly channel: StoryChannel;
   readonly account: string;
   readonly title: string;
   readonly caption: string;
   readonly scheduledDate: string;
   readonly scheduledTime: string;
-  readonly scheduledTimezone: string;
+  readonly scheduledTimezone: ScheduleTimezone;
   readonly scheduledAt: string;
-}): readonly unknown[] {
+}
+
+/** Canonical tuple hashed into bindingSha256 for exact snapshot-bound approvals. */
+export function targetBindingTuple(target: TargetBindingFields): readonly unknown[] {
   return [
     target.workspaceId,
     target.jobId,
@@ -1011,6 +1014,10 @@ export function targetBindingTuple(target: {
     target.scheduledTimezone,
     target.scheduledAt,
   ];
+}
+
+export function targetBindingSha256(target: TargetBindingFields): string {
+  return sha256HexUtf8(JSON.stringify(targetBindingTuple(target)));
 }
 
 export interface TargetInput {
