@@ -246,6 +246,10 @@ describe("UI overhaul: DS component adoption and clutter removal", () => {
     assert.match(cost, /aria-label="저장된 견적 이력 표"/);
     assert.match(cost, /aria-label="예산 예약 사용 해제 원장 표"/);
     assert.match(cost, /id="cost-approve-button"/);
+    assert.match(cost, /id="cost-budget-month"/);
+    assert.match(cost, /기준 월 \{budget\.month\}/);
+    assert.match(cost, /aria-pressed=\{selected\}/);
+    assert.equal(cost.includes("disabled={busy || selected}"), false);
     assert.match(app, /\{ id: "cost", label: "비용 승인" \}/);
     assert.match(app, /<CostStudio/);
     assert.match(css, /\.cost-summary-list \{[^}]*grid-template-columns:/);

@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { costWriteSnapshot, createCostStudioFlow } from "../frontend/src/cost/cost-flow.ts";
+import {
+  costWriteSnapshot,
+  createCostStudioFlow,
+  pendingCostWriteDrain,
+  trackCostWrite,
+} from "../frontend/src/cost/cost-flow.ts";
 import { type StudioClient, StudioClientError } from "../frontend/src/sources/client.ts";
 import { createVideoStudioFlow } from "../frontend/src/video/video-flow.ts";
 import {
@@ -388,6 +393,7 @@ function approval(overrides: Partial<CostApproval> = {}): CostApproval {
 function budget(overrides: Partial<CostBudgetSummary> = {}): CostBudgetSummary {
   return {
     workspaceId: "growth",
+    month: "2026-12",
     monthlyBudgetKrw: 300000,
     spentKrw: 0,
     reservedKrw: 0,
@@ -784,5 +790,36 @@ describe("cost studio flow", () => {
     assert.equal(navigationSnapshot.jobs.length, 1);
     assert.equal(navigationSnapshot.selectedJobId, SECOND_JOB_ID);
     assert.equal(navigationSnapshot.loading, false);
+  });
+
+  it("excludes a flow's own pending cost write from drains while awaiting prior external writes", async () => {
+    const controlled = createControlledClient();
+    const ownOwner = Symbol("self-flow");
+    const externalOwner = Symbol("external-flow");
+    const own = defer<void>();
+    const external = defer<void>();
+    trackCostWrite(controlled.client, "growth", ownOwner, own.promise);
+    trackCostWrite(controlled.client, "growth", externalOwner, external.promise);
+    assert.equal(costWriteSnapshot(controlled.client, "growth").pending.size, 2);
+
+    let drained = false;
+    const drain = pendingCostWriteDrain(controlled.client, "growth", ownOwner);
+    assert.ok(drain);
+    const drainedPromise = drain.then(() => {
+      drained = true;
+    });
+    await flush();
+    assert.equal(drained, false);
+
+    external.resolve(undefined);
+    await drainedPromise;
+    assert.equal(drained, true);
+    // The flow's own operation is still pending, but it did not wait on itself.
+    assert.equal(costWriteSnapshot(controlled.client, "growth").pending.size, 1);
+
+    own.resolve(undefined);
+    await own.promise;
+    await flush();
+    assert.equal(costWriteSnapshot(controlled.client, "growth").pending.size, 0);
   });
 });

@@ -75,6 +75,7 @@ describe("local cost approval and budget ledger HTTP transport", () => {
     assert.deepEqual(initial.approvals, []);
     assert.deepEqual(initial.ledger, []);
     assert.equal(initial.budget.workspaceId, "growth");
+    assert.match(initial.budget.month, /^\d{4}-(0[1-9]|1[0-2])$/);
     assert.equal(initial.budget.monthlyBudgetKrw, 300000);
     assert.equal(initial.budget.availableKrw, 300000);
 

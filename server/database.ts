@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -41,6 +41,8 @@ import {
   isVideoJobId,
   isVideoJobStatus,
   isWorkspaceId,
+  kstMonthBoundsFor,
+  kstMonthKeyForIso,
   MAX_VIDEO_ARTIFACT_BYTES,
   type MediaAsset,
   type ScheduleSlotMinutes,
@@ -2267,6 +2269,40 @@ function estimateRowWithApproval(
     .get(workspaceId, estimateId) as unknown as CostEstimateWithApprovalRow | undefined;
 }
 
+export function costBindingSha256(job: VideoRenderJob): string {
+  const binding = {
+    jobId: job.id,
+    jobRevision: job.revision,
+    draftId: job.draftId,
+    draftRevision: job.draftRevision,
+    brandRevision: job.brandRevision,
+    snapshot: job.snapshot,
+  };
+  return createHash("sha256").update(JSON.stringify(binding)).digest("hex");
+}
+
+export function isStudioCostEstimateBindingCurrent(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  estimate: CostEstimate,
+): boolean {
+  const job = getStudioVideoRenderJob(db, workspaceId, estimate.jobId);
+  if (
+    job === null ||
+    job.revision !== estimate.jobRevision ||
+    job.draftId !== estimate.draftId ||
+    job.draftRevision !== estimate.draftRevision ||
+    job.brandRevision !== estimate.brandRevision
+  ) {
+    return false;
+  }
+  const draft = getStudioStoryboardDraft(db, workspaceId, estimate.draftId);
+  if (draft === null || draft.revision !== estimate.draftRevision) return false;
+  const brand = getStudioBrandKit(db, workspaceId);
+  if (brand.revision !== estimate.brandRevision) return false;
+  return costBindingSha256(job) === estimate.bindingSha256;
+}
+
 export function listStudioCostEstimates(
   db: DatabaseSync,
   workspaceId: WorkspaceId,
@@ -2365,49 +2401,83 @@ function getStudioBudgetLedgerEntry(
 export function getStudioBudgetSummary(
   db: DatabaseSync,
   workspaceId: WorkspaceId,
+  nowIso: string = new Date().toISOString(),
 ): CostBudgetSummary {
+  const month = kstMonthKeyForIso(nowIso);
+  const bounds = month === null ? null : kstMonthBoundsFor(month);
+  if (month === null || bounds === null) {
+    throw new Error(`Budget summary timestamp for ${workspaceId} is invalid`);
+  }
   const settings = getStudioWorkspaceSettings(db, workspaceId);
-  const rows = db
+  // Attribute each approval's reserve/consume/release lifecycle to the KST month
+  // of its reserve entry so settlement rows that cross midnight KST stay paired
+  // with their reservation and prior months never consume the new month's budget.
+  const consumedRows = db
     .prepare(
-      `SELECT entry_type, spend_kind, amount_krw
+      `SELECT spend_kind, amount_krw
        FROM budget_ledger_entries
-       WHERE workspace_id = ?`,
+       WHERE workspace_id = ?
+         AND entry_type = 'consume'
+         AND created_at >= ?
+         AND created_at < ?`,
     )
-    .all(workspaceId) as unknown as {
-    readonly entry_type: string;
+    .all(workspaceId, bounds.startIso, bounds.endIso) as unknown as {
     readonly spend_kind: string;
+    readonly amount_krw: number;
+  }[];
+  let spentTotal = 0;
+  let simulatedSpentKrw = 0;
+  let realSpentKrw = 0;
+  for (const row of consumedRows) {
+    if (!isCostSpendKind(row.spend_kind) || !isNonNegativeSafeInteger(Number(row.amount_krw))) {
+      throw new Error(`Stored budget ledger for ${workspaceId} has invalid metadata`);
+    }
+    const amount = Number(row.amount_krw);
+    spentTotal += amount;
+    if (row.spend_kind === "simulated") simulatedSpentKrw += amount;
+    else realSpentKrw += amount;
+  }
+  // Reservations belong to the KST month of their reserve row; settlement rows
+  // that cross midnight KST stay paired with that approval so prior months never
+  // consume or release the new month's budget.
+  const reservationRows = db
+    .prepare(
+      `SELECT l.entry_type, l.amount_krw
+       FROM budget_ledger_entries l
+       JOIN budget_ledger_entries r
+         ON r.workspace_id = l.workspace_id
+        AND r.approval_id = l.approval_id
+        AND r.entry_type = 'reserve'
+       WHERE l.workspace_id = ?
+         AND r.created_at >= ?
+         AND r.created_at < ?`,
+    )
+    .all(workspaceId, bounds.startIso, bounds.endIso) as unknown as {
+    readonly entry_type: string;
     readonly amount_krw: number;
   }[];
   let reserveTotal = 0;
   let releaseTotal = 0;
-  let spentTotal = 0;
-  let simulatedSpentKrw = 0;
-  let realSpentKrw = 0;
-  for (const row of rows) {
+  let reservedConsumedTotal = 0;
+  for (const row of reservationRows) {
     if (
       !isBudgetLedgerEntryType(row.entry_type) ||
-      !isCostSpendKind(row.spend_kind) ||
       !isNonNegativeSafeInteger(Number(row.amount_krw))
     ) {
       throw new Error(`Stored budget ledger for ${workspaceId} has invalid metadata`);
     }
     const amount = Number(row.amount_krw);
-    if (row.entry_type === "reserve") {
-      reserveTotal += amount;
-    } else if (row.entry_type === "release") {
-      releaseTotal += amount;
-    } else {
-      spentTotal += amount;
-      if (row.spend_kind === "simulated") simulatedSpentKrw += amount;
-      else realSpentKrw += amount;
-    }
+    if (row.entry_type === "reserve") reserveTotal += amount;
+    else if (row.entry_type === "release") releaseTotal += amount;
+    else reservedConsumedTotal += amount;
   }
-  const reservedKrw = reserveTotal - releaseTotal - spentTotal;
+  const reservedKrw = reserveTotal - releaseTotal - reservedConsumedTotal;
   if (reservedKrw < 0) {
     throw new Error(`Stored budget ledger for ${workspaceId} has a negative reservation`);
   }
   return {
     workspaceId,
+    month,
     monthlyBudgetKrw: settings.monthlyBudgetKrw,
     spentKrw: spentTotal,
     reservedKrw,
@@ -2629,12 +2699,13 @@ export function reserveStudioCostApproval(
     if (
       estimate.revision !== input.expectedEstimateRevision ||
       estimate.status !== "pending" ||
-      estimate.expiresAt <= input.nowIso
+      estimate.expiresAt <= input.nowIso ||
+      !isStudioCostEstimateBindingCurrent(db, input.workspaceId, estimate)
     ) {
       db.exec("ROLLBACK");
       return { ok: false, reason: "conflict" };
     }
-    const budget = getStudioBudgetSummary(db, input.workspaceId);
+    const budget = getStudioBudgetSummary(db, input.workspaceId, input.nowIso);
     if (estimate.totalKrw > budget.availableKrw) {
       db.exec("ROLLBACK");
       return { ok: false, reason: "budget" };
@@ -2730,6 +2801,45 @@ export type SettleStudioCostApprovalResult =
     }
   | { readonly ok: false; readonly reason: "conflict" };
 
+function isReservedApprovalConsumableInsideTransaction(
+  db: DatabaseSync,
+  workspaceId: WorkspaceId,
+  approval: CostApproval,
+  estimate: CostEstimate,
+  nowIso: string,
+): boolean {
+  if (approval.status !== "reserved" || approval.estimateId !== estimate.id) return false;
+  if (estimate.status !== "approved") return false;
+  if (
+    approval.jobId !== estimate.jobId ||
+    approval.jobRevision !== estimate.jobRevision ||
+    approval.draftId !== estimate.draftId ||
+    approval.draftRevision !== estimate.draftRevision ||
+    approval.brandRevision !== estimate.brandRevision ||
+    approval.bindingSha256 !== estimate.bindingSha256 ||
+    approval.executionMode !== estimate.executionMode ||
+    approval.spendKind !== "simulated" ||
+    approval.amountKrw !== estimate.totalKrw ||
+    approval.expiresAt !== estimate.expiresAt ||
+    approval.expiresAt <= nowIso
+  ) {
+    return false;
+  }
+  if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) return false;
+  const reserveEntry = db
+    .prepare(
+      "SELECT 1 AS present FROM budget_ledger_entries WHERE workspace_id = ? AND approval_id = ? AND entry_type = 'reserve'",
+    )
+    .get(workspaceId, approval.id) as unknown as { readonly present: number } | undefined;
+  if (reserveEntry === undefined) return false;
+  const settlementEntry = db
+    .prepare(
+      "SELECT 1 AS present FROM budget_ledger_entries WHERE workspace_id = ? AND approval_id = ? AND entry_type IN ('consume', 'release') LIMIT 1",
+    )
+    .get(workspaceId, approval.id) as unknown as { readonly present: number } | undefined;
+  return settlementEntry === undefined;
+}
+
 export function consumeStudioCostApproval(
   db: DatabaseSync,
   input: ConsumeStudioCostApprovalInput,
@@ -2753,7 +2863,16 @@ export function consumeStudioCostApproval(
       return { ok: false, reason: "conflict" };
     }
     const estimate = getStudioCostEstimate(db, input.workspaceId, approval.estimateId);
-    if (estimate === null || estimate.status !== "approved") {
+    if (
+      estimate === null ||
+      !isReservedApprovalConsumableInsideTransaction(
+        db,
+        input.workspaceId,
+        approval,
+        estimate,
+        input.nowIso,
+      )
+    ) {
       db.exec("ROLLBACK");
       return { ok: false, reason: "conflict" };
     }
@@ -2846,7 +2965,16 @@ export function releaseStudioCostApproval(
       return { ok: false, reason: "conflict" };
     }
     const estimate = getStudioCostEstimate(db, input.workspaceId, approval.estimateId);
-    if (estimate === null || estimate.status !== "approved") {
+    if (
+      estimate === null ||
+      !isReservedApprovalConsumableInsideTransaction(
+        db,
+        input.workspaceId,
+        approval,
+        estimate,
+        input.nowIso,
+      )
+    ) {
       db.exec("ROLLBACK");
       return { ok: false, reason: "conflict" };
     }

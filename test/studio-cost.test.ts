@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { describe, it } from "node:test";
-import { applyMigrations, openStudioDatabase, STUDIO_MIGRATIONS } from "../server/database.ts";
+import {
+  applyMigrations,
+  consumeStudioCostApproval,
+  getStudioCostApproval,
+  getStudioCostEstimate,
+  openStudioDatabase,
+  STUDIO_MIGRATIONS,
+} from "../server/database.ts";
 import { createStudioService, type StudioService } from "../server/studio-service.ts";
 import {
   BRAND_TONES,
@@ -111,7 +119,9 @@ describe("Phase 6 cost approval and budget ledger persistence", () => {
     legacyDb.close();
 
     const db = openStudioDatabase(dbPath);
-    const service = createStudioService(db);
+    const service = createStudioService(db, {
+      now: () => new Date("2026-12-31T01:00:00.000Z"),
+    });
     const growthSources = service.listSources("growth");
     assert.equal(growthSources.ok, true);
     if (growthSources.ok) {
@@ -134,6 +144,7 @@ describe("Phase 6 cost approval and budget ledger persistence", () => {
       assert.deepEqual(growthCost.ledger, []);
       assert.deepEqual(growthCost.budget, {
         workspaceId: "growth",
+        month: "2026-12",
         monthlyBudgetKrw: 300000,
         spentKrw: 0,
         reservedKrw: 0,
@@ -144,6 +155,7 @@ describe("Phase 6 cost approval and budget ledger persistence", () => {
       });
       assert.deepEqual(launchCost.budget, {
         workspaceId: "launch",
+        month: "2026-12",
         monthlyBudgetKrw: 300000,
         spentKrw: 0,
         reservedKrw: 0,
@@ -178,7 +190,9 @@ describe("Phase 6 cost approval and budget ledger persistence", () => {
 
     const reopened = openStudioDatabase(dbPath);
     t.after(() => reopened.close());
-    const reopenedService = createStudioService(reopened);
+    const reopenedService = createStudioService(reopened, {
+      now: () => new Date("2026-12-31T01:00:00.000Z"),
+    });
     const persisted = reopenedService.getCostStudio("growth");
     assert.equal(persisted.ok, true);
     if (persisted.ok) {
@@ -424,6 +438,7 @@ describe("Phase 6 cost approval and budget ledger persistence", () => {
     assert.equal(approved.ledgerEntry.spendKind, "simulated");
     assert.deepEqual(approved.budget, {
       workspaceId: "growth",
+      month: "2026-12",
       monthlyBudgetKrw: 300000,
       spentKrw: 0,
       reservedKrw: 29000,
@@ -488,6 +503,7 @@ describe("Phase 6 cost approval and budget ledger persistence", () => {
     assert.equal(consumed.ledger.length, 2);
     assert.deepEqual(consumed.budget, {
       workspaceId: "growth",
+      month: "2026-12",
       monthlyBudgetKrw: 300000,
       spentKrw: 29000,
       reservedKrw: 0,
@@ -953,5 +969,409 @@ describe("Phase 6 cost approval and budget ledger persistence", () => {
       );
       assert.equal(afterJobChange.budget.reservedKrw, 0);
     }
+  });
+
+  it("scopes monthly spent and reserved budget totals to the current KST month across year boundary", (t) => {
+    const dir = createTempDir(t);
+    const db = openStudioDatabase(join(dir, "kst-month.sqlite"));
+    t.after(() => db.close());
+    const clock: { current: Date } = { current: new Date("2026-12-31T14:50:00.000Z") };
+    const service = createStudioService(db, { now: () => new Date(clock.current.getTime()) });
+    const job = setupJob(service, "growth");
+    const settings = service.getSettings("growth");
+    assert.equal(settings.ok, true);
+    if (!settings.ok) return;
+    const budgetUpdate = service.saveSettings("growth", {
+      expectedRevision: settings.settings.revision,
+      input: {
+        defaultFormats: settings.settings.defaultFormats,
+        scheduleTimezone: "Asia/Seoul",
+        scheduleSlotMinutes: settings.settings.scheduleSlotMinutes,
+        connections: settings.settings.connections,
+        monthlyBudgetKrw: 29000,
+        externalHosting: false,
+      },
+    });
+    assert.equal(budgetUpdate.ok, true);
+
+    // 2026-12-31T14:50:00Z is 23:50 KST on Dec 31; the month is 2026-12.
+    const decemberEstimate = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(decemberEstimate.ok, true);
+    if (!decemberEstimate.ok) return;
+    assert.equal(decemberEstimate.budget.month, "2026-12");
+    const decemberApproval = service.approveCostEstimate("growth", {
+      estimateId: decemberEstimate.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(decemberApproval.ok, true);
+    if (!decemberApproval.ok) return;
+    const decemberConsumed = service.consumeCostApproval("growth", {
+      approvalId: decemberApproval.approval.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+    });
+    assert.equal(decemberConsumed.ok, true);
+    if (!decemberConsumed.ok) return;
+    assert.equal(decemberConsumed.budget.month, "2026-12");
+    assert.equal(decemberConsumed.budget.spentKrw, 29000);
+    assert.equal(decemberConsumed.budget.reservedKrw, 0);
+    assert.equal(decemberConsumed.budget.availableKrw, 0);
+    assert.equal(decemberConsumed.ledger.length, 2);
+
+    // Another December estimate is blocked by the exhausted December budget.
+    const blockedEstimate = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(blockedEstimate.ok, true);
+    if (!blockedEstimate.ok) return;
+    const blockedApproval = service.approveCostEstimate("growth", {
+      estimateId: blockedEstimate.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(blockedApproval.ok, false);
+    if (!blockedApproval.ok) assert.equal(blockedApproval.code, "conflict");
+
+    // 2026-12-31T15:01:00Z is 2027-01-01T00:01 KST; the new January budget is fresh
+    // even though lifetime ledger history still contains both December rows.
+    clock.current = new Date("2026-12-31T15:01:00.000Z");
+    const januaryBefore = service.getCostStudio("growth");
+    assert.equal(januaryBefore.ok, true);
+    if (!januaryBefore.ok) return;
+    assert.equal(januaryBefore.budget.month, "2027-01");
+    assert.equal(januaryBefore.budget.spentKrw, 0);
+    assert.equal(januaryBefore.budget.reservedKrw, 0);
+    assert.equal(januaryBefore.budget.availableKrw, 29000);
+    assert.equal(januaryBefore.budget.simulatedSpentKrw, 0);
+    assert.equal(januaryBefore.ledger.length, 2);
+
+    const januaryEstimate = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(januaryEstimate.ok, true);
+    if (!januaryEstimate.ok) return;
+    assert.equal(januaryEstimate.budget.month, "2027-01");
+    const januaryApproval = service.approveCostEstimate("growth", {
+      estimateId: januaryEstimate.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(januaryApproval.ok, true);
+    if (!januaryApproval.ok) return;
+    assert.equal(januaryApproval.budget.month, "2027-01");
+    assert.equal(januaryApproval.budget.reservedKrw, 29000);
+    assert.equal(januaryApproval.budget.availableKrw, 0);
+    const januaryConsumed = service.consumeCostApproval("growth", {
+      approvalId: januaryApproval.approval.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+    });
+    assert.equal(januaryConsumed.ok, true);
+    if (!januaryConsumed.ok) return;
+    assert.equal(januaryConsumed.budget.month, "2027-01");
+    assert.equal(januaryConsumed.budget.spentKrw, 29000);
+    assert.equal(januaryConsumed.budget.reservedKrw, 0);
+    assert.equal(januaryConsumed.budget.availableKrw, 0);
+    assert.equal(januaryConsumed.ledger.length, 4);
+  });
+
+  it("rejects consuming a stale approval atomically inside the consume transaction", (t) => {
+    const dir = createTempDir(t);
+    const db = openStudioDatabase(join(dir, "stale-consume.sqlite"));
+    t.after(() => db.close());
+    const now = new Date("2026-12-31T01:00:00.000Z");
+    const service = createStudioService(db, { now: () => new Date(now.getTime()) });
+    const job = setupJob(service, "growth");
+    const created = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(created.ok, true);
+    if (!created.ok) return;
+    const approved = service.approveCostEstimate("growth", {
+      estimateId: created.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(approved.ok, true);
+    if (!approved.ok) return;
+
+    const drafts = service.listDrafts("growth");
+    assert.equal(drafts.ok, true);
+    if (!drafts.ok) return;
+    const draft = drafts.drafts.find((item) => item.id === job.draftId);
+    assert.ok(draft);
+    const edited = service.saveDraft("growth", {
+      draftId: job.draftId,
+      expectedRevision: draft.revision,
+      input: {
+        name: "Stale consume edit",
+        tone: draft.tone,
+        scenes: draft.scenes,
+        channelCopies: draft.channelCopies,
+        captionsEnabled: draft.captionsEnabled,
+      },
+    });
+    assert.equal(edited.ok, true);
+
+    // Bypass the service-level sweep and call the transaction directly with a
+    // stale snapshot; the transaction must reject without consuming or writing.
+    const direct = consumeStudioCostApproval(db, {
+      workspaceId: "growth",
+      approvalId: approved.approval.id,
+      expectedRevision: 1,
+      nowIso: now.toISOString(),
+    });
+    assert.equal(direct.ok, false);
+    if (!direct.ok) assert.equal(direct.reason, "conflict");
+    const approvalAfter = getStudioCostApproval(db, "growth", approved.approval.id);
+    assert.equal(approvalAfter?.status, "reserved");
+    assert.equal(approvalAfter?.revision, 1);
+    assert.equal(approvalAfter?.settledAt, null);
+    const estimateAfter = getStudioCostEstimate(db, "growth", created.estimate.id);
+    assert.equal(estimateAfter?.status, "approved");
+    assert.equal(estimateAfter?.revision, 2);
+    const ledgerRows = db
+      .prepare(
+        "SELECT entry_type FROM budget_ledger_entries WHERE workspace_id = ? AND approval_id = ? ORDER BY entry_type",
+      )
+      .all("growth", approved.approval.id) as unknown as { readonly entry_type: string }[];
+    assert.deepEqual(
+      ledgerRows.map((row) => row.entry_type),
+      ["reserve"],
+    );
+
+    const swept = service.getCostStudio("growth");
+    assert.equal(swept.ok, true);
+    if (swept.ok) {
+      assert.equal(swept.approvals[0]?.status, "invalidated");
+      assert.equal(swept.estimates[0]?.status, "invalidated");
+      assert.equal(swept.budget.spentKrw, 0);
+      assert.equal(swept.budget.reservedKrw, 0);
+      assert.equal(
+        swept.ledger.some(
+          (entry) => entry.approvalId === approved.approval.id && entry.entryType === "consume",
+        ),
+        false,
+      );
+      assert.equal(
+        swept.ledger.find(
+          (entry) => entry.approvalId === approved.approval.id && entry.entryType === "release",
+        )?.note,
+        "invalidated",
+      );
+    }
+  });
+
+  it("serializes concurrent consume writers and never double-consumes", async (t) => {
+    const dir = createTempDir(t);
+    const dbPath = join(dir, "concurrent-consume.sqlite");
+    const db = openStudioDatabase(dbPath);
+    const service = createStudioService(db, {
+      now: () => new Date("2026-12-31T01:00:00.000Z"),
+    });
+    const job = setupJob(service, "growth");
+    const created = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(created.ok, true);
+    if (!created.ok) return;
+    const approved = service.approveCostEstimate("growth", {
+      estimateId: created.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(approved.ok, true);
+    if (!approved.ok) return;
+    db.close();
+
+    const goFile = join(dir, "go");
+    const databaseUrl = new URL("../server/database.ts", import.meta.url).href;
+    const script = `
+      import { existsSync } from "node:fs";
+      const { openStudioDatabase, consumeStudioCostApproval } = await import(${JSON.stringify(databaseUrl)});
+      const dbPath = process.env.P6_DB;
+      const approvalId = process.env.P6_APPROVAL;
+      const goFile = process.env.P6_GO;
+      while (!existsSync(goFile)) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const db = openStudioDatabase(dbPath);
+      try {
+        const result = consumeStudioCostApproval(db, {
+          workspaceId: "growth",
+          approvalId,
+          expectedRevision: 1,
+          nowIso: "2026-12-31T01:02:00.000Z",
+        });
+        console.log(JSON.stringify(result.ok ? { ok: true } : { ok: false, code: result.reason }));
+      } finally {
+        db.close();
+      }
+    `;
+    const runChild = () =>
+      new Promise<{
+        readonly status: number | null;
+        readonly stdout: string;
+        readonly stderr: string;
+      }>((resolvePromise, rejectPromise) => {
+        const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            P6_DB: dbPath,
+            P6_APPROVAL: approved.approval.id,
+            P6_GO: goFile,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        child.on("error", rejectPromise);
+        child.on("close", (status) => {
+          resolvePromise({ status, stdout, stderr });
+        });
+      });
+    const childResults = Promise.all([runChild(), runChild()]);
+    writeFileSync(goFile, "go");
+    const outcomes = await childResults;
+    for (const outcome of outcomes) {
+      assert.equal(outcome.status, 0, outcome.stderr);
+    }
+    const parsed = outcomes.map((outcome) => {
+      const lines = outcome.stdout.trim().split(/\r?\n/);
+      return JSON.parse(lines[lines.length - 1] ?? "") as
+        | { readonly ok: true }
+        | { readonly ok: false; readonly code: string };
+    });
+    assert.equal(parsed.filter((result) => result.ok).length, 1);
+    const conflict = parsed.find((result) => !result.ok);
+    assert.ok(conflict && !conflict.ok);
+    if (conflict !== undefined && !conflict.ok) assert.equal(conflict.code, "conflict");
+
+    const reopened = openStudioDatabase(dbPath);
+    t.after(() => reopened.close());
+    const reopenedService = createStudioService(reopened, {
+      now: () => new Date("2026-12-31T01:02:00.000Z"),
+    });
+    const after = reopenedService.getCostStudio("growth");
+    assert.equal(after.ok, true);
+    if (!after.ok) return;
+    assert.equal(after.ledger.filter((entry) => entry.entryType === "consume").length, 1);
+    assert.equal(after.ledger.filter((entry) => entry.entryType === "reserve").length, 1);
+    assert.equal(after.approvals[0]?.status, "consumed");
+    assert.equal(after.approvals[0]?.revision, 2);
+    assert.equal(after.estimates[0]?.status, "consumed");
+    assert.equal(after.budget.spentKrw, 29000);
+    assert.equal(after.budget.reservedKrw, 0);
+    assert.equal(after.budget.availableKrw, 271000);
+  });
+
+  it("keeps prior-month reservations and cross-month expiry releases out of the new KST budget", (t) => {
+    const dir = createTempDir(t);
+    const db = openStudioDatabase(join(dir, "kst-reserved.sqlite"));
+    t.after(() => db.close());
+    const clock: { current: Date } = { current: new Date("2026-12-31T14:50:00.000Z") };
+    const service = createStudioService(db, { now: () => new Date(clock.current.getTime()) });
+    const job = setupJob(service, "growth");
+    const settings = service.getSettings("growth");
+    assert.equal(settings.ok, true);
+    if (!settings.ok) return;
+    const budgetUpdate = service.saveSettings("growth", {
+      expectedRevision: settings.settings.revision,
+      input: {
+        defaultFormats: settings.settings.defaultFormats,
+        scheduleTimezone: "Asia/Seoul",
+        scheduleSlotMinutes: settings.settings.scheduleSlotMinutes,
+        connections: settings.settings.connections,
+        monthlyBudgetKrw: 58000,
+        externalHosting: false,
+      },
+    });
+    assert.equal(budgetUpdate.ok, true);
+
+    const firstEstimate = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(firstEstimate.ok, true);
+    if (!firstEstimate.ok) return;
+    const firstApproval = service.approveCostEstimate("growth", {
+      estimateId: firstEstimate.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(firstApproval.ok, true);
+    if (!firstApproval.ok) return;
+    const firstConsumed = service.consumeCostApproval("growth", {
+      approvalId: firstApproval.approval.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+    });
+    assert.equal(firstConsumed.ok, true);
+    if (!firstConsumed.ok) return;
+
+    const secondEstimate = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(secondEstimate.ok, true);
+    if (!secondEstimate.ok) return;
+    const secondApproval = service.approveCostEstimate("growth", {
+      estimateId: secondEstimate.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(secondApproval.ok, true);
+    if (!secondApproval.ok) return;
+    assert.equal(secondApproval.budget.month, "2026-12");
+    assert.equal(secondApproval.budget.spentKrw, 29000);
+    assert.equal(secondApproval.budget.reservedKrw, 29000);
+    assert.equal(secondApproval.budget.availableKrw, 0);
+
+    // The December reservation has not expired at Jan 1 00:01 KST, but the
+    // January budget is fresh and does not count the prior-month reservation.
+    clock.current = new Date("2026-12-31T15:01:00.000Z");
+    const earlyJanuary = service.getCostStudio("growth");
+    assert.equal(earlyJanuary.ok, true);
+    if (!earlyJanuary.ok) return;
+    assert.equal(earlyJanuary.budget.month, "2027-01");
+    assert.equal(earlyJanuary.budget.spentKrw, 0);
+    assert.equal(earlyJanuary.budget.reservedKrw, 0);
+    assert.equal(earlyJanuary.budget.availableKrw, 58000);
+    assert.equal(
+      earlyJanuary.approvals.find((approval) => approval.id === secondApproval.approval.id)?.status,
+      "reserved",
+    );
+
+    // After the December approval expires in January, its release row stays
+    // paired with the December reservation month and still does not alter January.
+    clock.current = new Date("2026-12-31T15:06:00.000Z");
+    const lateJanuary = service.getCostStudio("growth");
+    assert.equal(lateJanuary.ok, true);
+    if (!lateJanuary.ok) return;
+    assert.equal(lateJanuary.budget.month, "2027-01");
+    assert.equal(lateJanuary.budget.spentKrw, 0);
+    assert.equal(lateJanuary.budget.reservedKrw, 0);
+    assert.equal(lateJanuary.budget.availableKrw, 58000);
+    assert.equal(
+      lateJanuary.approvals.find((approval) => approval.id === secondApproval.approval.id)?.status,
+      "expired",
+    );
+    assert.equal(lateJanuary.ledger.length, 4);
+
+    const januaryEstimate = service.createCostEstimate("growth", estimatePayload(job));
+    assert.equal(januaryEstimate.ok, true);
+    if (!januaryEstimate.ok) return;
+    const januaryApproval = service.approveCostEstimate("growth", {
+      estimateId: januaryEstimate.estimate.id,
+      expectedRevision: 1,
+      executionMode: "simulated",
+      confirmedTotalKrw: 29000,
+    });
+    assert.equal(januaryApproval.ok, true);
+    if (!januaryApproval.ok) return;
+    assert.equal(januaryApproval.budget.month, "2027-01");
+    assert.equal(januaryApproval.budget.reservedKrw, 29000);
+    assert.equal(januaryApproval.budget.availableKrw, 29000);
   });
 });

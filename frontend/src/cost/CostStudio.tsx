@@ -250,6 +250,9 @@ export function CostStudio({ client, workspaceId }: CostStudioProps) {
             월 KRW 예산과 시뮬레이션 지출
           </h2>
         </div>
+        <p className="field-hint" id="cost-budget-month">
+          기준 월 {budget.month} (Asia/Seoul KST) · 월 예산은 KST 월 경계에 초기화됩니다.
+        </p>
         <dl className="cost-summary-list" id="cost-budget-summary">
           <div className="cost-dl-row">
             <dt>월 생성 예산</dt>
@@ -682,8 +685,9 @@ export function CostStudio({ client, workspaceId }: CostStudioProps) {
                           <code className="cost-code">{estimate.id.slice(0, 12)}…</code>
                           <Button
                             aria-label={`견적 ${estimate.id.slice(0, 12)} 상세 보기`}
+                            aria-pressed={selected}
                             className="ctl"
-                            disabled={busy || selected}
+                            disabled={busy}
                             id={`cost-open-${estimate.id}`}
                             onClick={() => {
                               flow.selectEstimate(estimate.id);

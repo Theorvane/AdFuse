@@ -127,6 +127,7 @@ function ledgerEntry(
 function budget(overrides: Partial<CostBudgetSummary> = {}): CostBudgetSummary {
   return {
     workspaceId: "growth",
+    month: "2026-12",
     monthlyBudgetKrw: 300000,
     spentKrw: 0,
     reservedKrw: 0,
@@ -465,5 +466,239 @@ describe("StudioClient cost approval and ledger contract", () => {
         }),
       (error: unknown) => error instanceof StudioClientError && error.code === "unavailable",
     );
+  });
+
+  it("rejects mismatched ids, snapshot bindings, and inconsistent expiry timestamps", async () => {
+    const OTHER_APPROVAL_ID = "apr_88888888-8888-4888-8888-888888888888";
+    const OTHER_JOB_ID = "job_99999999-9999-4999-8999-999999999999";
+    const approvedEstimate = estimate({
+      status: "approved",
+      approvalId: APPROVAL_ID,
+      revision: 2,
+      updatedAt: SETTLED,
+    });
+    const reservedApproval = approval();
+    const reserveEntry = ledgerEntry("reserve");
+    const approvedBudget = budget({ reservedKrw: 29000, availableKrw: 271000 });
+    const validApproved: CostStudioData = {
+      estimates: [approvedEstimate],
+      approvals: [reservedApproval],
+      ledger: [reserveEntry],
+      budget: approvedBudget,
+    };
+    const consumedEstimate = estimate({
+      status: "consumed",
+      approvalId: APPROVAL_ID,
+      revision: 3,
+      updatedAt: SETTLED,
+    });
+    const consumedApproval = approval({
+      status: "consumed",
+      revision: 2,
+      settledAt: SETTLED,
+      updatedAt: SETTLED,
+    });
+    const consumeEntry = ledgerEntry("consume");
+    const validConsumed: CostStudioData = {
+      estimates: [consumedEstimate],
+      approvals: [consumedApproval],
+      ledger: [reserveEntry, consumeEntry],
+      budget: budget({
+        spentKrw: 29000,
+        availableKrw: 271000,
+        simulatedSpentKrw: 29000,
+      }),
+    };
+    const expiredEstimate = estimate({
+      status: "expired",
+      approvalId: APPROVAL_ID,
+      revision: 3,
+      updatedAt: "2026-12-31T00:16:00.000Z",
+    });
+    const expiredApproval = approval({
+      status: "expired",
+      revision: 2,
+      settledAt: "2026-12-31T00:16:00.000Z",
+      updatedAt: "2026-12-31T00:16:00.000Z",
+    });
+    const releaseEntry = ledgerEntry("release", { note: "expired" });
+    const validExpired: CostStudioData = {
+      estimates: [expiredEstimate],
+      approvals: [expiredApproval],
+      ledger: [reserveEntry, releaseEntry],
+      budget: budget(),
+    };
+
+    const malformed: readonly CostStudioData[] = [
+      // Approval points at a different estimate id.
+      {
+        ...validApproved,
+        approvals: [approval({ estimateId: SECOND_ESTIMATE_ID })],
+      },
+      // Estimate points at a different approval id.
+      {
+        ...validApproved,
+        estimates: [{ ...approvedEstimate, approvalId: OTHER_APPROVAL_ID }],
+      },
+      // Approval snapshot binding or job id does not match its estimate.
+      {
+        ...validApproved,
+        approvals: [approval({ bindingSha256: "b".repeat(64) })],
+      },
+      {
+        ...validApproved,
+        approvals: [approval({ jobId: OTHER_JOB_ID })],
+      },
+      {
+        ...validApproved,
+        approvals: [approval({ draftRevision: 2 })],
+      },
+      // Approval expiry does not match estimate expiry.
+      {
+        ...validApproved,
+        approvals: [approval({ expiresAt: "2026-12-31T00:20:00.000Z" })],
+      },
+      // Invalid / impossible estimate expiry timestamps.
+      {
+        ...validApproved,
+        estimates: [{ ...approvedEstimate, expiresAt: "not-a-timestamp" }],
+      },
+      {
+        estimates: [{ ...estimate(), expiresAt: "2026-12-30T23:59:00.000Z" }],
+        approvals: [],
+        ledger: [],
+        budget: budget(),
+      },
+      // Invalid approval expiry and reserved approval with a settled timestamp.
+      {
+        ...validApproved,
+        approvals: [approval({ expiresAt: "2026-13-99T99:99:99.999Z" })],
+      },
+      {
+        ...validApproved,
+        approvals: [approval({ settledAt: SETTLED })],
+      },
+      // Consumed approval settled at/after expiry and expired approval settled before expiry.
+      {
+        ...validConsumed,
+        approvals: [
+          {
+            ...consumedApproval,
+            settledAt: EXPIRES,
+            updatedAt: EXPIRES,
+          },
+        ],
+      },
+      {
+        ...validExpired,
+        approvals: [
+          {
+            ...expiredApproval,
+            settledAt: SETTLED,
+            updatedAt: SETTLED,
+          },
+        ],
+      },
+      // Ledger row timestamp and budget month inconsistencies.
+      {
+        ...validConsumed,
+        ledger: [reserveEntry, { ...consumeEntry, createdAt: "2026-12-31 00:05:00" }],
+      },
+      {
+        ...validConsumed,
+        budget: budget({ month: "2026-13" }),
+      },
+      {
+        // Ledger reserve row is in December 2026, so a January budget must have 0 spent.
+        ...validConsumed,
+        budget: budget({
+          month: "2027-01",
+          spentKrw: 29000,
+          availableKrw: 271000,
+          simulatedSpentKrw: 29000,
+        }),
+      },
+    ];
+    for (const body of malformed) {
+      const stub = createFetchStub([jsonResponse(200, body)]);
+      const client = createStudioClient({
+        fetch: stub.fetchFn,
+        apiBase: "./api/",
+        documentBase: "http://127.0.0.1:4173/",
+      });
+      await assert.rejects(
+        () => client.getCostStudio("growth"),
+        (error: unknown) =>
+          error instanceof StudioClientError &&
+          error.code === "unavailable" &&
+          error.message.includes("Unexpected response"),
+      );
+    }
+
+    // A valid January summary accepts December lifetime ledger history and reports fresh month totals.
+    const januaryStub = createFetchStub([jsonResponse(200, validConsumed)]);
+    const januaryClient = createStudioClient({
+      fetch: januaryStub.fetchFn,
+      apiBase: "./api/",
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    const januaryData = await januaryClient.getCostStudio("growth");
+    assert.equal(januaryData.budget.month, "2026-12");
+    assert.equal(januaryData.budget.spentKrw, 29000);
+    const freshJanuaryStub = createFetchStub([
+      jsonResponse(200, {
+        ...validConsumed,
+        budget: budget({ month: "2027-01" }),
+      }),
+    ]);
+    const freshJanuaryClient = createStudioClient({
+      fetch: freshJanuaryStub.fetchFn,
+      apiBase: "./api/",
+      documentBase: "http://127.0.0.1:4173/",
+    });
+    const freshJanuary = await freshJanuaryClient.getCostStudio("growth");
+    assert.deepEqual(freshJanuary.budget, budget({ month: "2027-01" }));
+
+    // Action response payloads must cross-bind approval, estimate, and ledger ids.
+    for (const invalidResponse of [
+      {
+        ...validApproved,
+        estimate: approvedEstimate,
+        approval: { ...reservedApproval, estimateId: SECOND_ESTIMATE_ID },
+        ledgerEntry: reserveEntry,
+      },
+      {
+        ...validApproved,
+        estimate: approvedEstimate,
+        approval: { ...reservedApproval, id: OTHER_APPROVAL_ID },
+        ledgerEntry: reserveEntry,
+      },
+      {
+        ...validApproved,
+        estimate: approvedEstimate,
+        approval: reservedApproval,
+        ledgerEntry: { ...reserveEntry, approvalId: OTHER_APPROVAL_ID },
+      },
+    ]) {
+      const stub = createFetchStub([jsonResponse(200, invalidResponse)]);
+      const client = createStudioClient({
+        fetch: stub.fetchFn,
+        apiBase: "./api/",
+        documentBase: "http://127.0.0.1:4173/",
+      });
+      await assert.rejects(
+        () =>
+          client.approveCostEstimate("growth", {
+            estimateId: ESTIMATE_ID,
+            expectedRevision: 1,
+            executionMode: "simulated",
+            confirmedTotalKrw: COST_MOCK_TOTAL_KRW,
+          }),
+        (error: unknown) =>
+          error instanceof StudioClientError &&
+          error.code === "unavailable" &&
+          error.message.includes("Unexpected response"),
+      );
+    }
   });
 });

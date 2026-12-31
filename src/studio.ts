@@ -605,6 +605,36 @@ export type BudgetLedgerEntryType = (typeof BUDGET_LEDGER_ENTRY_TYPES)[number];
 
 export const COST_ESTIMATE_TTL_MS = 15 * 60 * 1000;
 export const COST_FREE_PATH_KRW = 0;
+const KST_UTC_OFFSET_MS = 9 * 60 * 60 * 1000;
+
+export function isKstMonthKey(value: unknown): value is string {
+  return typeof value === "string" && /^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(value);
+}
+
+export function kstMonthBoundsFor(month: string): {
+  readonly startIso: string;
+  readonly endIso: string;
+} | null {
+  if (!isKstMonthKey(month)) return null;
+  const year = Number(month.slice(0, 4));
+  const monthIndex = Number(month.slice(5, 7)) - 1;
+  const startMs = Date.UTC(year, monthIndex, 1) - KST_UTC_OFFSET_MS;
+  const endMs = Date.UTC(year, monthIndex + 1, 1) - KST_UTC_OFFSET_MS;
+  return {
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString(),
+  };
+}
+
+export function kstMonthKeyForIso(value: string): string | null {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return null;
+  const kst = new Date(timestamp + KST_UTC_OFFSET_MS);
+  const year = String(kst.getUTCFullYear()).padStart(4, "0");
+  const month = String(kst.getUTCMonth() + 1).padStart(2, "0");
+  const key = `${year}-${month}`;
+  return isKstMonthKey(key) ? key : null;
+}
 
 export interface CostLineItem {
   readonly kind: CostLineItemKind;
@@ -762,6 +792,7 @@ export interface BudgetLedgerEntry {
 
 export interface CostBudgetSummary {
   readonly workspaceId: WorkspaceId;
+  readonly month: string;
   readonly monthlyBudgetKrw: number;
   readonly spentKrw: number;
   readonly reservedKrw: number;

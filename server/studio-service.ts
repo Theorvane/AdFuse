@@ -70,6 +70,7 @@ import {
 } from "../src/studio.ts";
 import {
   consumeStudioCostApproval,
+  costBindingSha256,
   getStudioBrandKit,
   getStudioBudgetSummary,
   getStudioComposerState,
@@ -87,6 +88,7 @@ import {
   insertStudioVideoArtifact,
   insertStudioVideoRenderJob,
   invalidateStudioCostEstimate,
+  isStudioCostEstimateBindingCurrent,
   listStudioBudgetLedgerEntries,
   listStudioCostApprovals,
   listStudioCostEstimates,
@@ -1076,46 +1078,12 @@ function buildStoryboardTemplate(
   };
 }
 
-function costBindingSha256(job: VideoRenderJob): string {
-  const binding = {
-    jobId: job.id,
-    jobRevision: job.revision,
-    draftId: job.draftId,
-    draftRevision: job.draftRevision,
-    brandRevision: job.brandRevision,
-    snapshot: job.snapshot,
-  };
-  return createHash("sha256").update(JSON.stringify(binding)).digest("hex");
-}
-
-function isCostEstimateBindingCurrent(
-  db: DatabaseSync,
-  workspaceId: WorkspaceId,
-  estimate: CostEstimate,
-): boolean {
-  const job = getStudioVideoRenderJob(db, workspaceId, estimate.jobId);
-  if (
-    job === null ||
-    job.revision !== estimate.jobRevision ||
-    job.draftId !== estimate.draftId ||
-    job.draftRevision !== estimate.draftRevision ||
-    job.brandRevision !== estimate.brandRevision
-  ) {
-    return false;
-  }
-  const draft = getStudioStoryboardDraft(db, workspaceId, estimate.draftId);
-  if (draft === null || draft.revision !== estimate.draftRevision) return false;
-  const brand = getStudioBrandKit(db, workspaceId);
-  if (brand.revision !== estimate.brandRevision) return false;
-  return costBindingSha256(job) === estimate.bindingSha256;
-}
-
-function readStudioCostData(db: DatabaseSync, workspaceId: WorkspaceId) {
+function readStudioCostData(db: DatabaseSync, workspaceId: WorkspaceId, nowIso: string) {
   return {
     estimates: listStudioCostEstimates(db, workspaceId),
     approvals: listStudioCostApprovals(db, workspaceId),
     ledger: listStudioBudgetLedgerEntries(db, workspaceId),
-    budget: getStudioBudgetSummary(db, workspaceId),
+    budget: getStudioBudgetSummary(db, workspaceId, nowIso),
   };
 }
 
@@ -1125,7 +1093,7 @@ function sweepStudioCostState(db: DatabaseSync, workspaceId: WorkspaceId, nowIso
     (estimate) => estimate.status === "pending" || estimate.status === "approved",
   );
   for (const estimate of active) {
-    if (!isCostEstimateBindingCurrent(db, workspaceId, estimate)) {
+    if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) {
       invalidateStudioCostEstimate(db, {
         workspaceId,
         estimateId: estimate.id,
@@ -1801,7 +1769,7 @@ export function createStudioService(
       if (!isWorkspaceId(workspaceId)) return invalid("Unknown workspace.");
       const nowIso = clock().toISOString();
       sweepStudioCostState(db, workspaceId, nowIso);
-      return { ok: true, ...readStudioCostData(db, workspaceId) };
+      return { ok: true, ...readStudioCostData(db, workspaceId, nowIso) };
     },
 
     createCostEstimate(workspaceId, payload) {
@@ -1893,7 +1861,7 @@ export function createStudioService(
       if (stored === null) {
         throw new Error(`Inserted cost estimate ${estimate.id} was not found`);
       }
-      return { ok: true, estimate: stored, ...readStudioCostData(db, workspaceId) };
+      return { ok: true, estimate: stored, ...readStudioCostData(db, workspaceId, nowIso) };
     },
 
     approveCostEstimate(workspaceId, payload) {
@@ -1944,7 +1912,7 @@ export function createStudioService(
           "Cost estimate was not found in the target workspace, is not pending, or has a stale revision. Reload and try again.",
         );
       }
-      if (!isCostEstimateBindingCurrent(db, workspaceId, estimate)) {
+      if (!isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)) {
         invalidateStudioCostEstimate(db, {
           workspaceId,
           estimateId: estimate.id,
@@ -1978,7 +1946,7 @@ export function createStudioService(
         estimate: reserved.estimate,
         approval: reserved.approval,
         ledgerEntry: reserved.reserveEntry,
-        ...readStudioCostData(db, workspaceId),
+        ...readStudioCostData(db, workspaceId, nowIso),
       };
     },
 
@@ -2019,7 +1987,7 @@ export function createStudioService(
       if (
         estimate === null ||
         estimate.status !== "approved" ||
-        !isCostEstimateBindingCurrent(db, workspaceId, estimate)
+        !isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)
       ) {
         if (
           estimate !== null &&
@@ -2052,7 +2020,7 @@ export function createStudioService(
         estimate: consumed.estimate,
         approval: consumed.approval,
         ledgerEntry: consumed.ledgerEntry,
-        ...readStudioCostData(db, workspaceId),
+        ...readStudioCostData(db, workspaceId, nowIso),
       };
     },
 
@@ -2104,7 +2072,7 @@ export function createStudioService(
       if (
         estimate === null ||
         estimate.status !== "approved" ||
-        !isCostEstimateBindingCurrent(db, workspaceId, estimate)
+        !isStudioCostEstimateBindingCurrent(db, workspaceId, estimate)
       ) {
         if (
           estimate !== null &&
@@ -2138,7 +2106,7 @@ export function createStudioService(
         estimate: released.estimate,
         approval: released.approval,
         ledgerEntry: released.ledgerEntry,
-        ...readStudioCostData(db, workspaceId),
+        ...readStudioCostData(db, workspaceId, nowIso),
       };
     },
   };

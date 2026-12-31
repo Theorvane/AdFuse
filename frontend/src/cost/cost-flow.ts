@@ -92,8 +92,13 @@ export interface CostStudioFlow {
   reloadAfterConflict(): Promise<boolean>;
 }
 
+interface PendingCostWrite {
+  readonly owner: symbol;
+  readonly promise: Promise<void>;
+}
+
 interface CostWriteState {
-  readonly pending: Set<Promise<void>>;
+  readonly pending: Map<symbol, PendingCostWrite>;
   version: number;
 }
 
@@ -110,34 +115,41 @@ function costWriteState(client: StudioClient, workspaceId: string): CostWriteSta
   }
   let state = byWorkspace.get(workspaceId);
   if (state === undefined) {
-    state = { pending: new Set<Promise<void>>(), version: 0 };
+    state = { pending: new Map<symbol, PendingCostWrite>(), version: 0 };
     byWorkspace.set(workspaceId, state);
   }
   return state;
 }
 
-function trackCostWrite(
+export function trackCostWrite(
   client: StudioClient,
   workspaceId: string,
+  owner: symbol,
   operation: Promise<unknown>,
-): void {
+): Promise<void> {
   const state = costWriteState(client, workspaceId);
   state.version += 1;
-  let settled: Promise<void>;
+  const entryId = Symbol("cost-write");
   const settle = (): void => {
-    state.pending.delete(settled);
-    state.version += 1;
+    if (state.pending.delete(entryId)) state.version += 1;
   };
-  settled = operation.then(settle, settle);
-  state.pending.add(settled);
+  const settled = operation.then(settle, settle);
+  state.pending.set(entryId, { owner, promise: settled });
+  return settled;
 }
 
-export function costWriteSnapshot(
+function costWriteSnapshotForOwner(
   client: StudioClient,
   workspaceId: string,
+  excludeOwner?: symbol,
 ): { readonly pending: Set<Promise<void>>; readonly version: number } {
   const own = costWritesByClient.get(client)?.get(workspaceId);
-  const ownPending = own?.pending ?? new Set<Promise<void>>();
+  const ownPending = new Set<Promise<void>>();
+  if (own !== undefined) {
+    for (const entry of own.pending.values()) {
+      if (entry.owner !== excludeOwner) ownPending.add(entry.promise);
+    }
+  }
   const ownVersion = own?.version ?? 0;
   const videoWrites = videoWriteSnapshot(client, workspaceId);
   return {
@@ -146,14 +158,25 @@ export function costWriteSnapshot(
   };
 }
 
-function pendingCostWriteDrain(client: StudioClient, workspaceId: string): Promise<void> | null {
-  const initial = costWriteSnapshot(client, workspaceId);
+export function costWriteSnapshot(
+  client: StudioClient,
+  workspaceId: string,
+): { readonly pending: Set<Promise<void>>; readonly version: number } {
+  return costWriteSnapshotForOwner(client, workspaceId);
+}
+
+export function pendingCostWriteDrain(
+  client: StudioClient,
+  workspaceId: string,
+  excludeOwner?: symbol,
+): Promise<void> | null {
+  const initial = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
   if (initial.pending.size === 0) return null;
   return (async () => {
     let pending = [...initial.pending];
     for (;;) {
       await Promise.allSettled(pending);
-      const next = costWriteSnapshot(client, workspaceId);
+      const next = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
       if (next.pending.size === 0) return;
       pending = [...next.pending];
     }
@@ -165,12 +188,13 @@ async function fetchCostReconciled<T>(
   workspaceId: string,
   fetcher: () => Promise<T>,
   isCancelled: () => boolean,
+  excludeOwner?: symbol,
 ): Promise<T | null> {
   for (;;) {
-    const before = costWriteSnapshot(client, workspaceId);
+    const before = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
     const result = await fetcher();
     if (isCancelled()) return null;
-    const after = costWriteSnapshot(client, workspaceId);
+    const after = costWriteSnapshotForOwner(client, workspaceId, excludeOwner);
     const pending = new Set<Promise<void>>([...before.pending, ...after.pending]);
     if (before.version === after.version && pending.size === 0) return result;
     if (pending.size > 0) {
@@ -295,6 +319,7 @@ export function createCostStudioFlow(client: StudioClient, workspaceId: string):
     reloading: false,
     reloadProblem: null,
   };
+  const owner = Symbol("cost-studio-flow");
   const listeners = new Set<() => void>();
   let disposed = false;
   let requestGeneration = 0;
@@ -343,9 +368,9 @@ export function createCostStudioFlow(client: StudioClient, workspaceId: string):
       actionProblem: null,
       actionNotice: null,
     });
-    const pendingWait = pendingCostWriteDrain(client, workspaceId);
+    const pendingWait = pendingCostWriteDrain(client, workspaceId, owner);
     const operation = pendingWait === null ? request() : pendingWait.then(request);
-    trackCostWrite(client, workspaceId, operation);
+    trackCostWrite(client, workspaceId, owner, operation);
     return operation.then(
       (response) => {
         if (disposed) return false;
@@ -373,18 +398,26 @@ export function createCostStudioFlow(client: StudioClient, workspaceId: string):
     const isCancelled = () => disposed || generation !== requestGeneration;
     setState({ ...state, loading: true, loadProblem: null });
     return Promise.all([
-      fetchCostReconciled(client, workspaceId, () => client.listDrafts(workspaceId), isCancelled),
+      fetchCostReconciled(
+        client,
+        workspaceId,
+        () => client.listDrafts(workspaceId),
+        isCancelled,
+        owner,
+      ),
       fetchCostReconciled(
         client,
         workspaceId,
         () => client.getVideoStudio(workspaceId),
         isCancelled,
+        owner,
       ),
       fetchCostReconciled(
         client,
         workspaceId,
         () => client.getCostStudio(workspaceId),
         isCancelled,
+        owner,
       ),
     ]).then(
       ([drafts, videoData, costData]) => {
@@ -561,18 +594,26 @@ export function createCostStudioFlow(client: StudioClient, workspaceId: string):
     const isCancelled = () => disposed || generation !== requestGeneration;
     setState({ ...state, reloading: true, reloadProblem: null });
     return Promise.all([
-      fetchCostReconciled(client, workspaceId, () => client.listDrafts(workspaceId), isCancelled),
+      fetchCostReconciled(
+        client,
+        workspaceId,
+        () => client.listDrafts(workspaceId),
+        isCancelled,
+        owner,
+      ),
       fetchCostReconciled(
         client,
         workspaceId,
         () => client.getVideoStudio(workspaceId),
         isCancelled,
+        owner,
       ),
       fetchCostReconciled(
         client,
         workspaceId,
         () => client.getCostStudio(workspaceId),
         isCancelled,
+        owner,
       ),
     ]).then(
       ([drafts, videoData, costData]) => {

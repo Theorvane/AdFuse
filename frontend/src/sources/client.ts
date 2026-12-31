@@ -40,6 +40,7 @@ import {
   isDeliveryFormat,
   isHexColor,
   isIncrementableRevision,
+  isKstMonthKey,
   isMediaAssetKind,
   isPositiveSafeRevision,
   isScheduleSlotMinutes,
@@ -52,6 +53,7 @@ import {
   isVideoJobId,
   isVideoJobStatus,
   isWorkspaceId,
+  kstMonthBoundsFor,
   MAX_VIDEO_ARTIFACT_BYTES,
   type MediaAsset,
   type MediaAssetKind,
@@ -781,6 +783,13 @@ function isNonNegativeSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+function isCanonicalIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return false;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value;
+}
+
 function parseCostLineItem(value: unknown): CostLineItem | null {
   if (!isRecord(value)) return null;
   if (!isCostLineItemKind(value.kind)) return null;
@@ -876,12 +885,14 @@ function parseCostEstimate(value: unknown): CostEstimate | null {
     freePathKrw !== 0 ||
     !isCostEstimateStatus(status) ||
     !isPositiveSafeRevision(revision) ||
-    typeof expiresAt !== "string" ||
-    typeof createdAt !== "string" ||
-    typeof updatedAt !== "string"
+    !isCanonicalIsoTimestamp(expiresAt) ||
+    !isCanonicalIsoTimestamp(createdAt) ||
+    !isCanonicalIsoTimestamp(updatedAt)
   ) {
     return null;
   }
+  const createdAtMs = Date.parse(createdAt);
+  if (Date.parse(expiresAt) <= createdAtMs || Date.parse(updatedAt) < createdAtMs) return null;
   const parsedItems = parseCostLineItems(items);
   if (parsedItems === null) return null;
   if (approvalId !== null && !isCostApprovalId(approvalId)) return null;
@@ -956,14 +967,23 @@ function parseCostApproval(value: unknown): CostApproval | null {
     !isNonNegativeSafeInteger(amountKrw) ||
     !isCostApprovalStatus(status) ||
     !isPositiveSafeRevision(revision) ||
-    typeof expiresAt !== "string" ||
-    typeof approvedAt !== "string" ||
-    typeof createdAt !== "string" ||
-    typeof updatedAt !== "string"
+    !isCanonicalIsoTimestamp(expiresAt) ||
+    !isCanonicalIsoTimestamp(approvedAt) ||
+    !isCanonicalIsoTimestamp(createdAt) ||
+    !isCanonicalIsoTimestamp(updatedAt)
   ) {
     return null;
   }
-  const settledAtValue: string | null = typeof settledAt === "string" ? settledAt : null;
+  if (settledAt !== null && !isCanonicalIsoTimestamp(settledAt)) return null;
+  const approvedAtMs = Date.parse(approvedAt);
+  if (
+    Date.parse(expiresAt) <= approvedAtMs ||
+    Date.parse(createdAt) < approvedAtMs ||
+    Date.parse(updatedAt) < Date.parse(createdAt)
+  ) {
+    return null;
+  }
+  const settledAtValue: string | null = settledAt === null ? null : settledAt;
   if (status === "reserved" ? settledAtValue !== null : settledAtValue === null) return null;
   return {
     id,
@@ -1012,7 +1032,7 @@ function parseBudgetLedgerEntry(value: unknown): BudgetLedgerEntry | null {
     !isCostSpendKind(spendKind) ||
     !isNonNegativeSafeInteger(amountKrw) ||
     (note !== null && typeof note !== "string") ||
-    typeof createdAt !== "string"
+    !isCanonicalIsoTimestamp(createdAt)
   ) {
     return null;
   }
@@ -1034,6 +1054,7 @@ function parseCostBudgetSummary(value: unknown): CostBudgetSummary | null {
   if (!isRecord(value)) return null;
   const {
     workspaceId,
+    month,
     monthlyBudgetKrw,
     spentKrw,
     reservedKrw,
@@ -1044,6 +1065,8 @@ function parseCostBudgetSummary(value: unknown): CostBudgetSummary | null {
   } = value;
   if (
     !isWorkspaceId(workspaceId) ||
+    !isKstMonthKey(month) ||
+    kstMonthBoundsFor(month) === null ||
     typeof monthlyBudgetKrw !== "number" ||
     !Number.isInteger(monthlyBudgetKrw) ||
     monthlyBudgetKrw < 0 ||
@@ -1061,6 +1084,7 @@ function parseCostBudgetSummary(value: unknown): CostBudgetSummary | null {
   if (availableKrw !== Math.max(0, monthlyBudgetKrw - spentKrw - reservedKrw)) return null;
   return {
     workspaceId,
+    month,
     monthlyBudgetKrw,
     spentKrw,
     reservedKrw,
@@ -1125,9 +1149,26 @@ function parseCostStudioData(value: unknown, workspaceId: string): CostStudioDat
       approval.bindingSha256 !== estimate.bindingSha256 ||
       approval.executionMode !== estimate.executionMode ||
       approval.spendKind !== "simulated" ||
-      approval.amountKrw !== estimate.totalKrw
+      approval.amountKrw !== estimate.totalKrw ||
+      approval.expiresAt !== estimate.expiresAt
     ) {
       return null;
+    }
+    const approvedAtMs = Date.parse(approval.approvedAt);
+    const expiresAtMs = Date.parse(approval.expiresAt);
+    if (approvedAtMs < Date.parse(estimate.createdAt)) return null;
+    if (approval.settledAt !== null) {
+      const settledAtMs = Date.parse(approval.settledAt);
+      if (settledAtMs < approvedAtMs) return null;
+      if (
+        (approval.status === "consumed" ||
+          approval.status === "declined" ||
+          approval.status === "released") &&
+        settledAtMs >= expiresAtMs
+      ) {
+        return null;
+      }
+      if (approval.status === "expired" && settledAtMs < expiresAtMs) return null;
     }
     const expectedApprovalStatus =
       estimate.status === "approved"
@@ -1186,23 +1227,47 @@ function parseCostStudioData(value: unknown, workspaceId: string): CostStudioDat
     }
   }
 
+  const monthBounds = kstMonthBoundsFor(budget.month);
+  if (monthBounds === null) return null;
+  const reserveCreatedAtByApproval = new Map<string, string>();
+  for (const entry of ledger) {
+    if (entry.entryType === "reserve") {
+      reserveCreatedAtByApproval.set(entry.approvalId, entry.createdAt);
+    }
+  }
   let reserveTotal = 0;
   let releaseTotal = 0;
+  let reservedConsumedTotal = 0;
   let spentTotal = 0;
   let simulatedSpent = 0;
   let realSpent = 0;
   for (const entry of ledger) {
+    if (
+      entry.entryType === "consume" &&
+      entry.createdAt >= monthBounds.startIso &&
+      entry.createdAt < monthBounds.endIso
+    ) {
+      spentTotal += entry.amountKrw;
+      if (entry.spendKind === "simulated") simulatedSpent += entry.amountKrw;
+      else realSpent += entry.amountKrw;
+    }
+    const reserveCreatedAt = reserveCreatedAtByApproval.get(entry.approvalId);
+    if (
+      reserveCreatedAt === undefined ||
+      reserveCreatedAt < monthBounds.startIso ||
+      reserveCreatedAt >= monthBounds.endIso
+    ) {
+      continue;
+    }
     if (entry.entryType === "reserve") {
       reserveTotal += entry.amountKrw;
     } else if (entry.entryType === "release") {
       releaseTotal += entry.amountKrw;
     } else {
-      spentTotal += entry.amountKrw;
-      if (entry.spendKind === "simulated") simulatedSpent += entry.amountKrw;
-      else realSpent += entry.amountKrw;
+      reservedConsumedTotal += entry.amountKrw;
     }
   }
-  const reservedTotal = reserveTotal - releaseTotal - spentTotal;
+  const reservedTotal = reserveTotal - releaseTotal - reservedConsumedTotal;
   if (
     reservedTotal < 0 ||
     budget.spentKrw !== spentTotal ||
@@ -1261,6 +1326,11 @@ function parseCostApprovalActionResponse(
     storedEstimate === undefined ||
     storedApproval === undefined ||
     storedEntry === undefined ||
+    approval.estimateId !== estimate.id ||
+    approval.id !== estimate.approvalId ||
+    ledgerEntry.approvalId !== approval.id ||
+    ledgerEntry.estimateId !== estimate.id ||
+    ledgerEntry.jobId !== approval.jobId ||
     !sameJsonValue(storedEstimate, estimate) ||
     !sameJsonValue(storedApproval, approval) ||
     !sameJsonValue(storedEntry, ledgerEntry)
